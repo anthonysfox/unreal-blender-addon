@@ -118,6 +118,23 @@ def _encode_image_part(image_path: str, max_bytes: int = 12 * 1024 * 1024) -> di
     }
 
 
+def normalize_reference_images(
+    reference_image_path: str = "",
+    reference_image_paths: list[str] | tuple[str, ...] | None = None,
+    max_images: int = 3,
+) -> list[str]:
+    """Combine legacy single path + multi-image list into up to `max_images` unique trimmed paths."""
+    ordered: list[str] = []
+    if reference_image_path and str(reference_image_path).strip():
+        ordered.append(str(reference_image_path).strip())
+    if reference_image_paths:
+        for raw in reference_image_paths:
+            clean = str(raw or "").strip()
+            if clean and clean not in ordered:
+                ordered.append(clean)
+    return ordered[: max(1, int(max_images))]
+
+
 def build_chat_payload(
     prompt: str,
     system_instruction: str,
@@ -125,18 +142,18 @@ def build_chat_payload(
     response_schema: dict[str, Any],
     schema_name: str = "biome_response",
     reference_image_path: str = "",
+    reference_image_paths: list[str] | tuple[str, ...] | None = None,
     temperature: float = 0.7,
     use_json_schema: bool = True,
 ) -> dict[str, Any]:
-    """Build an OpenAI-compatible Chat Completions payload for Vercel AI Gateway."""
+    """Build an OpenAI-compatible Chat Completions payload supporting 0 to 3 reference images."""
     std_schema = to_standard_json_schema(response_schema)
     clean_model = (model or DEFAULT_VERCEL_MODEL).strip()
+    refs = normalize_reference_images(reference_image_path=reference_image_path, reference_image_paths=reference_image_paths)
 
-    if reference_image_path and reference_image_path.strip():
-        user_content: Any = [
-            _encode_image_part(reference_image_path.strip()),
-            {"type": "text", "text": prompt.strip()},
-        ]
+    if refs:
+        user_content: Any = [_encode_image_part(p) for p in refs]
+        user_content.append({"type": "text", "text": prompt.strip()})
     else:
         user_content = prompt.strip()
 
@@ -282,6 +299,7 @@ def _call_structured_json(
     model: str,
     base_url: str = DEFAULT_VERCEL_BASE_URL,
     reference_image_path: str = "",
+    reference_image_paths: list[str] | tuple[str, ...] | None = None,
     temperature: float = 0.7,
     timeout_sec: float = 120.0,
 ) -> dict[str, Any]:
@@ -293,6 +311,7 @@ def _call_structured_json(
         response_schema=response_schema,
         schema_name=schema_name,
         reference_image_path=reference_image_path,
+        reference_image_paths=reference_image_paths,
         temperature=temperature,
         use_json_schema=True,
     )
@@ -313,6 +332,7 @@ def _call_structured_json(
                 response_schema=response_schema,
                 schema_name=schema_name,
                 reference_image_path=reference_image_path,
+                reference_image_paths=reference_image_paths,
                 temperature=temperature,
                 use_json_schema=False,
             )
@@ -332,13 +352,16 @@ def _format_candidates_for_prompt(candidates: dict[str, list[dict[str, Any]]]) -
     for group_name, items in candidates.items():
         if not items:
             continue
-        compact = ", ".join(
-            f"{it['id']} ({'/'.join(it.get('tags', [])[:3]) or it.get('name', '')})"
-            for it in items[:12]
-        )
-        lines.append(f"- {group_name}: {compact}")
+        formatted_entries: list[str] = []
+        for it in items[:12]:
+            cats = ",".join(str(c) for c in (it.get("categories") or [])[:3])
+            tags = "/".join(str(t) for t in (it.get("tags") or [])[:5])
+            detail = f"{cats} | {tags}" if (cats and tags) else (tags or cats or str(it.get("name", "")))
+            formatted_entries.append(f"{it['id']} [{detail}]")
+        lines.append(f"- {group_name}: {', '.join(formatted_entries)}")
     lines.append(
-        "Fill `assets` with the best matching exact IDs from above (and set `polyhaven_model_id` on boulder/rock/fern/shrub/stump prop layers when a real 3D model fits; leave `polyhaven_model_id` empty '' for broadleaf/conifer trees unless a matching tree model is listed)."
+        "Fill `assets` with the best matching exact IDs from above (leave `bark_texture_id` or `ruin_texture_id` empty '' if not used by this biome; "
+        "set `polyhaven_model_id` on boulder/rock/shrub/groundcover prop layers when a real 3D scan matches, and leave empty '' for Space Colonization hero trees unless a matching tree scan is listed)."
     )
     return "\n".join(lines)
 
@@ -392,6 +415,7 @@ def generate_biome_spec(
     model: str = DEFAULT_VERCEL_MODEL,
     base_url: str = DEFAULT_VERCEL_BASE_URL,
     reference_image_path: str = "",
+    reference_image_paths: list[str] | tuple[str, ...] | None = None,
     style_mode: str = "PHOTOREAL",
     terrain_size_hint: float | None = None,
     seed_hint: int | None = None,
@@ -403,33 +427,35 @@ def generate_biome_spec(
         raise AIClientError("Please enter a biome description prompt first.")
 
     clean_style = (style_mode or "PHOTOREAL").strip().upper()
-    user_prompt = f"Create a Blender 5.0 procedural biome for: {prompt.strip()}"
+    refs = normalize_reference_images(reference_image_path=reference_image_path, reference_image_paths=reference_image_paths)
+    user_prompt = f"Create a Blender 5.0+ procedural biome for: {prompt.strip()}"
     if clean_style == "STYLIZED":
         user_prompt += (
-            "\nArt Direction: STYLIZED (painterly Ghibli / Firewatch aesthetic: harmonious rich colors, "
+            "\nArt Direction: STYLIZED (painterly aesthetic: harmonious rich colors, "
             "bold readable terrain silhouettes, expressive atmospheric tinting, clean dramatic lighting)."
         )
     else:
         user_prompt += (
-            "\nArt Direction: PHOTOREAL (pick the exact landform_type and groundcover_style fitting the prompt; "
-            "grounded natural PBR ground albedos 0.04..0.24, rock/cliffs 0.05..0.18, snow/sand 0.65..0.85; "
-            "vivid seasonal foliage secondary_color such as autumn crimson [0.58, 0.04, 0.02], amber [0.72, 0.24, 0.02], "
-            "summer emerald [0.06, 0.28, 0.04], or conifer pine [0.04, 0.14, 0.05]; "
-            "realistic forest density 0.022..0.045 with min_distance 4.8..7.0m, min_scale 0.55..0.72, max_scale 1.08..1.25, "
-            "and species-accurate crown_shape (e.g. JAPANESE_MAPLE, BROADLEAF_DOME, CONIFER_SPIRE, WEEPING, GNARLED_ANCIENT, DEAD_SNAG); "
-            "monumental terrain size 160..220m, height_scale 24..42m, ground_tile_meters 2.5..4.5m; "
-            "high tree max_height_ratio 0.90..0.98 and peak_height_ratio 0.86..0.96 (no bald pale ridge berms unless snow/sand requested); "
-            "sparse proportional ruins (RUIN_PILLAR density 0.002..0.005, min_distance 12..20m, max_scale <= 1.20); "
-            "subtle valley mist density 0.004..0.012; water_level_ratio 0.16..0.28 for ponds/rivers or 0.0 when dry)."
+            "\nArt Direction: PHOTOREAL (pick the exact landform_type, groundcover_style, and prop archetypes matching the prompt; "
+            "physically plausible linear-sRGB albedos; monumental terrain scale 160..220m, height_scale 24..42m, ground_tile_meters 2.5..4.5m; "
+            "use water_type 'NONE' & water_level_ratio 0.0 when dry, or 0.16..0.28 for lakes/rivers/lava pools; "
+            "only include trees, shrubs, or ruins when appropriate for the requested biome)."
         )
     if terrain_size_hint is not None:
         user_prompt += f"\nPreferred terrain size: ~{terrain_size_hint:.0f} meters."
     if seed_hint is not None:
         user_prompt += f"\nUse seed={seed_hint} for terrain."
-    if reference_image_path and reference_image_path.strip():
+    if len(refs) == 1:
         user_prompt += (
             "\nMatch the geological mood, color palette, atmosphere, and lighting direction "
             "of the attached reference image."
+        )
+    elif len(refs) > 1:
+        role_hints = ("primary mood & lighting", "style, color palette & terrain geology", "hero landmarks, props & vegetation details")
+        desc = "; ".join(f"Image {i + 1}: {role_hints[min(i, len(role_hints) - 1)]}" for i in range(len(refs)))
+        user_prompt += (
+            f"\nSynthesize the {len(refs)} attached reference images coherently ({desc}) "
+            "while staying faithful to the text prompt."
         )
     if polyhaven_candidates:
         user_prompt += _format_candidates_for_prompt(polyhaven_candidates)
@@ -442,7 +468,7 @@ def generate_biome_spec(
         api_key=api_key,
         model=model,
         base_url=base_url,
-        reference_image_path=reference_image_path,
+        reference_image_paths=refs,
         temperature=0.72,
         timeout_sec=timeout_sec,
     )
@@ -460,16 +486,32 @@ def critique_and_refine_render(
     model: str = DEFAULT_VERCEL_MODEL,
     base_url: str = DEFAULT_VERCEL_BASE_URL,
     reference_image_path: str = "",
+    reference_image_paths: list[str] | tuple[str, ...] | None = None,
     timeout_sec: float = 120.0,
 ) -> VisionCritiqueSpec:
-    """Send the actual Blender preview render (and optional reference image) to AI for visual critique & tuning."""
+    """Send the actual Blender preview render (and up to 3 optional reference images) to AI for visual critique & tuning."""
     parts: list[dict[str, Any]] = [
         _encode_image_part(render_image_path),
     ]
+    refs = [
+        p
+        for p in normalize_reference_images(
+            reference_image_path=reference_image_path,
+            reference_image_paths=reference_image_paths,
+        )
+        if os.path.isfile(p)
+    ]
+    for ref_p in refs:
+        parts.append(_encode_image_part(ref_p))
+
     ref_note = ""
-    if reference_image_path and reference_image_path.strip() and os.path.isfile(reference_image_path.strip()):
-        parts.append(_encode_image_part(reference_image_path.strip()))
+    if len(refs) == 1:
         ref_note = "\nThe SECOND image is the target reference photo—match its mood, contrast, and composition."
+    elif len(refs) > 1:
+        ref_note = (
+            f"\nImages 2 through {len(refs) + 1} are target reference photos (mood/lighting, style/palette, props)—"
+            "compare our render against them and refine lighting, exposure, atmosphere, and framing accordingly."
+        )
 
     text_prompt = (
         f"The FIRST image is our current Blender 5.0 render for prompt: '{original_prompt}'.{ref_note}\n"
@@ -522,6 +564,7 @@ def generate_atmosphere_spec(
     model: str = DEFAULT_VERCEL_MODEL,
     base_url: str = DEFAULT_VERCEL_BASE_URL,
     reference_image_path: str = "",
+    reference_image_paths: list[str] | tuple[str, ...] | None = None,
     current_biome_summary: str = "",
     timeout_sec: float = 120.0,
 ) -> AtmosphereSpec:
@@ -529,11 +572,14 @@ def generate_atmosphere_spec(
     if not lighting_prompt or not lighting_prompt.strip():
         raise AIClientError("Please enter a lighting mood prompt first.")
 
+    refs = normalize_reference_images(reference_image_path=reference_image_path, reference_image_paths=reference_image_paths)
     user_prompt = f"Relight this environment for the mood: {lighting_prompt.strip()}"
     if current_biome_summary:
         user_prompt += f"\nCurrent biome context: {current_biome_summary}"
-    if reference_image_path and reference_image_path.strip():
+    if len(refs) == 1:
         user_prompt += "\nMatch the sky color, sun angle, fog mood, and exposure of the attached reference image."
+    elif len(refs) > 1:
+        user_prompt += f"\nMatch the sky color, lighting mood, and exposure across the {len(refs)} attached reference images."
 
     parsed = _call_structured_json(
         prompt=user_prompt,
@@ -543,7 +589,7 @@ def generate_atmosphere_spec(
         api_key=api_key,
         model=model,
         base_url=base_url,
-        reference_image_path=reference_image_path,
+        reference_image_paths=refs,
         temperature=0.65,
         timeout_sec=timeout_sec,
     )

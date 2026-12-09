@@ -67,6 +67,16 @@ def _resolve_abs_path(raw_path: str) -> str:
     return bpy.path.abspath(raw_path.strip())
 
 
+def _collect_reference_images(props: Any) -> list[str]:
+    """Collect up to 3 resolved, deduplicated reference image paths from scene.ai_biome."""
+    paths: list[str] = []
+    for attr in ("reference_image", "reference_image_2", "reference_image_3"):
+        resolved = _resolve_abs_path(getattr(props, attr, ""))
+        if resolved and resolved not in paths:
+            paths.append(resolved)
+    return paths[:3]
+
+
 def _tag_redraw_view3d(context: bpy.types.Context) -> None:
     if context.screen is None:
         return
@@ -187,7 +197,7 @@ class AIBIOME_OT_generate(_AsyncAIBaseOperator):
             self.report({"ERROR"}, "Enter an environment prompt first.")
             return {"CANCELLED"}
 
-        ref_img = _resolve_abs_path(props.reference_image)
+        ref_imgs = _collect_reference_images(props)
         style_mode = props.style_mode
         perf_tier = props.performance_tier
         use_ph = props.use_polyhaven_assets and style_mode == "PHOTOREAL"
@@ -210,7 +220,7 @@ class AIBIOME_OT_generate(_AsyncAIBaseOperator):
                 api_key=api_key,
                 model=model,
                 base_url=base_url,
-                reference_image_path=ref_img,
+                reference_image_paths=ref_imgs,
                 style_mode=style_mode,
                 terrain_size_hint=size_hint,
                 seed_hint=seed_hint,
@@ -291,7 +301,7 @@ class AIBIOME_OT_vision_polish(_AsyncAIBaseOperator):
             self.report({"ERROR"}, f"Preview render failed: {exc}")
             return {"CANCELLED"}
 
-        ref_img = _resolve_abs_path(props.reference_image)
+        ref_imgs = _collect_reference_images(props)
         orig_prompt = props.prompt.strip() or spec.biome_name
         perf_tier = props.performance_tier
         use_hdri = props.use_real_hdri and spec.style_mode == "PHOTOREAL"
@@ -306,7 +316,7 @@ class AIBIOME_OT_vision_polish(_AsyncAIBaseOperator):
                 api_key=api_key,
                 model=model,
                 base_url=base_url,
-                reference_image_path=ref_img,
+                reference_image_paths=ref_imgs,
                 timeout_sec=timeout_sec,
             )
             # Re-resolve cached Poly Haven files quickly (no redownload if cached)
@@ -360,7 +370,7 @@ class AIBIOME_OT_relight(_AsyncAIBaseOperator):
             self.report({"ERROR"}, "Enter a lighting mood prompt first.")
             return {"CANCELLED"}
 
-        ref_img = _resolve_abs_path(props.reference_image)
+        ref_imgs = _collect_reference_images(props)
         summary = f"{props.last_biome_name}: {props.last_mood_summary}".strip(": ")
         spec = BiomeSpec.from_dict(json.loads(props.last_spec_json)) if props.last_spec_json else BiomeSpec()
         perf_tier = props.performance_tier
@@ -372,7 +382,7 @@ class AIBIOME_OT_relight(_AsyncAIBaseOperator):
                 api_key=api_key,
                 model=model,
                 base_url=base_url,
-                reference_image_path=ref_img,
+                reference_image_paths=ref_imgs,
                 current_biome_summary=summary,
                 timeout_sec=timeout_sec,
             )

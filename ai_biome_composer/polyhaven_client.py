@@ -160,12 +160,18 @@ def search_catalog(
     scored.sort(key=lambda item: item[0], reverse=True)
     results: list[dict[str, Any]] = []
     for _, asset_id, meta in scored[:limit]:
+        raw_cats = [str(c).strip() for c in (meta.get("categories") or []) if str(c).strip()][:5]
+        raw_tags = [str(t).strip() for t in (meta.get("tags") or []) if str(t).strip()][:10]
+        cat_low = {c.lower() for c in raw_cats}
+        distinct_tags = [t for t in raw_tags if t.lower() not in cat_low][:6]
+        summary_parts = [p for p in (", ".join(raw_cats[:3]), "/".join(distinct_tags[:5])) if p]
         results.append(
             {
                 "id": asset_id,
                 "name": str(meta.get("name") or asset_id),
-                "categories": list(meta.get("categories") or [])[:4],
-                "tags": list(meta.get("tags") or [])[:6],
+                "categories": raw_cats,
+                "tags": raw_tags,
+                "summary": " | ".join(summary_parts) or str(meta.get("name") or asset_id),
             }
         )
     return results
@@ -202,34 +208,38 @@ def build_candidate_shortlist(prompt: str, cache_root: Path | None = None) -> di
         hdri_query = f"{cleaned_hdri_prompt} {mood_terms}"
         hdri_exclude = ("indoor", "studio", "overcast", "cloudy", "fog", "mist")
 
-    # Rely on the user prompt's own tokens + broad neutral category terms (no hardcoded forest/moss/fern bias!)
+    # Rely on the user prompt's own tokens + broad neutral category terms with strict outdoor filtering
+    outdoor_tex_exclude = ("indoor", "interior", "studio", "fabric", "carpet", "wallpaper", "metal", "wood planks", "tiles", "ceramic", "kitchen")
+    outdoor_model_exclude = ("indoor", "interior", "studio", "furniture", "food", "electronics", "tools", "kitchen", "decor", "appliances")
     return {
         "ground_textures": search_catalog(
             tex_cat,
             f"{prompt} ground terrain surface",
-            required_categories=("ground", "terrain", "nature", "sand", "snow", "mud", "soil", "gravel"),
-            exclude_categories=("indoor", "fabric", "metal", "wood planks", "tiles", "bricks"),
+            required_categories=("ground", "terrain", "nature", "sand", "snow", "mud", "soil", "gravel", "rock"),
+            exclude_categories=outdoor_tex_exclude + ("bricks",),
             limit=14,
-        ) or search_catalog(tex_cat, f"{prompt} ground terrain", limit=14),
+        ) or search_catalog(tex_cat, f"{prompt} ground terrain", exclude_categories=outdoor_tex_exclude, limit=14),
         "cliff_textures": search_catalog(
             tex_cat,
             f"{prompt} rock cliff stone",
             required_categories=("rock", "stone", "cliff", "terrain", "ground"),
-            exclude_categories=("indoor", "fabric", "tiles"),
+            exclude_categories=outdoor_tex_exclude,
             limit=12,
-        ) or search_catalog(tex_cat, f"{prompt} rock stone", limit=12),
+        ) or search_catalog(tex_cat, f"{prompt} rock stone", exclude_categories=outdoor_tex_exclude, limit=12),
         "bark_textures": search_catalog(
             tex_cat,
             f"{prompt} bark wood trunk",
             required_categories=("bark", "wood", "nature"),
+            exclude_categories=("indoor", "interior", "fabric", "tiles", "parquet", "flooring"),
             limit=8,
-        ) or search_catalog(tex_cat, "tree bark wood", limit=8),
+        ) or search_catalog(tex_cat, "tree bark wood", exclude_categories=("indoor", "parquet", "flooring"), limit=8),
         "ruin_textures": search_catalog(
             tex_cat,
             f"{prompt} stone wall weathered",
             required_categories=("stone", "wall", "brick", "concrete", "rock"),
+            exclude_categories=("indoor", "interior", "fabric", "tiles", "wallpaper"),
             limit=8,
-        ) or search_catalog(tex_cat, f"{prompt} stone wall", limit=8),
+        ) or search_catalog(tex_cat, f"{prompt} stone wall", exclude_categories=("indoor", "tiles"), limit=8),
         "hdris": search_catalog(
             hdri_cat,
             hdri_query,
@@ -241,9 +251,9 @@ def build_candidate_shortlist(prompt: str, cache_root: Path | None = None) -> di
             model_cat,
             f"{prompt} nature rock stone outdoor",
             required_categories=("nature", "rock", "plants", "foliage", "outdoor", "rocks"),
-            exclude_categories=("indoor", "furniture", "food", "electronics", "tools"),
+            exclude_categories=outdoor_model_exclude,
             limit=14,
-        ) or search_catalog(model_cat, f"{prompt} nature rock outdoor", limit=14),
+        ) or search_catalog(model_cat, f"{prompt} nature rock outdoor", exclude_categories=outdoor_model_exclude, limit=14),
     }
 
 

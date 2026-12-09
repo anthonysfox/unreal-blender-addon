@@ -106,8 +106,20 @@ class AIBiomeSceneProperties(bpy.types.PropertyGroup):
         default="",
     )
     reference_image: bpy.props.StringProperty(
-        name="Reference Image",
-        description="Optional landscape/movie photo for the AI to match palette, lighting, and Vision Critique",
+        name="Ref 1 (Mood)",
+        description="Primary reference photo for mood, lighting direction, atmosphere, and Vision Critique",
+        default="",
+        subtype="FILE_PATH",
+    )
+    reference_image_2: bpy.props.StringProperty(
+        name="Ref 2 (Style)",
+        description="Optional second reference photo for color palette, terrain geology, or art direction",
+        default="",
+        subtype="FILE_PATH",
+    )
+    reference_image_3: bpy.props.StringProperty(
+        name="Ref 3 (Props)",
+        description="Optional third reference photo for hero landmarks, rock formations, or vegetation style",
         default="",
         subtype="FILE_PATH",
     )
@@ -231,7 +243,11 @@ class AIBIOME_PT_main_panel(bpy.types.Panel):
         gen_box = layout.box()
         gen_box.label(text="Vercel AI Environment Prompt", icon="WORLD_DATA")
         gen_box.prop(props, "prompt", text="")
-        gen_box.prop(props, "reference_image", text="Ref Image")
+        gen_box.prop(props, "reference_image", text="Ref 1 (Mood)")
+        if props.reference_image.strip() or props.reference_image_2.strip():
+            gen_box.prop(props, "reference_image_2", text="Ref 2 (Style)")
+        if props.reference_image_2.strip() or props.reference_image_3.strip():
+            gen_box.prop(props, "reference_image_3", text="Ref 3 (Props)")
 
         opt_row = gen_box.row(align=True)
         opt_row.prop(props, "randomize_seed")
