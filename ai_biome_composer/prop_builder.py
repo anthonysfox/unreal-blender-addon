@@ -2670,12 +2670,12 @@ def create_ecosystem_node_group(
         row_y -= 720.0
         seed_step += 53
 
-    # Community C: Under-Canopy Leaf Litter, Twigs & Woodland Pebbles (or arid/snow/volcanic debris)
+    # Community C: Under-Canopy Leaf Litter, Twigs & Woodland Pebbles (organic drifts letting soil, grass & ferns breathe!)
     if groundcover_col is not None:
         gc_inst, _ = _build_scatter_branch(
             prop_col=groundcover_col,
-            density=3.2,
-            min_dist=0.24,
+            density=1.4,
+            min_dist=0.40,
             min_scale=0.72,
             max_scale=1.22,
             min_h=0.01,
@@ -2686,9 +2686,9 @@ def create_ecosystem_node_group(
             y_row=row_y,
             exclude_submerged=True,
             clump_noise_scale=0.14,
-            clump_from_min=0.36,
-            clump_from_max=0.62,
-            clump_to_min=0.03,
+            clump_from_min=0.42,
+            clump_from_max=0.68,
+            clump_to_min=0.0,
             clump_offset=(-63.0, 52.0, -19.0),
             avoid_points=t1_t2_obstacles,
             avoid_radius=0.75,
