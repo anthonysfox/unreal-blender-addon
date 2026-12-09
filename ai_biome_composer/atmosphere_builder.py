@@ -97,12 +97,38 @@ def setup_world_sky(
         tint = nodes.new("ShaderNodeMix")
         tint.data_type = "RGBA"
         tint.blend_type = "MULTIPLY"
-        tint.location = (120, 0)
+        tint.location = (60, 40)
         get_socket(tint.inputs, "Factor", socket_type="VALUE").default_value = 0.14
         links.new(env_tex.outputs["Color"], get_socket(tint.inputs, "A", socket_type="RGBA"))
         get_socket(tint.inputs, "B", socket_type="RGBA").default_value = rgba(atmo.sky_tint)
 
-        links.new(get_socket(tint.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])
+        # Gently blend lower HDRI horizon band (Generated.Z -0.02..0.06) toward atmospheric haze so blurry ground HDRI hills never clash with 3D horizon peaks
+        sep_hdri = nodes.new("ShaderNodeSeparateXYZ")
+        sep_hdri.location = (-440, -240)
+        links.new(tex_coord.outputs["Generated"], sep_hdri.inputs["Vector"])
+
+        hdri_haze_band = nodes.new("ShaderNodeMapRange")
+        hdri_haze_band.location = (-180, -240)
+        hdri_haze_band.clamp = True
+        hdri_haze_band.interpolation_type = "SMOOTHSTEP"
+        hdri_haze_band.inputs["From Min"].default_value = -0.02
+        hdri_haze_band.inputs["From Max"].default_value = 0.06
+        hdri_haze_band.inputs["To Min"].default_value = 0.68
+        hdri_haze_band.inputs["To Max"].default_value = 0.0
+        links.new(sep_hdri.outputs["Z"], hdri_haze_band.inputs["Value"])
+
+        horizon_haze_col = tuple(
+            min(1.0, max(0.05, fc * 0.65 + st * 0.35))
+            for fc, st in zip(atmo.fog_color, atmo.sky_tint)
+        )
+        hdri_horizon_mix = nodes.new("ShaderNodeMix")
+        hdri_horizon_mix.data_type = "RGBA"
+        hdri_horizon_mix.location = (220, 0)
+        links.new(hdri_haze_band.outputs["Result"], get_socket(hdri_horizon_mix.inputs, "Factor", socket_type="VALUE"))
+        links.new(get_socket(tint.outputs, "Result", socket_type="RGBA"), get_socket(hdri_horizon_mix.inputs, "A", socket_type="RGBA"))
+        get_socket(hdri_horizon_mix.inputs, "B", socket_type="RGBA").default_value = rgba(horizon_haze_col)
+
+        links.new(get_socket(hdri_horizon_mix.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])
         bg.inputs["Strength"].default_value = max(0.85, asset_cfg.hdri_strength)
         print(f"[AI Biome Composer] World sky: HDRI ({asset_cfg.hdri_id or Path(hdri_path).name})")
     else:
@@ -293,31 +319,34 @@ def build_fog_domain(
     sep.location = (-400, 120)
     links.new(tex_coord.outputs["Generated"], sep.inputs["Vector"])
 
-    # Visible wispy valley mist hovering above water & between trunks while fading cleanly to 0.0 below upper sky!
-    effective_fog = min(0.0040, max(0.0008, atmo.fog_density * 0.35))
+    # Wispy water-hugging valley mist: lower peak density (<=0.0022), tighter height band, clear sunlit pockets!
+    effective_fog = min(0.0022, max(0.0005, atmo.fog_density * 0.22))
     height_falloff = nodes.new("ShaderNodeMapRange")
     height_falloff.location = (-160, 140)
     height_falloff.clamp = True
     height_falloff.interpolation_type = "SMOOTHSTEP"
     height_falloff.inputs["From Min"].default_value = 0.0
-    height_falloff.inputs["From Max"].default_value = max(0.38, min(0.72, atmo.fog_height_falloff * 0.85))
+    height_falloff.inputs["From Max"].default_value = max(0.22, min(0.45, atmo.fog_height_falloff * 0.55))
     height_falloff.inputs["To Min"].default_value = effective_fog
     height_falloff.inputs["To Max"].default_value = 0.0
     links.new(sep.outputs["Z"], height_falloff.inputs["Value"])
 
-    # Subtle wispy cloudiness in the mist
+    # High-contrast wispy mist ribbons (To Min = 0.08 opens clear dark water/canopy pockets between mist banks!)
     mist_noise = nodes.new("ShaderNodeTexNoise")
     mist_noise.location = (-400, -140)
-    mist_noise.inputs["Scale"].default_value = 3.2
-    mist_noise.inputs["Detail"].default_value = 4.0
-    mist_noise.inputs["Roughness"].default_value = 0.55
+    mist_noise.inputs["Scale"].default_value = 2.4
+    mist_noise.inputs["Detail"].default_value = 5.0
+    mist_noise.inputs["Roughness"].default_value = 0.58
     links.new(tex_coord.outputs["Generated"], mist_noise.inputs["Vector"])
 
     mist_mod = nodes.new("ShaderNodeMapRange")
     mist_mod.location = (-160, -140)
     mist_mod.clamp = True
-    mist_mod.inputs["To Min"].default_value = 0.55
-    mist_mod.inputs["To Max"].default_value = 1.35
+    mist_mod.interpolation_type = "SMOOTHSTEP"
+    mist_mod.inputs["From Min"].default_value = 0.34
+    mist_mod.inputs["From Max"].default_value = 0.72
+    mist_mod.inputs["To Min"].default_value = 0.08
+    mist_mod.inputs["To Max"].default_value = 1.45
     links.new(mist_noise.outputs["Fac"], mist_mod.inputs["Value"])
 
     final_density = nodes.new("ShaderNodeMath")
@@ -607,29 +636,42 @@ def score_camera_candidate(
         if s.distance < 1.8:
             return -1_000_000.0
 
-    # 2. Hard reject: tile edge / void on lower or mid horizon rows (outer 8% border of terrain_size)
+    # 2. Hard reject: tile edge / void on lower or mid horizon rows (outer 8% border of hero terrain_size, allowing Distant Horizon hits!)
     edge_limit = float(terrain_size) * 0.42
     for s in samples:
         if s.row in {1, 2}:
             if not s.hit:
                 return -1_000_000.0
-            if max(abs(s.hit_x), abs(s.hit_y)) > edge_limit:
+            if s.hit_name != "AI_Biome_Distant_Horizon" and max(abs(s.hit_x), abs(s.hit_y)) > edge_limit:
                 return -1_000_000.0
 
     score = 0.0
     total = float(len(samples))
 
-    # 3. Depth layering across near (8-22m), mid (22-65m), and far (65m+) hit bands
+    # 3. Multi-plane depth layering (foreground 8-22m -> midground 22-65m -> far ridge/distant vista 65m+)
     hit_dists = [s.distance for s in samples if s.hit]
     if hit_dists:
         has_near = any(8.0 <= d < 22.0 for d in hit_dists)
         has_mid = any(22.0 <= d < 65.0 for d in hit_dists)
         has_far = any(d >= 65.0 for d in hit_dists)
         score += 8.5 * (int(has_near) + int(has_mid) + int(has_far))
+        if has_near and has_mid and has_far:
+            score += 8.0  # Bonus for true multi-plane foreground -> mid -> distant mountain depth
+        if any(s.hit and s.hit_name == "AI_Biome_Distant_Horizon" for s in samples):
+            score += 6.0
         spread = max(hit_dists) - min(hit_dists)
         score += min(6.0, spread / 10.0)
         if max(hit_dists) < 14.0:
             score -= 16.0
+
+    # Penalize views staring into a close bare perimeter berm blocking the upper background
+    close_top_hits = sum(
+        1
+        for s in samples
+        if s.row == 0 and s.hit and s.distance < 38.0 and s.hit_name == "AI_Biome_Terrain"
+    )
+    if close_top_hits >= 3:
+        score -= 26.0
 
     # 4. Sky balance: reward healthy 18%-40% sky-hit ratio (primarily in top row)
     sky_hits = sum(1 for s in samples if not s.hit)
@@ -666,12 +708,12 @@ def score_camera_candidate(
         if lower_mid_water >= 2:
             score += 4.0
 
-    # 6. Hero landmark sightline + Rule-of-Thirds horizontal offset bonus
+    # 6. Hero landmark priority sightline + Rule-of-Thirds horizontal offset bonus (guarantees Shot #1 frames hero landmarks!)
     if landmark_visible:
-        score += 20.0
+        score += 42.0
         if landmark_third_offset is not None:
             third_err = abs(abs(float(landmark_third_offset)) - 0.33)
-            score += max(0.0, 1.0 - third_err / 0.35) * 10.0
+            score += max(0.0, 1.0 - third_err / 0.35) * 14.0
 
     # 7. Lighting angle: reward cross-lighting & soft semi-backlighting (60-135 deg) over flat front lighting (< 30 deg)
     fx, fy = forward_xy
@@ -905,13 +947,13 @@ def setup_hero_camera(
     cinematic_lens = max(35.0, min(45.0, float(focal_length or 38.0)))
     cam_obj.data.lens = cinematic_lens
     cam_obj.data.clip_start = 0.2
-    cam_obj.data.clip_end = max(1000.0, terrain_spec.size * 12.0)
+    cam_obj.data.clip_end = max(3500.0, terrain_spec.size * 22.0)
 
     has_water = atmosphere is not None and atmosphere.water_type == "WATER"
     has_surface = atmosphere is not None and atmosphere.water_type != "NONE"
     water_z = (terrain_spec.height_scale * atmosphere.water_level_ratio) if has_surface else -100.0
     sun_dir_xy = _get_sun_horizontal_dir(atmosphere)
-    max_ray_dist = max(400.0, terrain_spec.size * 2.4)
+    max_ray_dist = max(2200.0, terrain_spec.size * 12.0)
 
     # Temporarily hide atmospheric helper boxes so sky & terrain raycasts never strike Fog_Domain or Cloud_Gobo!
     helper_restore: list[tuple[Any, bool]] = []
@@ -1107,14 +1149,14 @@ def setup_hero_camera(
                     continue
                 to_lm = lm_pt - cam_pos
                 lm_dist = to_lm.length
-                if lm_dist < 5.0 or lm_dist > terrain_spec.size * 0.75:
+                if lm_dist < 10.0 or lm_dist > 50.0:
                     continue
                 lm_dir = to_lm / lm_dist
                 fwd_dot = lm_dir.dot(fwd)
                 if fwd_dot <= 0.65:
                     continue
                 lat_ratio = (lm_dir.dot(right_vec) / max(0.2, fwd_dot)) / max(0.1, half_tan_x)
-                if abs(lat_ratio) > 0.85:
+                if abs(lat_ratio) > 0.70:
                     continue
                 # Cast sightline ray to confirm landmark isn't hidden behind a dense tree/ridge
                 hit, hloc, _n, _p, _o, _m = scene.ray_cast(
