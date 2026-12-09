@@ -347,18 +347,27 @@ def generate_tree_skeleton(
     s_dx = math.cos(s_ang) * s_amp
     s_dy = math.sin(s_ang) * s_amp
 
-    # 1. Build slope-safe rooted trunk starting at Z = -0.55m up to clear_z (or full central leader for conifers)
+    # 1. Build slope-safe rooted trunk starting at Z = -0.55m with organic lower-trunk lean, S-sway & crook
     nodes: list[TreeNode] = [TreeNode(pos=(0.0, 0.0, -0.55), parent=-1, order=0)]
     spine_top_z = (h * 0.94) if params["central_leader"] else (clear_z + seg_len * 1.4)
     trunk_steps = max(5, int(math.ceil((spine_top_z + 0.55) / seg_len)))
+    bow_ang = lean_ang + rng.uniform(-1.3, 1.3)
+    bow_amp = rng.uniform(0.14, 0.36) if not params["central_leader"] else rng.uniform(0.06, 0.16)
+    bow_dx = math.cos(bow_ang) * bow_amp
+    bow_dy = math.sin(bow_ang) * bow_amp
+    walk_x = 0.0
+    walk_y = 0.0
 
     for step in range(1, trunk_steps + 1):
         t = step / float(trunk_steps)
         z = -0.55 + t * (spine_top_z + 0.55)
         curve_t = max(0.0, z / max(1.0, h))
-        sway = math.sin(curve_t * math.pi * 1.35)
-        x = lean_dx * (curve_t ** 1.25) + s_dx * sway + rng.uniform(-0.04, 0.04) * curve_t
-        y = lean_dy * (curve_t ** 1.25) + s_dy * sway + rng.uniform(-0.04, 0.04) * curve_t
+        sway = math.sin(curve_t * math.pi * 1.45)
+        lower_bow = math.sin(min(1.0, t) * math.pi)
+        walk_x += rng.uniform(-0.045, 0.045) * (0.4 + curve_t)
+        walk_y += rng.uniform(-0.045, 0.045) * (0.4 + curve_t)
+        x = lean_dx * (curve_t ** 1.12) + s_dx * sway * 1.38 + bow_dx * lower_bow + walk_x
+        y = lean_dy * (curve_t ** 1.12) + s_dy * sway * 1.38 + bow_dy * lower_bow + walk_y
         parent_idx = len(nodes) - 1
         nodes.append(TreeNode(pos=(x, y, z), parent=parent_idx, order=0))
         nodes[parent_idx].children.append(len(nodes) - 1)
@@ -741,7 +750,7 @@ def create_tree_skin_node_group(
     links.new(group_in.outputs["Geometry"], set_curve_pos.inputs["Geometry"])
     links.new(gnarl_scale.outputs["Vector"], set_curve_pos.inputs["Offset"])
 
-    # Root-base exponential flare (Z = -0.55..1.45m -> 1.48..1.0) * Bark Thickness * spline Radius
+    # Root-base exponential buttress flare (Z = -0.55..1.35m -> 1.68..1.0) * Bark Thickness * spline Radius
     in_rad = nodes.new("GeometryNodeInputRadius")
     in_rad.location = (-1140, 140)
 
@@ -750,8 +759,8 @@ def create_tree_skin_node_group(
     flare_map.clamp = True
     flare_map.interpolation_type = "SMOOTHSTEP"
     flare_map.inputs["From Min"].default_value = -0.55
-    flare_map.inputs["From Max"].default_value = 1.45
-    flare_map.inputs["To Min"].default_value = 1.48
+    flare_map.inputs["From Max"].default_value = 1.35
+    flare_map.inputs["To Min"].default_value = 1.68
     flare_map.inputs["To Max"].default_value = 1.0
     links.new(sep_pos.outputs["Z"], flare_map.inputs["Value"])
 
@@ -859,18 +868,18 @@ def create_tree_skin_node_group(
     bark_sep.location = (420, 440)
     links.new(bark_pos.outputs["Position"], bark_sep.inputs["Vector"])
 
-    # Stretch vertically for organic trunk fluting & fissured ridges
+    # Stretch vertically for organic trunk buttress fluting & fissured bark ridges
     flute_vec = nodes.new("ShaderNodeVectorMath")
     flute_vec.operation = "MULTIPLY"
     flute_vec.location = (420, 620)
-    flute_vec.inputs[1].default_value = (3.4, 3.4, 0.55)
+    flute_vec.inputs[1].default_value = (4.0, 4.0, 0.45)
     links.new(bark_pos.outputs["Position"], flute_vec.inputs[0])
 
     bark_noise = nodes.new("ShaderNodeTexNoise")
     bark_noise.location = (600, 620)
     set_enum_safe(bark_noise, "noise_type", ("RIDGED_MULTIFRACTAL", "FBM"))
-    bark_noise.inputs["Scale"].default_value = 1.8
-    bark_noise.inputs["Detail"].default_value = 5.0
+    bark_noise.inputs["Scale"].default_value = 2.0
+    bark_noise.inputs["Detail"].default_value = 6.0
     links.new(flute_vec.outputs["Vector"], bark_noise.inputs["Vector"])
 
     bark_centered = nodes.new("ShaderNodeMath")
@@ -883,9 +892,9 @@ def create_tree_skin_node_group(
     root_boost.location = (600, 420)
     root_boost.clamp = True
     root_boost.interpolation_type = "SMOOTHSTEP"
-    root_boost.inputs["From Min"].default_value = -0.2
+    root_boost.inputs["From Min"].default_value = -0.3
     root_boost.inputs["From Max"].default_value = 1.6
-    root_boost.inputs["To Min"].default_value = 2.4
+    root_boost.inputs["To Min"].default_value = 3.4
     root_boost.inputs["To Max"].default_value = 0.65
     links.new(bark_sep.outputs["Z"], root_boost.inputs["Value"])
 
