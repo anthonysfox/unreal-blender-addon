@@ -26,6 +26,7 @@ def setup_world_sky(
     style_mode: str = "PHOTOREAL",
     hdri_path: Path | None = None,
     assets: PolyHavenAssetsSpec | None = None,
+    has_key_sun: bool = False,
     world_name: str = "AI_Biome_World",
 ) -> bpy.types.World:
     """Configure a real 360-degree Poly Haven HDRI (in Photoreal when downloaded) or Blender 5.0 Physical Sky."""
@@ -94,8 +95,9 @@ def setup_world_sky(
         sky.location = (-560, 120)
         set_enum_safe(sky, "sky_type", ("NISHITA", "MULTIPLE_SCATTERING", "HOSEK_WILKIE"))
 
+        # Blender 5.3 EEVEE & Cycles both evaluate Sky.sun_disc for real lighting; disable sun_disc if a separate Key Sun is active!
         if hasattr(sky, "sun_disc"):
-            sky.sun_disc = True
+            sky.sun_disc = not has_key_sun
         if hasattr(sky, "sun_size"):
             sky.sun_size = math.radians(1.2 if is_stylized else 0.70)
         if hasattr(sky, "sun_intensity"):
@@ -518,8 +520,14 @@ def apply_scene_optimizations(scene: bpy.types.Scene, performance_tier: str = "B
                     setattr(cycles, attr, val)
                 except Exception:
                     pass
+        # Blender 5.3 GPU Compute viewport DLSS denoiser (strictly preview_denoiser only, safely enum-checked!)
+        if getattr(cycles, "device", "") == "GPU" and hasattr(cycles, "preview_denoiser"):
+            try:
+                set_enum_safe(cycles, "preview_denoiser", ("DLSS", "OPTIX", "OPENIMAGEDENOISE", "AUTO"))
+            except Exception:
+                pass
 
-    # EEVEE optimizations (Blender 5.0 EEVEE Next safe attribute checks)
+    # EEVEE optimizations (Blender 5.0–5.3 EEVEE safe attribute checks)
     eevee = getattr(scene, "eevee", None)
     if eevee is not None:
         if hasattr(eevee, "volumetric_tile_size"):

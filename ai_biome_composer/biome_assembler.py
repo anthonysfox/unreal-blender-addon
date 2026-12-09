@@ -29,6 +29,32 @@ BIOME_COLLECTION_NAME = "AI_Biome"
 TERRAIN_OBJECT_NAME = "AI_Biome_Terrain"
 
 
+def _log_gn_modifier_warnings(collection: bpy.types.Collection) -> list[str]:
+    """Inspect Blender 5.2+/5.3 node_warnings on generated Geometry Nodes modifiers for instant console diagnostics."""
+    logged: list[str] = []
+    target_names = {"AI_Terrain", "AI_Biome_Ecosystem", "AI_Tree_Skin"}
+
+    def _walk(col: bpy.types.Collection) -> None:
+        for obj in getattr(col, "objects", ()):
+            for mod in getattr(obj, "modifiers", ()):
+                if mod.type != "NODES":
+                    continue
+                if mod.name not in target_names and not mod.name.startswith("AI_Scatter_"):
+                    continue
+                warnings = getattr(mod, "node_warnings", None) or ()
+                for warn in warnings:
+                    msg = getattr(warn, "message", str(warn))
+                    wtype = getattr(warn, "type", "WARNING")
+                    entry = f"[AI Biome Composer] GN {wtype} on {obj.name}.{mod.name}: {msg}"
+                    print(entry)
+                    logged.append(entry)
+        for child in getattr(col, "children", ()):
+            _walk(child)
+
+    _walk(collection)
+    return logged
+
+
 def build_biome_in_scene(
     scene: bpy.types.Scene,
     spec: BiomeSpec,
@@ -95,6 +121,7 @@ def build_biome_in_scene(
         style_mode=active_style,
         hdri_path=bundle.hdri_path if using_hdri else None,
         assets=spec.assets,
+        has_key_sun=using_hdri,
     )
     build_key_sun_light(spec.atmosphere, collection=col, enabled=using_hdri)
     build_fog_domain(spec.terrain, spec.atmosphere, collection=col)
@@ -121,6 +148,13 @@ def build_biome_in_scene(
         props.last_mood_summary = spec.mood_summary
         props.last_spec_json = json.dumps(spec.to_dict(), indent=2)
 
+    # Surface any Blender 5.2+/5.3 Geometry Nodes warnings on generated modifiers to the console
+    try:
+        bpy.context.view_layer.update()
+        _log_gn_modifier_warnings(col)
+    except Exception:
+        pass
+
     return col
 
 
@@ -146,6 +180,7 @@ def apply_atmosphere_only(
         style_mode=active_style,
         hdri_path=bundle.hdri_path if using_hdri else None,
         assets=spec.assets,
+        has_key_sun=using_hdri,
     )
     build_key_sun_light(atmo, collection=col, enabled=using_hdri)
     build_fog_domain(spec.terrain, atmo, collection=col)

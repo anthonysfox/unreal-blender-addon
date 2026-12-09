@@ -91,48 +91,93 @@ def add_interface_socket(
     return sock
 
 
-def set_modifier_input(modifier: Any, socket_name: str, value: Any) -> bool:
-    """Set a Geometry Nodes modifier input by interface socket name across Blender 4.x and 5.0."""
+def _find_modifier_socket_identifier(modifier: Any, socket_name: str) -> str | None:
     node_group = getattr(modifier, "node_group", None)
     if node_group is None:
-        return False
-
-    identifier = None
+        return None
     for item in node_group.interface.items_tree:
         if item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name == socket_name:
-            identifier = item.identifier
-            break
+            return item.identifier
+    return None
 
+
+def get_modifier_input(modifier: Any, socket_name: str, default: Any = None) -> Any:
+    """Read a Geometry Nodes modifier input cleanly across Blender 5.0–5.3+ (RNA properties first)."""
+    identifier = _find_modifier_socket_identifier(modifier, socket_name)
+    if not identifier:
+        return default
+
+    # Blender 5.2+/5.3 RNA properties path (avoids TypeError from direct IDProperty modifier["Socket_X"] indexing)
+    props = getattr(modifier, "properties", None)
+    if props is not None and hasattr(props, "inputs"):
+        inp = getattr(props.inputs, identifier, None)
+        if inp is not None and hasattr(inp, "value"):
+            try:
+                return inp.value
+            except Exception:
+                pass
+
+    # Blender 5.0–5.1 fallback
+    try:
+        return modifier[identifier]
+    except Exception:
+        pass
+
+    node_group = getattr(modifier, "node_group", None)
+    if node_group is not None:
+        for item in node_group.interface.items_tree:
+            if item.item_type == "SOCKET" and item.identifier == identifier and hasattr(item, "default_value"):
+                return item.default_value
+    return default
+
+
+def set_modifier_input(modifier: Any, socket_name: str, value: Any) -> bool:
+    """Set a Geometry Nodes modifier input by interface socket name across Blender 5.0–5.3+ and refresh depsgraph."""
+    identifier = _find_modifier_socket_identifier(modifier, socket_name)
     if not identifier:
         return False
 
-    # Blender 5.0 RNA properties path (if available)
+    updated = False
+    # Blender 5.2+/5.3 RNA properties path (required where direct modifier["Socket_X"] raises TypeError)
     props = getattr(modifier, "properties", None)
     if props is not None and hasattr(props, "inputs"):
         inp = getattr(props.inputs, identifier, None)
         if inp is not None and hasattr(inp, "value"):
             try:
                 inp.value = value
-                return True
+                updated = True
             except Exception:
                 pass
 
-    # Standard modifier identifier assignment
-    try:
-        modifier[identifier] = value
-        return True
-    except Exception:
-        pass
+    # Blender 5.0–5.1 fallback
+    if not updated:
+        try:
+            modifier[identifier] = value
+            updated = True
+        except Exception:
+            pass
 
-    # Fallback: update default value on the dedicated node group socket itself
-    for item in node_group.interface.items_tree:
-        if item.item_type == "SOCKET" and item.identifier == identifier and hasattr(item, "default_value"):
+    # Last-resort fallback: update default value on the dedicated node group socket itself
+    if not updated:
+        node_group = getattr(modifier, "node_group", None)
+        if node_group is not None:
+            for item in node_group.interface.items_tree:
+                if item.item_type == "SOCKET" and item.identifier == identifier and hasattr(item, "default_value"):
+                    try:
+                        item.default_value = value
+                        updated = True
+                        break
+                    except Exception:
+                        pass
+
+    if updated:
+        owner = getattr(modifier, "id_data", None)
+        if owner is not None and hasattr(owner, "update_tag"):
             try:
-                item.default_value = value
-                return True
+                owner.update_tag()
             except Exception:
                 pass
-    return False
+    return updated
 
 
 def get_or_create_collection(name: str, parent: Any | None = None):
@@ -162,6 +207,8 @@ def clear_collection_objects(collection: Any) -> None:
             if data is not None and data.users == 0:
                 if isinstance(data, bpy.types.Mesh):
                     bpy.data.meshes.remove(data)
+                elif isinstance(data, bpy.types.Curve):
+                    bpy.data.curves.remove(data)
                 elif isinstance(data, bpy.types.Camera):
                     bpy.data.cameras.remove(data)
                 elif isinstance(data, bpy.types.Light):
