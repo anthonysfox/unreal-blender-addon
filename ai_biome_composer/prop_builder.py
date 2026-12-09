@@ -1585,6 +1585,7 @@ def _build_aux_ecology_collections(
                 is_stylized=is_stylized,
                 materials=(grass_mat,),
             )
+            reed_mesh.transform(Matrix.Diagonal((1.05, 1.05, 1.55, 1.0)))  # 0.55-0.95m riparian bank sedges/reeds
             link_object_exclusively(bpy.data.objects.new(reed_mesh.name, reed_mesh), bank_reeds_col)
         rng_bf = random.Random(8711)
         bf_mesh = _build_fern_rosette_mesh(
@@ -1593,9 +1594,10 @@ def _build_aux_ecology_collections(
             is_stylized=is_stylized,
             materials=(fern_mat,),
         )
+        bf_mesh.transform(Matrix.Diagonal((1.15, 1.15, 1.25, 1.0)))
         link_object_exclusively(bpy.data.objects.new(bf_mesh.name, bf_mesh), bank_reeds_col)
 
-    # 3b. Trunk-Base Collar Dressing (ankle-height arching ferns, low herbs, dry woodland stones, bark twigs, leaf litter)
+    # 3b. Fuller Trunk-Base Collar Dressing (0.45-0.75m arching ferns, low woody brush sprigs, herbs, stones, twigs)
     trunk_collar_col: bpy.types.Collection | None = None
     if style_key != "NONE":
         trunk_collar_col = get_or_create_collection(f"{prefix}_Trunk_Collar", parent=parent_collection)
@@ -1604,7 +1606,12 @@ def _build_aux_ecology_collections(
         fern_mat = secondary_gc_mat if style_key == "AUTUMN_LEAF_LITTER" else primary_gc_mat
         rng_tc1 = random.Random(8801)
         tc_fern = _build_fern_rosette_mesh(f"{prefix}_CollarFern", rng_tc1, is_stylized=is_stylized, materials=(fern_mat,))
+        tc_fern.transform(Matrix.Diagonal((1.28, 1.28, 1.38, 1.0)))  # ~0.45-0.65m taller trunk-hugging ferns
         link_object_exclusively(bpy.data.objects.new(tc_fern.name, tc_fern), trunk_collar_col)
+        rng_tc_br = random.Random(8829)
+        tc_brush = _build_shrub_mesh(f"{prefix}_CollarBrush", rng_tc_br, is_stylized=is_stylized, materials=(twig_mat, fern_mat))
+        tc_brush.transform(Matrix.Diagonal((0.46, 0.46, 0.44, 1.0)))  # ~0.45-0.72m low woody brush sprig
+        link_object_exclusively(bpy.data.objects.new(tc_brush.name, tc_brush), trunk_collar_col)
         rng_tc2 = random.Random(8843)
         tc_herb = _build_herb_cluster_mesh(f"{prefix}_CollarHerb", rng_tc2, materials=(herb_mat,))
         link_object_exclusively(bpy.data.objects.new(tc_herb.name, tc_herb), trunk_collar_col)
@@ -1619,7 +1626,7 @@ def _build_aux_ecology_collections(
             variant=2,
             materials=(dry_stone_mat,),
         )
-        st_mesh.transform(Matrix.Diagonal((0.52, 0.52, 0.48, 1.0)))
+        st_mesh.transform(Matrix.Diagonal((0.55, 0.55, 0.50, 1.0)))
         link_object_exclusively(bpy.data.objects.new(st_mesh.name, st_mesh), trunk_collar_col)
         if style_key == "AUTUMN_LEAF_LITTER":
             rng_al = random.Random(8977)
@@ -2486,16 +2493,21 @@ def create_ecosystem_node_group(
         w_clear = None if is_shore_rule else (layer.min_water_clearance if layer.min_water_clearance > 0.0 else None)
         # Prevent shoulder-to-shoulder trunk crowding on mature 10.5-15.5m canopy layers (scatter_order == 2)
         eff_min_dist = max(layer.min_distance, 4.8) if layer.scatter_order == 2 else layer.min_distance
+        # Guarantee practical bank placement for order-1 hero landmarks on hilly basins (reliable 3-6 anchors)
+        eff_max_slope = max(layer.max_slope_deg, 30.0) if layer.scatter_order == 1 else layer.max_slope_deg
+        eff_density = max(layer.density, 0.004) if (layer.scatter_order == 1 and eff_min_dist >= 10.0) else layer.density
+        # Let forested canopy trees crest surrounding hill rims organically instead of stopping on a bare berm!
+        eff_max_h = max(layer.max_height_ratio, 0.92) if (layer.scatter_order == 2 and layer.max_height_ratio >= 0.75) else layer.max_height_ratio
 
         inst_out, pts_out = _build_scatter_branch(
             prop_col=col,
-            density=layer.density,
+            density=eff_density,
             min_dist=eff_min_dist,
             min_scale=layer.min_scale,
             max_scale=layer.max_scale,
             min_h=layer.min_height_ratio,
-            max_h=layer.max_height_ratio,
-            max_slope=layer.max_slope_deg,
+            max_h=eff_max_h,
+            max_slope=eff_max_slope,
             align_to_normal=layer.align_to_normal,
             seed_offset=seed_step,
             y_row=row_y,
@@ -2551,14 +2563,15 @@ def create_ecosystem_node_group(
         row_y -= 720.0
         seed_step += 53
 
-    # --- Shoreline Ecology (strongly clumped boulders + gravel bars + open bank gaps — breaks up "pearl necklace"!) ---
+    # --- Shoreline Ecology (clustered dark wet granite boulders + boulder-anchored gravel bars + tall bank reeds!) ---
+    shore_pts_out = None
     if atmosphere.water_type == "WATER" and shore_col is not None:
-        shore_inst, _ = _build_scatter_branch(
+        shore_inst, shore_pts_out = _build_scatter_branch(
             prop_col=shore_col,
-            density=0.26,
-            min_dist=0.72,
-            min_scale=0.35,
-            max_scale=2.15,
+            density=0.68,
+            min_dist=0.52,
+            min_scale=0.45,
+            max_scale=2.35,
             min_h=0.0,
             max_h=0.85,
             max_slope=55.0,
@@ -2567,10 +2580,10 @@ def create_ecosystem_node_group(
             y_row=row_y,
             exclude_submerged=False,
             shoreline_only=True,
-            clump_noise_scale=0.14,
-            clump_from_min=0.42,
-            clump_from_max=0.68,
-            clump_to_min=0.0,
+            clump_noise_scale=0.10,
+            clump_from_min=0.32,
+            clump_from_max=0.60,
+            clump_to_min=0.05,
             avoid_points=t1_t2_obstacles,
             avoid_radius=1.1,
         )
@@ -2581,10 +2594,10 @@ def create_ecosystem_node_group(
     if atmosphere.water_type == "WATER" and shore_gravel_col is not None:
         gravel_inst, _ = _build_scatter_branch(
             prop_col=shore_gravel_col,
-            density=0.90,
-            min_dist=0.28,
-            min_scale=0.32,
-            max_scale=0.92,
+            density=1.6,
+            min_dist=0.22,
+            min_scale=0.36,
+            max_scale=0.98,
             min_h=0.0,
             max_h=0.85,
             max_slope=58.0,
@@ -2593,11 +2606,13 @@ def create_ecosystem_node_group(
             y_row=row_y,
             exclude_submerged=False,
             shoreline_only=True,
-            clump_noise_scale=0.18,
-            clump_from_min=0.42,
-            clump_from_max=0.68,
-            clump_to_min=0.0,
-            clump_offset=(19.0, -23.0, 7.0),
+            attract_points=shore_pts_out,
+            attract_min_dist=0.20,
+            attract_max_dist=2.8,
+            clump_noise_scale=0.12,
+            clump_from_min=0.30,
+            clump_from_max=0.62,
+            clump_to_min=0.05,
             avoid_points=t1_t2_obstacles,
             avoid_radius=0.80,
         )
@@ -2608,73 +2623,73 @@ def create_ecosystem_node_group(
     if atmosphere.water_type == "WATER" and bank_reeds_col is not None:
         reeds_inst, _ = _build_scatter_branch(
             prop_col=bank_reeds_col,
-            density=0.65,
-            min_dist=0.34,
-            min_scale=0.72,
-            max_scale=1.22,
+            density=1.6,
+            min_dist=0.22,
+            min_scale=0.95,
+            max_scale=1.65,
             min_h=0.0,
             max_h=0.85,
-            max_slope=42.0,
-            align_to_normal=0.25,
+            max_slope=44.0,
+            align_to_normal=0.22,
             seed_offset=seed_step,
             y_row=row_y,
             exclude_submerged=False,
-            min_water_clearance=0.04,
+            min_water_clearance=0.02,
             shoreline_only=True,
-            clump_noise_scale=0.16,
-            clump_from_min=0.40,
-            clump_from_max=0.66,
+            clump_noise_scale=0.12,
+            clump_from_min=0.38,
+            clump_from_max=0.64,
             clump_to_min=0.0,
             clump_offset=(-37.0, 29.0, 5.0),
             avoid_points=t1_t2_obstacles,
-            avoid_radius=0.90,
+            avoid_radius=0.85,
         )
         all_instances.append(reeds_inst)
         row_y -= 720.0
         seed_step += 53
 
-    # --- Trunk-Base Collar Dressing (ankle-height arching ferns, herbs, dry stones & twigs 0.35m-2.2m around trunks!) ---
+    # --- Fuller Trunk-Base Collar Dressing (0.45-0.75m ferns, woody brush, herbs, stones & twigs 0.25-2.4m around trunks!) ---
     if t2_combined is not None and trunk_collar_col is not None:
         collar_inst, _ = _build_scatter_branch(
             prop_col=trunk_collar_col,
-            density=2.8,
-            min_dist=0.24,
-            min_scale=0.72,
-            max_scale=1.22,
+            density=3.6,
+            min_dist=0.20,
+            min_scale=0.78,
+            max_scale=1.42,
             min_h=0.0,
-            max_h=0.92,
+            max_h=0.94,
             max_slope=48.0,
-            align_to_normal=0.50,
+            align_to_normal=0.48,
             seed_offset=seed_step,
             y_row=row_y,
             exclude_submerged=True,
             attract_points=t2_combined,
-            attract_min_dist=0.35,
-            attract_max_dist=2.2,
+            attract_min_dist=0.25,
+            attract_max_dist=2.4,
         )
         all_instances.append(collar_inst)
         row_y -= 720.0
         seed_step += 53
 
-    # --- Multi-Patch Ecological Groundcover Communities (strictly ankle/knee height 0.18-0.48m, distinct noise drifts!) ---
+    # --- High-Contrast Multi-Patch Ecological Groundcover (lush overlapping drifts alternating with clearings!) ---
     # Community A: Shade & Moist-Gully Arching Ferns + Broadleaf Forest Herbs
     if gc_shade_col is not None:
         shade_inst, _ = _build_scatter_branch(
             prop_col=gc_shade_col,
-            density=2.4,
-            min_dist=0.28,
+            density=4.8,
+            min_dist=0.16,
             min_scale=0.72,
-            max_scale=1.18,
+            max_scale=1.22,
             min_h=0.01,
-            max_h=0.76,
+            max_h=0.82,
             max_slope=42.0,
             align_to_normal=0.45,
             seed_offset=seed_step,
             y_row=row_y,
             exclude_submerged=True,
-            clump_noise_scale=0.13,
-            clump_from_min=0.40,
-            clump_from_max=0.66,
+            clump_noise_scale=0.072,
+            clump_from_min=0.46,
+            clump_from_max=0.62,
             clump_to_min=0.0,
             clump_offset=(11.0, 17.0, 3.0),
             moisture_or_canopy_affinity=t2_combined,
@@ -2689,20 +2704,20 @@ def create_ecosystem_node_group(
     if gc_grass_col is not None:
         grass_inst, _ = _build_scatter_branch(
             prop_col=gc_grass_col,
-            density=3.2,
-            min_dist=0.22,
+            density=5.4,
+            min_dist=0.15,
             min_scale=0.75,
-            max_scale=1.20,
+            max_scale=1.24,
             min_h=0.01,
-            max_h=0.78,
+            max_h=0.84,
             max_slope=44.0,
             align_to_normal=0.48,
             seed_offset=seed_step,
             y_row=row_y,
             exclude_submerged=True,
-            clump_noise_scale=0.15,
-            clump_from_min=0.38,
-            clump_from_max=0.64,
+            clump_noise_scale=0.080,
+            clump_from_min=0.46,
+            clump_from_max=0.62,
             clump_to_min=0.0,
             clump_offset=(47.0, -31.0, 13.0),
             avoid_points=t1_t2_obstacles,
