@@ -559,25 +559,35 @@ def build_terrain_material(
 
             nor_map_node = nodes.new("ShaderNodeNormalMap")
             nor_map_node.location = (920, -1160)
-            nor_map_node.inputs["Strength"].default_value = 0.65
+            nor_map_node.inputs["Strength"].default_value = 0.78
             links.new(get_socket(nor_mix.outputs, "Result", socket_type="RGBA"), nor_map_node.inputs["Color"])
             base_normal_sock = nor_map_node.outputs["Normal"]
 
         fine_bump = nodes.new("ShaderNodeBump")
         fine_bump.location = (1080, -1040)
-        fine_bump.inputs["Strength"].default_value = 0.30 if (low_pbr_bump or cliff_pbr_bump) else 0.45
-        fine_bump.inputs["Distance"].default_value = 0.05
+        fine_bump.inputs["Strength"].default_value = 0.38 if (low_pbr_bump or cliff_pbr_bump) else 0.52
+        fine_bump.inputs["Distance"].default_value = 0.06
         links.new(micro_noise.outputs["Fac"], fine_bump.inputs["Height"])
         if base_normal_sock is not None:
             links.new(base_normal_sock, fine_bump.inputs["Normal"])
 
         macro_bump = nodes.new("ShaderNodeBump")
         macro_bump.location = (1260, -920)
-        macro_bump.inputs["Strength"].default_value = min(0.75, max(0.45, spec.bump_strength * 0.9))
-        macro_bump.inputs["Distance"].default_value = 0.22
+        macro_bump.inputs["Strength"].default_value = min(0.85, max(0.55, spec.bump_strength * 1.05))
+        macro_bump.inputs["Distance"].default_value = 0.24
         links.new(get_socket(bump_gc.outputs, "Result", socket_type="VALUE"), macro_bump.inputs["Height"])
         links.new(fine_bump.outputs["Normal"], macro_bump.inputs["Normal"])
         links.new(macro_bump.outputs["Normal"], bsdf.inputs["Normal"])
+
+        # True Cycles micro-relief displacement from Poly Haven Displacement map (catches raking light on dirt/pebbles!)
+        disp_node = nodes.new("ShaderNodeDisplacement")
+        disp_node.location = (1540, -680)
+        disp_node.inputs["Midlevel"].default_value = 0.5
+        disp_node.inputs["Scale"].default_value = 0.14
+        links.new(get_socket(bump_gc.outputs, "Result", socket_type="VALUE"), disp_node.inputs["Height"])
+        links.new(disp_node.outputs["Displacement"], out.inputs["Displacement"])
+        if hasattr(mat, "displacement_method"):
+            set_enum_safe(mat, "displacement_method", ("BOTH", "BUMP"))
     else:
         soft_bump = nodes.new("ShaderNodeBump")
         soft_bump.location = (1060, -780)
@@ -1346,48 +1356,48 @@ def build_surface_plane_material(
         geom = nodes.new("ShaderNodeNewGeometry")
         geom.location = (-740, -180)
 
-        # Macro gentle swells
-        noise.inputs["Scale"].default_value = 1.8
-        noise.inputs["Detail"].default_value = 4.5
-        noise.inputs["Roughness"].default_value = 0.48
+        # Medium directional wind swells (scale 14)
+        noise.inputs["Scale"].default_value = 14.0 if not is_stylized else 4.0
+        noise.inputs["Detail"].default_value = 5.0
+        noise.inputs["Roughness"].default_value = 0.50
         links.new(geom.outputs["Position"], noise.inputs["Vector"])
 
-        # Fine high-frequency wind ripples to break up sky & tree reflections crisply
+        # Crisp high-frequency wind ripples (scale 76) so sunlight sparkles and tree/sky reflections break up sharply
         fine_ripple = nodes.new("ShaderNodeTexNoise")
         fine_ripple.location = (-440, -260)
-        fine_ripple.inputs["Scale"].default_value = 32.0 if not is_stylized else 12.0
-        fine_ripple.inputs["Detail"].default_value = 6.0
-        fine_ripple.inputs["Roughness"].default_value = 0.56
+        fine_ripple.inputs["Scale"].default_value = 76.0 if not is_stylized else 18.0
+        fine_ripple.inputs["Detail"].default_value = 7.0
+        fine_ripple.inputs["Roughness"].default_value = 0.58
         links.new(geom.outputs["Position"], fine_ripple.inputs["Vector"])
 
         fine_bump = nodes.new("ShaderNodeBump")
         fine_bump.location = (-40, -260)
-        fine_bump.inputs["Strength"].default_value = 0.068 if not is_stylized else 0.032
-        fine_bump.inputs["Distance"].default_value = 0.035
+        fine_bump.inputs["Strength"].default_value = 0.088 if not is_stylized else 0.036
+        fine_bump.inputs["Distance"].default_value = 0.024
         links.new(fine_ripple.outputs["Fac"], fine_bump.inputs["Height"])
 
         swell_bump = nodes.new("ShaderNodeBump")
         swell_bump.location = (200, -180)
-        swell_bump.inputs["Strength"].default_value = 0.055 if not is_stylized else 0.038
-        swell_bump.inputs["Distance"].default_value = 0.08
+        swell_bump.inputs["Strength"].default_value = 0.068 if not is_stylized else 0.042
+        swell_bump.inputs["Distance"].default_value = 0.055
         links.new(noise.outputs["Fac"], swell_bump.inputs["Height"])
         links.new(fine_bump.outputs["Normal"], swell_bump.inputs["Normal"])
         links.new(swell_bump.outputs["Normal"], bsdf.inputs["Normal"])
 
         if not is_stylized:
-            bsdf.inputs["Base Color"].default_value = (0.95, 0.99, 0.99, 1.0)
-            bsdf.inputs["Roughness"].default_value = 0.025
+            bsdf.inputs["Base Color"].default_value = (0.96, 0.995, 0.995, 1.0)
+            bsdf.inputs["Roughness"].default_value = 0.020
             bsdf.inputs["IOR"].default_value = 1.333
             if "Transmission Weight" in bsdf.inputs:
                 bsdf.inputs["Transmission Weight"].default_value = 1.0
 
-            # Cycles shadow-ray bypass: let direct sunlight illuminate shallow beds & submerged rocks!
+            # Cycles shadow-ray bypass: let direct sunlight illuminate shallow beds & submerged shoreline rocks!
             light_path = nodes.new("ShaderNodeLightPath")
             light_path.location = (460, 320)
 
             water_transp = nodes.new("ShaderNodeBsdfTransparent")
             water_transp.location = (460, -120)
-            water_transp.inputs["Color"].default_value = (0.88, 0.94, 0.95, 1.0)
+            water_transp.inputs["Color"].default_value = (0.92, 0.96, 0.96, 1.0)
 
             shadow_mix = nodes.new("ShaderNodeMixShader")
             shadow_mix.location = (740, 80)
@@ -1400,12 +1410,17 @@ def build_surface_plane_material(
                 links.remove(lnk)
             links.new(shadow_mix.outputs["Shader"], out.inputs["Surface"])
 
-            # Gentle low-density Volume Absorption on solidified water slab (crystal clear shallows -> rich biome deep)
+            # Clear cool-green/teal low-density absorption: shallow submerged stones stay crisp, deep water tints cleanly
             vol_abs = nodes.new("ShaderNodeVolumeAbsorption")
             vol_abs.location = (640, -280)
-            abs_col = tuple(max(0.26, min(0.88, c * 2.2 + 0.22)) for c in atmo.water_color)
+            wc = atmo.water_color
+            abs_col = (
+                max(0.32, min(0.86, wc[0] * 1.8 + 0.28)),
+                max(0.52, min(0.92, wc[1] * 1.9 + 0.40)),
+                max(0.54, min(0.94, wc[2] * 1.9 + 0.42)),
+            )
             vol_abs.inputs["Color"].default_value = rgba(abs_col)
-            vol_abs.inputs["Density"].default_value = 0.24
+            vol_abs.inputs["Density"].default_value = 0.16
             links.new(vol_abs.outputs["Volume"], out.inputs["Volume"])
         else:
             water_col = tuple(min(1.0, c * 1.45) for c in atmo.water_color)

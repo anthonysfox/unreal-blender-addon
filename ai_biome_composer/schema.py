@@ -379,6 +379,7 @@ class AtmosphereSpec:
 class BiomeSpec:
     biome_name: str = "Procedural Biome"
     mood_summary: str = "Atmospheric procedural environment."
+    art_direction_notes: str = ""
     style_mode: str = "PHOTOREAL"
     groundcover_style: str = "FOREST_MOSS_FERNS"
     terrain: TerrainSpec = field(default_factory=TerrainSpec)
@@ -399,9 +400,11 @@ class BiomeSpec:
                     props_list.append(PropLayerSpec.from_dict(item, idx=idx))
         biome_name = str(d.get("biome_name") or "AI Biome").strip()[:48]
         mood_summary = str(d.get("mood_summary") or "").strip()[:240]
+        art_notes = str(d.get("art_direction_notes") or "").strip()[:420]
         return cls(
             biome_name=biome_name or "AI Biome",
             mood_summary=mood_summary,
+            art_direction_notes=art_notes,
             style_mode=_choose(d.get("style_mode"), STYLE_MODES, "PHOTOREAL"),
             groundcover_style=_choose(d.get("groundcover_style"), GROUNDCOVER_STYLES, "FOREST_MOSS_FERNS"),
             terrain=TerrainSpec.from_dict(d.get("terrain")),
@@ -436,6 +439,10 @@ def get_biome_response_schema() -> dict[str, Any]:
             "mood_summary": {
                 "type": "STRING",
                 "description": "One concise sentence describing the terrain silhouette, props, and lighting.",
+            },
+            "art_direction_notes": {
+                "type": "STRING",
+                "description": "Brief 1-2 sentence artist/geologist sanity check verifying landform geology, 15-28% water-to-land balance, vivid seasonal foliage colors, hero prop visibility on dry flat banks, and non-grey lighting contrast.",
             },
             "camera_focal_length": {
                 "type": "NUMBER",

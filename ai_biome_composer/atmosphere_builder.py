@@ -50,7 +50,11 @@ def setup_world_sky(
     hdri_img = None
     if use_real_hdri:
         try:
-            hdri_img = bpy.data.images.load(str(hdri_path), check_existing=True)
+            loaded = bpy.data.images.load(str(hdri_path), check_existing=True)
+            # Guard against broken/0-pixel HDRI downloads falling back to flat grey!
+            img_size = getattr(loaded, "size", (0, 0))
+            if loaded is not None and img_size[0] > 0 and img_size[1] > 0:
+                hdri_img = loaded
         except Exception:
             hdri_img = None
 
@@ -72,29 +76,29 @@ def setup_world_sky(
         tint.data_type = "RGBA"
         tint.blend_type = "MULTIPLY"
         tint.location = (120, 0)
-        get_socket(tint.inputs, "Factor", socket_type="VALUE").default_value = 0.16
+        get_socket(tint.inputs, "Factor", socket_type="VALUE").default_value = 0.14
         links.new(env_tex.outputs["Color"], get_socket(tint.inputs, "A", socket_type="RGBA"))
         get_socket(tint.inputs, "B", socket_type="RGBA").default_value = rgba(atmo.sky_tint)
 
         links.new(get_socket(tint.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])
-        bg.inputs["Strength"].default_value = max(0.50, asset_cfg.hdri_strength)
+        bg.inputs["Strength"].default_value = max(0.85, asset_cfg.hdri_strength)
     else:
         elev_t = max(0.0, min(1.0, (atmo.sun_elevation_deg - 4.0) / 40.0))
-        base_sky_scale = 0.36 * (1.0 - elev_t) + 0.18 * elev_t
+        base_sky_scale = 0.52 * (1.0 - elev_t) + 0.28 * elev_t
         if is_stylized:
-            base_sky_scale *= 1.18
-        bg.inputs["Strength"].default_value = max(0.12, atmo.world_strength * base_sky_scale)
+            base_sky_scale *= 1.15
+        bg.inputs["Strength"].default_value = max(0.32, atmo.world_strength * base_sky_scale)
 
         sky = nodes.new("ShaderNodeTexSky")
-        sky.location = (-280, 0)
-        set_enum_safe(sky, "sky_type", ("MULTIPLE_SCATTERING", "NISHITA", "HOSEK_WILKIE"))
+        sky.location = (-560, 120)
+        set_enum_safe(sky, "sky_type", ("NISHITA", "MULTIPLE_SCATTERING", "HOSEK_WILKIE"))
 
         if hasattr(sky, "sun_disc"):
             sky.sun_disc = True
         if hasattr(sky, "sun_size"):
-            sky.sun_size = math.radians(1.2 if is_stylized else 0.65)
+            sky.sun_size = math.radians(1.2 if is_stylized else 0.70)
         if hasattr(sky, "sun_intensity"):
-            sky.sun_intensity = min(2.4, max(0.35, atmo.sun_intensity))
+            sky.sun_intensity = min(2.5, max(0.55, atmo.sun_intensity))
         if hasattr(sky, "sun_elevation"):
             sky.sun_elevation = math.radians(atmo.sun_elevation_deg)
         if hasattr(sky, "sun_rotation"):
@@ -102,20 +106,98 @@ def setup_world_sky(
         if hasattr(sky, "altitude"):
             sky.altitude = atmo.altitude_m
         if hasattr(sky, "air_density"):
-            sky.air_density = atmo.air_density
+            sky.air_density = min(2.0, max(0.6, atmo.air_density))
+        # Cap aerosol/dust density so eye-level horizon stays vivid blue/warm instead of flat grey haze!
+        capped_dust = min(1.8, max(0.35, atmo.dust_density))
         if hasattr(sky, "dust_density"):
-            sky.dust_density = min(4.5, atmo.dust_density)
+            sky.dust_density = capped_dust
+        if hasattr(sky, "aerosol_density"):
+            sky.aerosol_density = capped_dust
         if hasattr(sky, "ozone_density"):
-            sky.ozone_density = atmo.ozone_density * (1.35 if is_stylized else 1.0)
+            sky.ozone_density = max(1.2, atmo.ozone_density) * (1.35 if is_stylized else 1.15)
 
         tint = nodes.new("ShaderNodeMix")
         tint.data_type = "RGBA"
         tint.blend_type = "MULTIPLY"
-        tint.location = (20, 0)
-        get_socket(tint.inputs, "Factor", socket_type="VALUE").default_value = 0.65 if is_stylized else 0.45
+        tint.location = (-260, 120)
+        get_socket(tint.inputs, "Factor", socket_type="VALUE").default_value = 0.55 if is_stylized else 0.32
         links.new(sky.outputs["Color"], get_socket(tint.inputs, "A", socket_type="RGBA"))
         get_socket(tint.inputs, "B", socket_type="RGBA").default_value = rgba(atmo.sky_tint)
-        links.new(get_socket(tint.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])
+
+        # Layer subtle sunlit sky-dome clouds above the horizon so Physical Sky & water reflections always have real sky texture!
+        sky_coord = nodes.new("ShaderNodeTexCoord")
+        sky_coord.location = (-960, -240)
+        sep_sky = nodes.new("ShaderNodeSeparateXYZ")
+        sep_sky.location = (-780, -240)
+        links.new(sky_coord.outputs["Generated"], sep_sky.inputs["Vector"])
+
+        z_safe = nodes.new("ShaderNodeMath")
+        z_safe.operation = "MAXIMUM"
+        z_safe.location = (-600, -340)
+        z_safe.inputs[1].default_value = 0.08
+        links.new(sep_sky.outputs["Z"], z_safe.inputs[0])
+
+        cloud_u = nodes.new("ShaderNodeMath")
+        cloud_u.operation = "DIVIDE"
+        cloud_u.location = (-440, -180)
+        links.new(sep_sky.outputs["X"], cloud_u.inputs[0])
+        links.new(z_safe.outputs["Value"], cloud_u.inputs[1])
+
+        cloud_v = nodes.new("ShaderNodeMath")
+        cloud_v.operation = "DIVIDE"
+        cloud_v.location = (-440, -340)
+        links.new(sep_sky.outputs["Y"], cloud_v.inputs[0])
+        links.new(z_safe.outputs["Value"], cloud_v.inputs[1])
+
+        cloud_vec = nodes.new("ShaderNodeCombineXYZ")
+        cloud_vec.location = (-280, -260)
+        links.new(cloud_u.outputs["Value"], cloud_vec.inputs["X"])
+        links.new(cloud_v.outputs["Value"], cloud_vec.inputs["Y"])
+
+        sky_clouds = nodes.new("ShaderNodeTexNoise")
+        sky_clouds.location = (-120, -260)
+        sky_clouds.inputs["Scale"].default_value = 0.55
+        sky_clouds.inputs["Detail"].default_value = 6.0
+        sky_clouds.inputs["Roughness"].default_value = 0.58
+        sky_clouds.inputs["Distortion"].default_value = 0.35
+        links.new(cloud_vec.outputs["Vector"], sky_clouds.inputs["Vector"])
+
+        cloud_shape = nodes.new("ShaderNodeMapRange")
+        cloud_shape.location = (60, -200)
+        cloud_shape.clamp = True
+        cloud_shape.interpolation_type = "SMOOTHSTEP"
+        cloud_shape.inputs["From Min"].default_value = 0.48
+        cloud_shape.inputs["From Max"].default_value = 0.74
+        cloud_shape.inputs["To Min"].default_value = 0.0
+        cloud_shape.inputs["To Max"].default_value = 0.65 if atmo.cloud_gobo_enabled else 0.25
+        links.new(sky_clouds.outputs["Fac"], cloud_shape.inputs["Value"])
+
+        horizon_fade = nodes.new("ShaderNodeMapRange")
+        horizon_fade.location = (-120, -480)
+        horizon_fade.clamp = True
+        horizon_fade.interpolation_type = "SMOOTHSTEP"
+        horizon_fade.inputs["From Min"].default_value = 0.02
+        horizon_fade.inputs["From Max"].default_value = 0.20
+        horizon_fade.inputs["To Min"].default_value = 0.0
+        horizon_fade.inputs["To Max"].default_value = 1.0
+        links.new(sep_sky.outputs["Z"], horizon_fade.inputs["Value"])
+
+        cloud_fac = nodes.new("ShaderNodeMath")
+        cloud_fac.operation = "MULTIPLY"
+        cloud_fac.use_clamp = True
+        cloud_fac.location = (220, -240)
+        links.new(cloud_shape.outputs["Result"], cloud_fac.inputs[0])
+        links.new(horizon_fade.outputs["Result"], cloud_fac.inputs[1])
+
+        cloud_mix = nodes.new("ShaderNodeMix")
+        cloud_mix.data_type = "RGBA"
+        cloud_mix.location = (160, 80)
+        links.new(cloud_fac.outputs["Value"], get_socket(cloud_mix.inputs, "Factor", socket_type="VALUE"))
+        links.new(get_socket(tint.outputs, "Result", socket_type="RGBA"), get_socket(cloud_mix.inputs, "A", socket_type="RGBA"))
+        # Luminous sunlit cloud color tinted gently by sky_tint (scales with Physical Sky radiance!)
+        cloud_lit = tuple(min(6.0, max(1.8, c * 4.5)) for c in atmo.sky_tint)
+        get_socket(cloud_mix.inputs, "B", socket_type="RGBA").default_value = rgba(cloud_lit)
+        links.new(get_socket(cloud_mix.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])
 
     # Exposure & AgX view transform + look contrast
     try:
@@ -154,8 +236,8 @@ def build_fog_domain(
     obj = bpy.data.objects.new(name, mesh)
     link_object_exclusively(obj, collection)
 
-    fog_h = max(8.0, terrain_spec.height_scale * 0.92)
-    obj.scale = (terrain_spec.size * 1.06, terrain_spec.size * 1.06, fog_h)
+    fog_h = max(7.0, terrain_spec.height_scale * 0.68)
+    obj.scale = (terrain_spec.size * 1.04, terrain_spec.size * 1.04, fog_h)
     obj.location = (0.0, 0.0, fog_h * 0.5 - 1.5)
     obj.display_type = "BOUNDS"
     obj.hide_select = True
@@ -183,14 +265,14 @@ def build_fog_domain(
     sep.location = (-400, 120)
     links.new(tex_coord.outputs["Generated"], sep.inputs["Vector"])
 
-    # Strictly height-clamped valley mist (<= 0.0025 density) fading cleanly to 0.0 well below the upper sky!
-    effective_fog = min(0.0025, max(0.0003, atmo.fog_density * 0.22))
+    # Strictly height-clamped valley mist (<= 0.0018 density) fading cleanly to 0.0 well below the upper sky!
+    effective_fog = min(0.0018, max(0.00025, atmo.fog_density * 0.18))
     height_falloff = nodes.new("ShaderNodeMapRange")
     height_falloff.location = (-160, 140)
     height_falloff.clamp = True
     height_falloff.interpolation_type = "SMOOTHSTEP"
     height_falloff.inputs["From Min"].default_value = 0.0
-    height_falloff.inputs["From Max"].default_value = max(0.16, min(0.45, atmo.fog_height_falloff * 0.52))
+    height_falloff.inputs["From Max"].default_value = max(0.14, min(0.38, atmo.fog_height_falloff * 0.44))
     height_falloff.inputs["To Min"].default_value = effective_fog
     height_falloff.inputs["To Max"].default_value = 0.0
     links.new(sep.outputs["Z"], height_falloff.inputs["Value"])

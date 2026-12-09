@@ -177,6 +177,15 @@ def build_candidate_shortlist(prompt: str, cache_root: Path | None = None) -> di
     hdri_cat = fetch_catalog("hdris", cache_root=cache_root)
     model_cat = fetch_catalog("models", cache_root=cache_root)
 
+    prompt_l = (prompt or "").lower()
+    wants_overcast = any(w in prompt_l for w in ("overcast", "storm", "rain", "gloomy", "dark cloud", "thunder"))
+    hdri_query = (
+        f"{prompt} sky outdoor nature mountain overcast cloudy"
+        if wants_overcast
+        else f"{prompt} sky outdoor nature mountain sunrise sunset golden clear partly cloudy"
+    )
+    hdri_exclude = ("indoor", "studio") if wants_overcast else ("indoor", "studio", "overcast")
+
     return {
         "ground_textures": search_catalog(
             tex_cat,
@@ -206,11 +215,11 @@ def build_candidate_shortlist(prompt: str, cache_root: Path | None = None) -> di
         ) or search_catalog(tex_cat, "weathered mossy stone wall", limit=8),
         "hdris": search_catalog(
             hdri_cat,
-            f"{prompt} sky outdoor nature mountain forest sunrise sunset overcast morning dusk",
+            hdri_query,
             required_categories=("outdoor", "skies", "nature", "sunrise-sunset", "morning-afternoon", "midday", "night"),
-            exclude_categories=("indoor", "studio"),
+            exclude_categories=hdri_exclude,
             limit=12,
-        ) or search_catalog(hdri_cat, f"{prompt} outdoor sky nature", limit=12),
+        ) or search_catalog(hdri_cat, f"{prompt} outdoor sky nature clear", exclude_categories=("indoor", "studio"), limit=12),
         "models": search_catalog(
             model_cat,
             f"{prompt} rock boulder stone fern plant bush tree stump log moss ruin",

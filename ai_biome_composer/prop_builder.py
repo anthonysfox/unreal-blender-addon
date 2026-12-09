@@ -37,20 +37,49 @@ def _get_leaf_uv_layer(bm: bmesh.types.BMesh):
     return bm.loops.layers.uv.get("leaf_uv") or bm.loops.layers.uv.new("leaf_uv")
 
 
-def _finalize_prop_mesh(bm: bmesh.types.BMesh, name: str, smooth: bool = True, has_leaf_uv: bool = False) -> bpy.types.Mesh:
+def _finalize_prop_mesh(
+    bm: bmesh.types.BMesh,
+    name: str,
+    smooth: bool = True,
+    has_leaf_uv: bool = False,
+    materials: tuple[bpy.types.Material, ...] | None = None,
+) -> bpy.types.Mesh:
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.faces.ensure_lookup_table()
+    face_mat_indices = [int(f.material_index) for f in bm.faces]
     mesh = bpy.data.meshes.new(name)
+    if materials:
+        for mat in materials:
+            mesh.materials.append(mat)
     bm.to_mesh(mesh)
     bm.free()
     if hasattr(mesh, "polygons"):
-        for poly in mesh.polygons:
+        for idx, poly in enumerate(mesh.polygons):
             poly.use_smooth = smooth
+            if idx < len(face_mat_indices):
+                poly.material_index = face_mat_indices[idx]
     if has_leaf_uv and hasattr(mesh, "uv_layers"):
         uv_layer = mesh.uv_layers.get("leaf_uv")
         if uv_layer is not None:
             mesh.uv_layers.active = uv_layer
             uv_layer.active_render = True
     return mesh
+
+
+def _assign_mesh_materials_preserving_indices(
+    mesh: bpy.types.Mesh,
+    materials: tuple[bpy.types.Material, ...],
+) -> None:
+    """Attach material slots without clearing the material list (clearing resets polygon.material_index to 0)."""
+    saved_indices = [int(p.material_index) for p in mesh.polygons] if hasattr(mesh, "polygons") else []
+    while len(mesh.materials) < len(materials):
+        mesh.materials.append(None)
+    for slot_idx, mat in enumerate(materials):
+        mesh.materials[slot_idx] = mat
+    if saved_indices and hasattr(mesh, "polygons"):
+        max_slot = max(0, len(materials) - 1)
+        for idx, poly in enumerate(mesh.polygons):
+            poly.material_index = min(max_slot, saved_indices[idx])
 
 
 def _add_curved_branch(
@@ -244,10 +273,10 @@ def _build_boulder_mesh(name: str, rng: random.Random, is_stylized: bool = False
         if v.co.z < -0.22:
             v.co.z = -0.22 + (v.co.z + 0.22) * 0.25
 
-    # Sink base -0.35m below Z=0 so rocks never float on sloped embankments!
+    # Shallow sink (-0.22m) below Z=0 so rocks sit solidly on slopes without poking under thin terrain
     min_z = min((v.co.z for v in bm.verts), default=0.0)
     for v in bm.verts:
-        v.co.z -= min_z + 0.35
+        v.co.z -= min_z + 0.22
 
     return _finalize_prop_mesh(bm, name, smooth=not is_stylized)
 
@@ -303,12 +332,12 @@ def _build_conifer_tree_mesh(name: str, rng: random.Random, is_stylized: bool = 
     bend = Vector((rng.uniform(-0.26, 0.26), rng.uniform(-0.26, 0.26), 0.0))
     s_curve = Vector((rng.uniform(-0.18, 0.18), rng.uniform(-0.18, 0.18), 0.0))
 
-    # Trunk sunk -0.45m below Z=0 with buttress root flare
+    # Trunk sunk -0.32m below Z=0 with buttress root flare
     trunk_top, spine = _add_curved_branch(
         bm,
-        start=Vector((0.0, 0.0, -0.45)),
+        start=Vector((0.0, 0.0, -0.32)),
         direction=Vector((0.0, 0.0, 1.0)),
-        length=trunk_h + 0.30,
+        length=trunk_h + 0.32,
         r_base=trunk_r,
         r_tip=0.022,
         bend=bend,
@@ -439,12 +468,12 @@ def _build_broadleaf_tree_mesh(name: str, rng: random.Random, is_stylized: bool 
     trunk_bend = Vector((rng.uniform(-0.46, 0.46), rng.uniform(-0.46, 0.46), 0.0))
     trunk_s = Vector((rng.uniform(-0.28, 0.28), rng.uniform(-0.28, 0.28), 0.0))
 
-    # Trunk sunk -0.48m below Z=0 with organic S-curve & fluted buttress roots
+    # Trunk sunk -0.32m below Z=0 with organic S-curve & fluted buttress roots
     trunk_top, trunk_spine = _add_curved_branch(
         bm,
-        start=Vector((0.0, 0.0, -0.48)),
+        start=Vector((0.0, 0.0, -0.32)),
         direction=Vector((0.0, 0.0, 1.0)),
-        length=trunk_h + 0.48,
+        length=trunk_h + 0.32,
         r_base=trunk_r,
         r_tip=0.026 if not is_stylized else trunk_r * 0.36,
         bend=trunk_bend,
@@ -455,6 +484,27 @@ def _build_broadleaf_tree_mesh(name: str, rng: random.Random, is_stylized: bool 
         flare_base=1.88,
         root_flutes=5,
     )
+
+    # Add 4-5 visible spreading buttress roots radiating outward and sloping downward into -0.35m
+    root_count = rng.randint(4, 5)
+    root_phase = rng.uniform(0.0, math.tau)
+    for r_idx in range(root_count):
+        r_ang = root_phase + (math.tau * r_idx) / root_count + rng.uniform(-0.28, 0.28)
+        r_start_z = rng.uniform(0.42, 0.72)
+        r_len = rng.uniform(0.85, 1.35)
+        r_dir = Vector((math.cos(r_ang) * 0.84, math.sin(r_ang) * 0.84, -0.54)).normalized()
+        _add_curved_branch(
+            bm,
+            start=Vector((math.cos(r_ang) * trunk_r * 0.55, math.sin(r_ang) * trunk_r * 0.55, r_start_z)),
+            direction=r_dir,
+            length=r_len,
+            r_base=trunk_r * rng.uniform(0.42, 0.56),
+            r_tip=trunk_r * 0.14,
+            bend=Vector((math.cos(r_ang) * 0.16, math.sin(r_ang) * 0.16, -0.32)),
+            segments=5,
+            sides=6,
+            mat_idx=0,
+        )
 
     offset = Vector((rng.uniform(-40, 40), rng.uniform(-40, 40), rng.uniform(-40, 40)))
 
@@ -753,14 +803,53 @@ def _build_shore_rock_mesh(
     return _finalize_prop_mesh(bm, name, smooth=False)
 
 
-def _build_ruin_pillar_mesh(name: str, rng: random.Random, is_stylized: bool = False) -> bpy.types.Mesh:
-    """Weathered ancient stacked stone ruin pillar sunk -0.42m into slopes with shifted courses & rubble."""
+def _build_fallen_twig_mesh(name: str, rng: random.Random) -> bpy.types.Mesh:
+    """Cheap low-poly forked fallen woodland branch/twig cluster for natural trunk-base & forest-floor clutter."""
     bm = bmesh.new()
-    radius = rng.uniform(0.46, 0.66)
+    for _ in range(rng.randint(2, 3)):
+        ang = rng.uniform(0.0, math.tau)
+        origin = Vector((rng.uniform(-0.22, 0.22), rng.uniform(-0.22, 0.22), rng.uniform(0.01, 0.04)))
+        t_dir = Vector((math.cos(ang), math.sin(ang), rng.uniform(-0.04, 0.08))).normalized()
+        t_len = rng.uniform(0.42, 0.88)
+        tip, spine = _add_curved_branch(
+            bm,
+            start=origin,
+            direction=t_dir,
+            length=t_len,
+            r_base=rng.uniform(0.022, 0.042),
+            r_tip=0.009,
+            bend=Vector((0.0, 0.0, rng.uniform(-0.04, 0.06))),
+            segments=3,
+            sides=4,
+            mat_idx=0,
+        )
+        # Small forked side twig
+        fork_ang = ang + rng.choice((-0.65, 0.65)) + rng.uniform(-0.2, 0.2)
+        f_dir = Vector((math.cos(fork_ang), math.sin(fork_ang), rng.uniform(0.02, 0.14))).normalized()
+        _add_curved_branch(
+            bm,
+            start=spine[1],
+            direction=f_dir,
+            length=t_len * 0.48,
+            r_base=0.016,
+            r_tip=0.007,
+            bend=Vector((0.0, 0.0, 0.02)),
+            segments=2,
+            sides=4,
+            mat_idx=0,
+        )
+        _ = tip
+    return _finalize_prop_mesh(bm, name, smooth=True)
+
+
+def _build_ruin_pillar_mesh(name: str, rng: random.Random, is_stylized: bool = False) -> bpy.types.Mesh:
+    """Weathered ancient stacked stone ruin pillar standing cleanly above Z=0 with a shallow -0.26m foundation skirt."""
+    bm = bmesh.new()
+    radius = rng.uniform(0.46, 0.64)
     offset = Vector((rng.uniform(-20, 20), rng.uniform(-20, 20), rng.uniform(-20, 20)))
 
-    # 1. Stepped mossy stone plinth sunk -0.42m below Z=0 so it never floats on sloped ground!
-    for w_mult, z_pos, h_tier in ((2.85, -0.05, 0.78), (2.2, 0.52, 0.38)):
+    # 1. Stepped mossy stone plinth: base sits cleanly above Z=0 with shallow -0.26m embed skirt (never buried!)
+    for w_mult, z_pos, h_tier in ((2.65, 0.16, 0.84), (2.10, 0.76, 0.36)):
         res_base = bmesh.ops.create_cube(
             bm,
             size=1.0,
@@ -770,23 +859,23 @@ def _build_ruin_pillar_mesh(name: str, rng: random.Random, is_stylized: bool = F
             bmesh.ops.subdivide_edges(bm, edges=list({e for v in res_base["verts"] for e in v.link_edges}), cuts=2, use_grid_fill=True)
             for v in bm.verts:
                 if abs(v.co.z - z_pos) <= h_tier * 0.55:
-                    n = noise.noise(v.co * 1.9 + offset) * 0.055
+                    n = noise.noise(v.co * 1.9 + offset) * 0.045
                     v.co.x += n
                     v.co.y += n
-                    v.co.z += n * 0.5
+                    v.co.z += n * 0.35
 
-    # 2. Stacked weathered masonry courses
+    # 2. Stacked weathered masonry courses rising upright from Z=0.94m to ~4.5m..5.8m
     courses = rng.randint(4, 6)
-    z_cursor = 0.72
+    z_cursor = 0.94
     sides = 8 if is_stylized else 12
-    tilt_x = rng.uniform(-0.55, 0.55)
-    tilt_y = rng.uniform(-0.55, 0.55)
+    tilt_x = rng.uniform(-0.48, 0.48)
+    tilt_y = rng.uniform(-0.48, 0.48)
 
     for c in range(courses):
-        course_h = rng.uniform(0.62, 0.92)
+        course_h = rng.uniform(0.64, 0.92)
         c_rad = radius * (1.0 - c * 0.025) * rng.uniform(0.95, 1.04)
-        shift_x = rng.uniform(-0.045, 0.045)
-        shift_y = rng.uniform(-0.045, 0.045)
+        shift_x = rng.uniform(-0.04, 0.04)
+        shift_y = rng.uniform(-0.04, 0.04)
         rot_z = rng.uniform(-0.18, 0.18)
 
         mat = Matrix.Translation((shift_x, shift_y, z_cursor + course_h * 0.5)) @ Matrix.Rotation(rot_z, 4, "Z")
@@ -800,30 +889,31 @@ def _build_ruin_pillar_mesh(name: str, rng: random.Random, is_stylized: bool = F
             depth=course_h * 0.94,
             matrix=mat,
         )
-        chip = 0.025 if is_stylized else 0.075
+        chip = 0.025 if is_stylized else 0.068
         is_top_course = c == courses - 1
         for v in res_drum["verts"]:
             n = noise.noise(v.co * 2.1 + offset) * chip
             v.co.x += n
             v.co.y += n
             if is_top_course and v.co.z > z_cursor + course_h * 0.45:
-                v.co.z += v.co.x * tilt_x + v.co.y * tilt_y + n * 2.6
+                v.co.z += v.co.x * tilt_x + v.co.y * tilt_y + n * 2.4
         z_cursor += course_h
 
-    # 3. Fallen rubble chunks resting around the plinth
+    # 3. Fallen rubble chunks resting solidly on Z=0 around the plinth (never protruding below terrain)
     for _ in range(rng.randint(2, 3)):
         ang = rng.uniform(0.0, math.tau)
-        dist = radius * rng.uniform(1.6, 2.7)
-        r_size = rng.uniform(0.28, 0.52)
+        dist = radius * rng.uniform(1.65, 2.65)
+        r_size = rng.uniform(0.26, 0.48)
         r_mat = (
-            Matrix.Translation((math.cos(ang) * dist, math.sin(ang) * dist, r_size * 0.25 - 0.18))
+            Matrix.Translation((math.cos(ang) * dist, math.sin(ang) * dist, r_size * 0.28))
             @ Matrix.Rotation(rng.uniform(0.0, math.tau), 4, "Z")
-            @ Matrix.Rotation(rng.uniform(-0.35, 0.35), 4, "X")
-            @ Matrix.Diagonal((r_size * 1.3, r_size * 0.9, r_size * 0.72, 1.0))
+            @ Matrix.Rotation(rng.uniform(-0.28, 0.28), 4, "X")
+            @ Matrix.Diagonal((r_size * 1.25, r_size * 0.9, r_size * 0.68, 1.0))
         )
-        res_rub = bmesh.ops.create_icosphere(bm, subdivisions=1, radius=0.65, matrix=r_mat)
+        res_rub = bmesh.ops.create_icosphere(bm, subdivisions=1, radius=0.62, matrix=r_mat)
         for v in res_rub["verts"]:
-            v.co += Vector((noise.noise(v.co * 3.0 + offset) * 0.08,) * 3)
+            v.co += Vector((noise.noise(v.co * 3.0 + offset) * 0.06,) * 3)
+            v.co.z = max(-0.14, v.co.z)
 
     return _finalize_prop_mesh(bm, name, smooth=False)
 
@@ -1041,9 +1131,8 @@ def build_prop_collection(
         rng = random.Random(layer.seed * 31 + v_idx * 97 + 7)
         mesh_name = f"{col_name}_Var{v_idx + 1}"
         mesh = builder(mesh_name, rng, is_stylized=is_stylized)
-        mesh.materials.clear()
-        mesh.materials.append(mat_primary)
-        mesh.materials.append(mat_secondary)
+        # Preserve per-face material_index slots (0=primary/bark, 1=secondary/foliage) after bm.to_mesh()
+        _assign_mesh_materials_preserving_indices(mesh, (mat_primary, mat_secondary))
 
         obj = bpy.data.objects.new(mesh_name, mesh)
         link_object_exclusively(obj, prop_col)
@@ -1059,8 +1148,15 @@ def _build_aux_ecology_collections(
     style_mode: str = "PHOTOREAL",
     downloaded_pbr: dict[str, dict[str, Path]] | None = None,
     prefix: str = "AI_Biome",
-) -> tuple[bpy.types.Collection, bpy.types.Collection | None, bpy.types.Collection | None, bpy.types.Collection]:
-    """Create collections for craggy Shoreline Rocks, Bank Reeds, Anchor Rubble, and Biome-Adaptive Tier 4 Groundcover."""
+) -> tuple[
+    bpy.types.Collection,
+    bpy.types.Collection,
+    bpy.types.Collection | None,
+    bpy.types.Collection | None,
+    bpy.types.Collection,
+    bpy.types.Collection | None,
+]:
+    """Create collections for Shoreline Rocks, Waterline Gravel, Bank Reeds, Tier 4 Groundcover, Anchor Rubble, and Trunk Collar Dressing."""
     is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
     style_key = (groundcover_style or "FOREST_MOSS_FERNS").strip().upper()
 
@@ -1091,10 +1187,25 @@ def _build_aux_ecology_collections(
             is_stylized=is_stylized,
             variant=v_idx,
         )
-        mesh.materials.clear()
-        mesh.materials.append(shore_rock_mat)
+        _assign_mesh_materials_preserving_indices(mesh, (shore_rock_mat,))
         obj = bpy.data.objects.new(mesh.name, mesh)
         link_object_exclusively(obj, shore_col)
+
+    # 1b. Fine angular waterline gravel/cobble breakup (prevents large rocks sitting isolated on bare mud!)
+    shore_gravel_col = get_or_create_collection(f"{prefix}_Shoreline_Gravel", parent=parent_collection)
+    shore_gravel_col.hide_viewport = True
+    shore_gravel_col.hide_render = True
+    for v_idx in range(2):
+        rng_g = random.Random(8250 + v_idx * 53)
+        gr_mesh = _build_shore_rock_mesh(
+            f"{prefix}_ShoreGravel_{v_idx + 1}",
+            rng_g,
+            is_stylized=is_stylized,
+            variant=2,
+        )
+        gr_mesh.transform(Matrix.Diagonal((0.52, 0.52, 0.45, 1.0)))
+        _assign_mesh_materials_preserving_indices(gr_mesh, (shore_rock_mat,))
+        link_object_exclusively(bpy.data.objects.new(gr_mesh.name, gr_mesh), shore_gravel_col)
 
     # 2. Anchor rubble / mossy stones (clusters around RUIN_PILLAR & hero boulders)
     rubble_col = get_or_create_collection(f"{prefix}_Anchor_Rubble", parent=parent_collection)
@@ -1109,8 +1220,9 @@ def _build_aux_ecology_collections(
             variant=1 + (v_idx % 2),
         )
         r_mesh.transform(Matrix.Diagonal((0.72, 0.72, 0.72, 1.0)))
-        r_mesh.materials.clear()
-        r_mesh.materials.append(secondary_gc_mat if style_key != "AUTUMN_LEAF_LITTER" else shore_rock_mat)
+        _assign_mesh_materials_preserving_indices(
+            r_mesh, (secondary_gc_mat if style_key != "AUTUMN_LEAF_LITTER" else shore_rock_mat,)
+        )
         r_obj = bpy.data.objects.new(r_mesh.name, r_mesh)
         link_object_exclusively(r_obj, rubble_col)
 
@@ -1124,14 +1236,40 @@ def _build_aux_ecology_collections(
         for v_idx in range(2):
             rng_b = random.Random(8650 + v_idx * 37)
             reed_mesh = _build_grass_tuft_mesh(f"{prefix}_BankReed_{v_idx + 1}", rng_b, is_stylized=is_stylized)
-            reed_mesh.materials.clear()
-            reed_mesh.materials.append(reed_mat)
+            _assign_mesh_materials_preserving_indices(reed_mesh, (reed_mat,))
             reed_obj = bpy.data.objects.new(reed_mesh.name, reed_mesh)
             link_object_exclusively(reed_obj, bank_reeds_col)
 
+    # 3b. Trunk-Base Collar Dressing collection (dense ferns, small stones, fallen twigs, leaf litter around tree roots!)
+    trunk_collar_col: bpy.types.Collection | None = None
+    if style_key != "NONE":
+        trunk_collar_col = get_or_create_collection(f"{prefix}_Trunk_Collar", parent=parent_collection)
+        trunk_collar_col.hide_viewport = True
+        trunk_collar_col.hide_render = True
+        fern_mat = secondary_gc_mat if style_key == "AUTUMN_LEAF_LITTER" else primary_gc_mat
+        for v_idx in range(2):
+            rng_tc = random.Random(8800 + v_idx * 43)
+            tc_fern = _build_grass_tuft_mesh(f"{prefix}_CollarFern_{v_idx + 1}", rng_tc, is_stylized=is_stylized)
+            _assign_mesh_materials_preserving_indices(tc_fern, (fern_mat,))
+            link_object_exclusively(bpy.data.objects.new(tc_fern.name, tc_fern), trunk_collar_col)
+        rng_tw = random.Random(8911)
+        tw_mesh = _build_fallen_twig_mesh(f"{prefix}_CollarTwig", rng_tw)
+        _assign_mesh_materials_preserving_indices(tw_mesh, (shore_rock_mat,))
+        link_object_exclusively(bpy.data.objects.new(tw_mesh.name, tw_mesh), trunk_collar_col)
+        rng_st = random.Random(8953)
+        st_mesh = _build_shore_rock_mesh(f"{prefix}_CollarStone", rng_st, is_stylized=is_stylized, variant=2)
+        st_mesh.transform(Matrix.Diagonal((0.55, 0.55, 0.50, 1.0)))
+        _assign_mesh_materials_preserving_indices(st_mesh, (shore_rock_mat,))
+        link_object_exclusively(bpy.data.objects.new(st_mesh.name, st_mesh), trunk_collar_col)
+        if style_key == "AUTUMN_LEAF_LITTER":
+            rng_al = random.Random(8977)
+            al_mesh = _build_leaf_litter_mesh(f"{prefix}_CollarLeaves", rng_al)
+            _assign_mesh_materials_preserving_indices(al_mesh, (primary_gc_mat,))
+            link_object_exclusively(bpy.data.objects.new(al_mesh.name, al_mesh), trunk_collar_col)
+
     # 4. Biome-Adaptive Tier 4 Groundcover matching groundcover_style
     if style_key == "NONE":
-        return shore_col, bank_reeds_col, None, rubble_col
+        return shore_col, shore_gravel_col, bank_reeds_col, None, rubble_col, trunk_collar_col
 
     gc_col = get_or_create_collection(f"{prefix}_Groundcover", parent=parent_collection)
     gc_col.hide_viewport = True
@@ -1141,28 +1279,28 @@ def _build_aux_ecology_collections(
         for v_idx in range(2):
             rng = random.Random(9200 + v_idx * 61)
             l_mesh = _build_leaf_litter_mesh(f"{prefix}_LeafLitter_{v_idx + 1}", rng)
-            l_mesh.materials.clear()
-            l_mesh.materials.append(primary_gc_mat)
+            _assign_mesh_materials_preserving_indices(l_mesh, (primary_gc_mat,))
             link_object_exclusively(bpy.data.objects.new(l_mesh.name, l_mesh), gc_col)
         rng_f = random.Random(9311)
         f_mesh = _build_grass_tuft_mesh(f"{prefix}_AutumnFern", rng_f, is_stylized=is_stylized)
-        f_mesh.materials.clear()
-        f_mesh.materials.append(secondary_gc_mat)
+        _assign_mesh_materials_preserving_indices(f_mesh, (secondary_gc_mat,))
         link_object_exclusively(bpy.data.objects.new(f_mesh.name, f_mesh), gc_col)
+        rng_tw = random.Random(9341)
+        tw_mesh = _build_fallen_twig_mesh(f"{prefix}_AutumnTwig", rng_tw)
+        _assign_mesh_materials_preserving_indices(tw_mesh, (shore_rock_mat,))
+        link_object_exclusively(bpy.data.objects.new(tw_mesh.name, tw_mesh), gc_col)
 
     elif style_key == "ARID_SCRUB_PEBBLES":
         for v_idx in range(2):
             rng = random.Random(9200 + v_idx * 61)
             s_mesh = _build_shore_rock_mesh(f"{prefix}_AridPebble_{v_idx + 1}", rng, is_stylized=is_stylized, variant=2)
             s_mesh.transform(Matrix.Diagonal((0.62, 0.62, 0.55, 1.0)))
-            s_mesh.materials.clear()
-            s_mesh.materials.append(primary_gc_mat)
+            _assign_mesh_materials_preserving_indices(s_mesh, (primary_gc_mat,))
             link_object_exclusively(bpy.data.objects.new(s_mesh.name, s_mesh), gc_col)
         rng_sc = random.Random(9321)
         sc_mesh = _build_grass_tuft_mesh(f"{prefix}_DesertScrub", rng_sc, is_stylized=is_stylized)
         sc_mesh.transform(Matrix.Diagonal((0.80, 0.80, 0.65, 1.0)))
-        sc_mesh.materials.clear()
-        sc_mesh.materials.append(secondary_gc_mat)
+        _assign_mesh_materials_preserving_indices(sc_mesh, (secondary_gc_mat,))
         link_object_exclusively(bpy.data.objects.new(sc_mesh.name, sc_mesh), gc_col)
 
     elif style_key == "SNOW_ICE_SHARDS":
@@ -1170,14 +1308,12 @@ def _build_aux_ecology_collections(
             rng = random.Random(9200 + v_idx * 61)
             ic_mesh = _build_ice_crystal_mesh(f"{prefix}_IceShardGC_{v_idx + 1}", rng, is_stylized=is_stylized)
             ic_mesh.transform(Matrix.Diagonal((0.22, 0.22, 0.22, 1.0)))
-            ic_mesh.materials.clear()
-            ic_mesh.materials.append(primary_gc_mat)
+            _assign_mesh_materials_preserving_indices(ic_mesh, (primary_gc_mat,))
             link_object_exclusively(bpy.data.objects.new(ic_mesh.name, ic_mesh), gc_col)
         rng_fr = random.Random(9331)
         fr_mesh = _build_shore_rock_mesh(f"{prefix}_FrostScree", rng_fr, is_stylized=is_stylized, variant=2)
         fr_mesh.transform(Matrix.Diagonal((0.60, 0.60, 0.55, 1.0)))
-        fr_mesh.materials.clear()
-        fr_mesh.materials.append(secondary_gc_mat)
+        _assign_mesh_materials_preserving_indices(fr_mesh, (secondary_gc_mat,))
         link_object_exclusively(bpy.data.objects.new(fr_mesh.name, fr_mesh), gc_col)
 
     elif style_key == "VOLCANIC_RUBBLE":
@@ -1185,8 +1321,7 @@ def _build_aux_ecology_collections(
             rng = random.Random(9200 + v_idx * 61)
             v_mesh = _build_shore_rock_mesh(f"{prefix}_VolcRubble_{v_idx + 1}", rng, is_stylized=is_stylized, variant=1 + (v_idx % 2))
             v_mesh.transform(Matrix.Diagonal((0.68, 0.68, 0.65, 1.0)))
-            v_mesh.materials.clear()
-            v_mesh.materials.append(primary_gc_mat if v_idx < 2 else secondary_gc_mat)
+            _assign_mesh_materials_preserving_indices(v_mesh, (primary_gc_mat if v_idx < 2 else secondary_gc_mat,))
             link_object_exclusively(bpy.data.objects.new(v_mesh.name, v_mesh), gc_col)
 
     else:
@@ -1197,17 +1332,20 @@ def _build_aux_ecology_collections(
             g_mesh = _build_grass_tuft_mesh(f"{prefix}_GrassTuft_{v_idx + 1}", rng, is_stylized=is_stylized)
             if abs(tuft_scale - 1.0) > 0.01:
                 g_mesh.transform(Matrix.Diagonal((1.0, 1.0, tuft_scale, 1.0)))
-            g_mesh.materials.clear()
-            g_mesh.materials.append(primary_gc_mat)
+            _assign_mesh_materials_preserving_indices(g_mesh, (primary_gc_mat,))
             link_object_exclusively(bpy.data.objects.new(g_mesh.name, g_mesh), gc_col)
         rng_peb = random.Random(9301)
         p_mesh = _build_shore_rock_mesh(f"{prefix}_ForestStone", rng_peb, is_stylized=is_stylized, variant=2)
         p_mesh.transform(Matrix.Diagonal((0.55, 0.55, 0.52, 1.0)))
-        p_mesh.materials.clear()
-        p_mesh.materials.append(secondary_gc_mat)
+        _assign_mesh_materials_preserving_indices(p_mesh, (secondary_gc_mat,))
         link_object_exclusively(bpy.data.objects.new(p_mesh.name, p_mesh), gc_col)
+        if style_key == "FOREST_MOSS_FERNS":
+            rng_tw = random.Random(9355)
+            tw_mesh = _build_fallen_twig_mesh(f"{prefix}_ForestTwig", rng_tw)
+            _assign_mesh_materials_preserving_indices(tw_mesh, (shore_rock_mat,))
+            link_object_exclusively(bpy.data.objects.new(tw_mesh.name, tw_mesh), gc_col)
 
-    return shore_col, bank_reeds_col, gc_col, rubble_col
+    return shore_col, shore_gravel_col, bank_reeds_col, gc_col, rubble_col, trunk_collar_col
 
 
 def _layer_tier(archetype: str) -> int:
@@ -1234,8 +1372,10 @@ def create_ecosystem_node_group(
     shore_col: bpy.types.Collection | None,
     groundcover_col: bpy.types.Collection | None,
     atmosphere: AtmosphereSpec,
+    shore_gravel_col: bpy.types.Collection | None = None,
     bank_reeds_col: bpy.types.Collection | None = None,
     rubble_col: bpy.types.Collection | None = None,
+    trunk_collar_col: bpy.types.Collection | None = None,
     performance_tier: str = "BALANCED",
     base_seed: int = 42,
     group_name: str = "AI_Biome_Ecosystem_GN",
@@ -1370,6 +1510,7 @@ def create_ecosystem_node_group(
         attract_min_dist: float = 0.8,
         attract_max_dist: float = 3.5,
         moisture_or_canopy_affinity: Any | None = None,
+        clump_noise_scale: float | None = None,
     ) -> tuple[Any, Any]:
         """Build one complete ecologically-aware scatter branch returning (instances_geo, placed_points_geo)."""
         # 1. Selection mask
@@ -1455,7 +1596,7 @@ def create_ecosystem_node_group(
         eff_dens.inputs[0].default_value = density
         links.new(dens_mult_sock, eff_dens.inputs[1])
 
-        # 3. Poisson Disk point distribution on terrain mesh
+        # 3. Poisson Disk point distribution on terrain mesh (optional 3D noise clumping into organic drifts!)
         dist = nodes.new("GeometryNodeDistributePointsOnFaces")
         dist.location = (-160, y_row)
         set_enum_safe(dist, "distribute_method", ("POISSON", "RANDOM"))
@@ -1467,6 +1608,27 @@ def create_ecosystem_node_group(
             links.new(eff_dens.outputs["Value"], dist.inputs["Density Max"])
         elif "Density" in dist.inputs:
             links.new(eff_dens.outputs["Value"], dist.inputs["Density"])
+        if clump_noise_scale is not None and "Density Factor" in dist.inputs:
+            clump_pos = nodes.new("GeometryNodeInputPosition")
+            clump_pos.location = (-680, y_row + 380)
+            clump_noise = nodes.new("ShaderNodeTexNoise")
+            clump_noise.noise_dimensions = "3D"
+            clump_noise.location = (-480, y_row + 380)
+            clump_noise.inputs["Scale"].default_value = float(clump_noise_scale)
+            clump_noise.inputs["Detail"].default_value = 4.5
+            clump_noise.inputs["Roughness"].default_value = 0.58
+            links.new(clump_pos.outputs["Position"], clump_noise.inputs["Vector"])
+
+            clump_map = nodes.new("ShaderNodeMapRange")
+            clump_map.location = (-280, y_row + 380)
+            clump_map.clamp = True
+            clump_map.interpolation_type = "SMOOTHSTEP"
+            clump_map.inputs["From Min"].default_value = 0.34
+            clump_map.inputs["From Max"].default_value = 0.66
+            clump_map.inputs["To Min"].default_value = 0.04
+            clump_map.inputs["To Max"].default_value = 1.0
+            links.new(clump_noise.outputs["Fac"], clump_map.inputs["Value"])
+            links.new(clump_map.outputs["Result"], dist.inputs["Density Factor"])
         links.new(seed_add.outputs["Value"], dist.inputs["Seed"])
 
         # Capture terrain normal onto distributed points so filtering via DeleteGeometry preserves normals cleanly
@@ -1758,6 +1920,8 @@ def create_ecosystem_node_group(
     # --- TIER 1: Anchors (Ruins, Spires, Hero Boulders) — guaranteed dry banks (> water_level_z + 0.40m) ---
     for layer, col in tier1:
         avoid = _join_points(tier1_pts, 200, row_y - 220) if tier1_pts else None
+        # Keep RUIN_PILLAR strictly upright so its plinth never tilts/protrudes through slopes
+        eff_align = min(0.06, layer.align_to_normal) if layer.archetype == "RUIN_PILLAR" else layer.align_to_normal
         inst_out, pts_out = _build_scatter_branch(
             prop_col=col,
             density=layer.density,
@@ -1767,7 +1931,7 @@ def create_ecosystem_node_group(
             min_h=layer.min_height_ratio,
             max_h=layer.max_height_ratio,
             max_slope=layer.max_slope_deg,
-            align_to_normal=layer.align_to_normal,
+            align_to_normal=eff_align,
             seed_offset=seed_step,
             y_row=row_y,
             exclude_submerged=True,
@@ -1859,12 +2023,12 @@ def create_ecosystem_node_group(
         row_y -= 720.0
         seed_step += 53
 
-    # --- TIER 3c: Shoreline Ecology (craggy wet granite rocks + bank reeds strictly inside narrow biome_shoreline_mask!) ---
+    # --- TIER 3c: Shoreline Ecology (craggy wet granite boulders + fine waterline gravel breakup + bank reeds!) ---
     if atmosphere.water_type == "WATER" and shore_col is not None:
         shore_inst, _ = _build_scatter_branch(
             prop_col=shore_col,
-            density=0.26,
-            min_dist=0.70,
+            density=0.28,
+            min_dist=0.68,
             min_scale=0.55,
             max_scale=1.65,
             min_h=0.0,
@@ -1882,11 +2046,34 @@ def create_ecosystem_node_group(
         row_y -= 720.0
         seed_step += 53
 
+    if atmosphere.water_type == "WATER" and shore_gravel_col is not None:
+        gravel_inst, _ = _build_scatter_branch(
+            prop_col=shore_gravel_col,
+            density=0.72,
+            min_dist=0.30,
+            min_scale=0.35,
+            max_scale=0.85,
+            min_h=0.0,
+            max_h=0.85,
+            max_slope=58.0,
+            align_to_normal=0.75,
+            seed_offset=seed_step,
+            y_row=row_y,
+            exclude_submerged=False,
+            shoreline_only=True,
+            clump_noise_scale=0.24,
+            avoid_points=t1_t2_obstacles,
+            avoid_radius=0.85,
+        )
+        all_instances.append(gravel_inst)
+        row_y -= 720.0
+        seed_step += 53
+
     if atmosphere.water_type == "WATER" and bank_reeds_col is not None:
         reeds_inst, _ = _build_scatter_branch(
             prop_col=bank_reeds_col,
-            density=0.18,
-            min_dist=0.65,
+            density=0.28,
+            min_dist=0.52,
             min_scale=0.75,
             max_scale=1.45,
             min_h=0.0,
@@ -1898,6 +2085,7 @@ def create_ecosystem_node_group(
             exclude_submerged=False,
             min_water_clearance=0.04,
             shoreline_only=True,
+            clump_noise_scale=0.20,
             avoid_points=t1_t2_obstacles,
             avoid_radius=1.0,
         )
@@ -1905,23 +2093,47 @@ def create_ecosystem_node_group(
         row_y -= 720.0
         seed_step += 53
 
-    # --- TIER 4: Biome-Adaptive Groundcover (matching groundcover_style on dry terrain flats) ---
-    if groundcover_col is not None:
-        gc_inst, _ = _build_scatter_branch(
-            prop_col=groundcover_col,
-            density=0.16,
-            min_dist=1.05,
-            min_scale=0.68,
-            max_scale=1.38,
-            min_h=0.02,
-            max_h=0.76,
-            max_slope=40.0,
-            align_to_normal=0.45,
+    # --- TIER 3d: Trunk-Base Collar Dressing (dense ferns, small stones & fallen twigs 0.25m-1.65m around every tree!) ---
+    if t2_combined is not None and trunk_collar_col is not None:
+        collar_inst, _ = _build_scatter_branch(
+            prop_col=trunk_collar_col,
+            density=1.25,
+            min_dist=0.28,
+            min_scale=0.65,
+            max_scale=1.40,
+            min_h=0.0,
+            max_h=0.92,
+            max_slope=46.0,
+            align_to_normal=0.50,
             seed_offset=seed_step,
             y_row=row_y,
             exclude_submerged=True,
+            attract_points=t2_combined,
+            attract_min_dist=0.25,
+            attract_max_dist=1.65,
+        )
+        all_instances.append(collar_inst)
+        row_y -= 720.0
+        seed_step += 53
+
+    # --- TIER 4: Dense Noise-Clumped Biome-Adaptive Groundcover (organic multi-scale drifts, never sparse polka dots!) ---
+    if groundcover_col is not None:
+        gc_inst, _ = _build_scatter_branch(
+            prop_col=groundcover_col,
+            density=1.15,
+            min_dist=0.32,
+            min_scale=0.55,
+            max_scale=1.45,
+            min_h=0.01,
+            max_h=0.78,
+            max_slope=42.0,
+            align_to_normal=0.50,
+            seed_offset=seed_step,
+            y_row=row_y,
+            exclude_submerged=True,
+            clump_noise_scale=0.16,
             avoid_points=t1_t2_obstacles,
-            avoid_radius=1.05,
+            avoid_radius=0.85,
         )
         all_instances.append(gc_inst)
 
@@ -1969,7 +2181,7 @@ def attach_prop_layers(
         )
         layers_with_cols.append((layer, prop_col))
 
-    shore_col, bank_reeds_col, gc_col, rubble_col = _build_aux_ecology_collections(
+    shore_col, shore_gravel_col, bank_reeds_col, gc_col, rubble_col, trunk_collar_col = _build_aux_ecology_collections(
         mat_spec,
         parent_collection=parent_collection,
         groundcover_style=groundcover_style,
@@ -1984,8 +2196,10 @@ def attach_prop_layers(
         shore_col=shore_col if atmo.water_type == "WATER" else None,
         groundcover_col=gc_col,
         atmosphere=atmo,
+        shore_gravel_col=shore_gravel_col if atmo.water_type == "WATER" else None,
         bank_reeds_col=bank_reeds_col if atmo.water_type == "WATER" else None,
         rubble_col=rubble_col,
+        trunk_collar_col=trunk_collar_col,
         performance_tier=performance_tier,
         base_seed=base_seed,
         group_name=f"{prefix}_Ecosystem_GN",

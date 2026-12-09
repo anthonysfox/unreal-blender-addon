@@ -8,11 +8,14 @@ import bpy
 
 
 def ensure_node_tree(datablock: Any):
-    """Return a Material or World node tree without triggering Blender 5.0 use_nodes deprecation."""
+    """Return an active Material or World node tree safely across Blender 4.x and 5.0."""
     tree = getattr(datablock, "node_tree", None)
-    if tree is None:
-        datablock.use_nodes = True
-        tree = datablock.node_tree
+    if tree is None or (hasattr(datablock, "use_nodes") and not datablock.use_nodes):
+        try:
+            datablock.use_nodes = True
+        except Exception:
+            pass
+        tree = getattr(datablock, "node_tree", None)
     return tree
 
 
