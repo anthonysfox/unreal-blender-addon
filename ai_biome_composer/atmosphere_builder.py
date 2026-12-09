@@ -648,7 +648,7 @@ def score_camera_candidate(
     score = 0.0
     total = float(len(samples))
 
-    # 3. Multi-plane depth layering (foreground 8-22m -> midground 22-65m -> far ridge/distant vista 65m+)
+    # 3. Multi-plane depth layering & geological relief (foreground 8-22m -> midground 22-65m -> far ridge/distant vista 65m+)
     hit_dists = [s.distance for s in samples if s.hit]
     if hit_dists:
         has_near = any(8.0 <= d < 22.0 for d in hit_dists)
@@ -661,6 +661,11 @@ def score_camera_candidate(
             score += 6.0
         spread = max(hit_dists) - min(hit_dists)
         score += min(6.0, spread / 10.0)
+        # Reward vertical geological relief so dry canyons, dunes, peaks & spires score evenly with water views
+        hit_zs = [s.hit_z for s in samples if s.hit]
+        if len(hit_zs) >= 3:
+            z_relief = max(hit_zs) - min(hit_zs)
+            score += min(12.0, max(0.0, z_relief * 0.75))
         if max(hit_dists) < 14.0:
             score -= 16.0
 
@@ -690,23 +695,23 @@ def score_camera_candidate(
     if top_sky >= 2:
         score += 4.0
 
-    # 5. Water framing (when water is active): reward 12%-38% coverage on lower/middle rows
+    # 5. Balanced water framing (when water is active): modest reward so dry landmarks/ridges still compete evenly
     if has_water:
         water_hits = [s for s in samples if s.hit and s.hit_name == "AI_Biome_Surface_Plane"]
         lower_mid_water = sum(1 for s in water_hits if s.row in {1, 2})
         water_ratio = len(water_hits) / total
         if 0.12 <= water_ratio <= 0.38:
-            score += 24.0
+            score += 14.0
         elif water_ratio == 0.0:
-            score -= 6.0
+            score -= 3.0
         elif water_ratio < 0.12:
-            score += 24.0 * (water_ratio / 0.12)
+            score += 14.0 * (water_ratio / 0.12)
         elif water_ratio <= 0.55:
-            score += 24.0 * max(0.0, 1.0 - (water_ratio - 0.38) / 0.17)
+            score += 14.0 * max(0.0, 1.0 - (water_ratio - 0.38) / 0.17)
         else:
             score -= 10.0
         if lower_mid_water >= 2:
-            score += 4.0
+            score += 2.0
 
     # 6. Hero landmark priority sightline + Rule-of-Thirds horizontal offset bonus (guarantees Shot #1 frames hero landmarks!)
     if landmark_visible:
@@ -996,13 +1001,26 @@ def setup_hero_camera(
                 else:
                     dry_cells.append((gx, gy, float(hloc.z)))
 
-        # Compute basin center / water focal center for natural sightline targets
+        # Compute balanced scene/landmark focal center (never snapping purely to water-cell average!)
+        scene_cx, scene_cy = 0.0, 0.0
+        scene_cz = terrain_spec.height_scale * 0.32
         if water_cells:
             wx_c = sum(p[0] for p in water_cells) / len(water_cells)
             wy_c = sum(p[1] for p in water_cells) / len(water_cells)
-            focal_center = Vector((wx_c, wy_c, max(water_z + 0.8, terrain_spec.height_scale * 0.25)))
+            scene_cx = wx_c * 0.50
+            scene_cy = wy_c * 0.50
+            scene_cz = max(water_z + 0.9, terrain_spec.height_scale * 0.28)
+        if landmarks:
+            lm_cx = sum(p.x for p in landmarks) / len(landmarks)
+            lm_cy = sum(p.y for p in landmarks) / len(landmarks)
+            lm_cz = sum(p.z for p in landmarks) / len(landmarks)
+            focal_center = Vector((
+                lm_cx * 0.65 + scene_cx * 0.35,
+                lm_cy * 0.65 + scene_cy * 0.35,
+                max(scene_cz, lm_cz + 1.2),
+            ))
         else:
-            focal_center = Vector((0.0, 0.0, terrain_spec.height_scale * 0.32))
+            focal_center = Vector((scene_cx, scene_cy, scene_cz))
 
         min_dry_z = min((p[2] for p in dry_cells), default=max(0.0, water_z))
         basin_floor_z = max(water_z, min_dry_z)

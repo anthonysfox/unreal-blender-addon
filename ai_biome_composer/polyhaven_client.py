@@ -180,7 +180,7 @@ def build_candidate_shortlist(prompt: str, cache_root: Path | None = None) -> di
     prompt_l = (prompt or "").lower()
     wants_overcast = any(w in prompt_l for w in ("overcast", "storm", "rain", "gloomy", "thunder"))
     if wants_overcast:
-        hdri_query = f"{prompt} sky outdoor nature mountain overcast cloudy"
+        hdri_query = f"{prompt} sky outdoor nature overcast cloudy"
         hdri_exclude = ("indoor", "studio")
     else:
         # Strip mist/fog/cloud words from HDRI query so sunlit/morning skies win over overcast/foggy domes!
@@ -189,36 +189,37 @@ def build_candidate_shortlist(prompt: str, cache_root: Path | None = None) -> di
             " ",
             prompt_l,
         )
-        hdri_query = f"{cleaned_hdri_prompt} sky outdoor nature mountain sunrise morning golden clear sunlit"
+        hdri_query = f"{cleaned_hdri_prompt} sky outdoor nature sunrise morning clear sunlit"
         hdri_exclude = ("indoor", "studio", "overcast", "cloudy", "fog", "mist")
 
+    # Rely on the user prompt's own tokens + broad neutral category terms (no hardcoded forest/moss/fern bias!)
     return {
         "ground_textures": search_catalog(
             tex_cat,
-            f"{prompt} ground soil forest moss leaves dirt grass mud sand snow",
+            f"{prompt} ground terrain surface",
             required_categories=("ground", "terrain", "nature", "sand", "snow", "mud", "soil", "gravel"),
             exclude_categories=("indoor", "fabric", "metal", "wood planks", "tiles", "bricks"),
             limit=14,
-        ) or search_catalog(tex_cat, f"{prompt} ground soil moss grass sand", limit=14),
+        ) or search_catalog(tex_cat, f"{prompt} ground terrain", limit=14),
         "cliff_textures": search_catalog(
             tex_cat,
-            f"{prompt} rock cliff stone granite basalt slate sandstone canyon",
+            f"{prompt} rock cliff stone",
             required_categories=("rock", "stone", "cliff", "terrain", "ground"),
             exclude_categories=("indoor", "fabric", "tiles"),
             limit=12,
-        ) or search_catalog(tex_cat, f"{prompt} rock cliff stone", limit=12),
+        ) or search_catalog(tex_cat, f"{prompt} rock stone", limit=12),
         "bark_textures": search_catalog(
             tex_cat,
-            f"{prompt} bark tree wood trunk",
+            f"{prompt} bark wood trunk",
             required_categories=("bark", "wood", "nature"),
             limit=8,
         ) or search_catalog(tex_cat, "tree bark wood", limit=8),
         "ruin_textures": search_catalog(
             tex_cat,
-            f"{prompt} stone wall brick moss ancient weathered plaster",
+            f"{prompt} stone wall weathered",
             required_categories=("stone", "wall", "brick", "concrete", "rock"),
             limit=8,
-        ) or search_catalog(tex_cat, "weathered mossy stone wall", limit=8),
+        ) or search_catalog(tex_cat, f"{prompt} stone wall", limit=8),
         "hdris": search_catalog(
             hdri_cat,
             hdri_query,
@@ -228,11 +229,11 @@ def build_candidate_shortlist(prompt: str, cache_root: Path | None = None) -> di
         ) or search_catalog(hdri_cat, f"{prompt} outdoor sky nature clear", exclude_categories=("indoor", "studio"), limit=12),
         "models": search_catalog(
             model_cat,
-            f"{prompt} rock boulder stone fern plant bush tree stump log moss ruin",
+            f"{prompt} nature rock stone outdoor",
             required_categories=("nature", "rock", "plants", "foliage", "outdoor", "rocks"),
             exclude_categories=("indoor", "furniture", "food", "electronics", "tools"),
             limit=14,
-        ) or search_catalog(model_cat, f"{prompt} boulder rock fern bush plant", limit=14),
+        ) or search_catalog(model_cat, f"{prompt} nature rock outdoor", limit=14),
     }
 
 
