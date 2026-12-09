@@ -157,8 +157,11 @@ def setup_world_sky(
             sky.altitude = atmo.altitude_m
         if hasattr(sky, "air_density"):
             sky.air_density = min(1.8, max(0.6, atmo.air_density))
-        # Cap aerosol/dust density <= 1.15 so eye-level horizon stays vivid blue/warm instead of flat grey haze!
-        capped_dust = min(1.15, max(0.30, atmo.dust_density * 0.65))
+        # Keep normal clear skies crisp (<=1.15) while allowing intentional hazy dust storms/volcanic smog (>2.2)
+        if atmo.dust_density > 2.2:
+            capped_dust = min(4.5, atmo.dust_density * 0.85)
+        else:
+            capped_dust = min(1.15, max(0.30, atmo.dust_density * 0.65))
         if hasattr(sky, "dust_density"):
             sky.dust_density = capped_dust
         if hasattr(sky, "aerosol_density"):
@@ -308,8 +311,8 @@ def build_fog_domain(
     vol = nodes.new("ShaderNodeVolumePrincipled")
     vol.location = (360, 0)
     vol.inputs["Color"].default_value = rgba(atmo.fog_color)
-    # Forward-scattering anisotropy (0.65-0.75) for natural sunbeams
-    vol.inputs["Anisotropy"].default_value = max(0.65, min(0.75, atmo.fog_anisotropy))
+    # Respect low anisotropy for isotropic dust/blizzard haze while keeping forward scatter for sunlit mist
+    vol.inputs["Anisotropy"].default_value = max(0.15, min(0.85, atmo.fog_anisotropy))
     links.new(vol.outputs["Volume"], out.inputs["Volume"])
 
     tex_coord = nodes.new("ShaderNodeTexCoord")
@@ -319,14 +322,19 @@ def build_fog_domain(
     sep.location = (-400, 120)
     links.new(tex_coord.outputs["Generated"], sep.inputs["Vector"])
 
-    # Wispy water-hugging valley mist: lower peak density (<=0.0022), tighter height band, clear sunlit pockets!
-    effective_fog = min(0.0022, max(0.0005, atmo.fog_density * 0.22))
+    # Light valley mist (fog_density <= 0.015) stays wispy & water-hugging; heavy storms/sandstorms (>0.015) scale taller/denser
+    if atmo.fog_density <= 0.015:
+        effective_fog = min(0.0022, max(0.0005, atmo.fog_density * 0.22))
+        falloff_max = max(0.22, min(0.45, atmo.fog_height_falloff * 0.55))
+    else:
+        effective_fog = min(0.012, max(0.0022, atmo.fog_density * 0.26))
+        falloff_max = max(0.42, min(0.88, atmo.fog_height_falloff * 0.85))
     height_falloff = nodes.new("ShaderNodeMapRange")
     height_falloff.location = (-160, 140)
     height_falloff.clamp = True
     height_falloff.interpolation_type = "SMOOTHSTEP"
     height_falloff.inputs["From Min"].default_value = 0.0
-    height_falloff.inputs["From Max"].default_value = max(0.22, min(0.45, atmo.fog_height_falloff * 0.55))
+    height_falloff.inputs["From Max"].default_value = falloff_max
     height_falloff.inputs["To Min"].default_value = effective_fog
     height_falloff.inputs["To Max"].default_value = 0.0
     links.new(sep.outputs["Z"], height_falloff.inputs["Value"])
@@ -949,7 +957,7 @@ def setup_hero_camera(
         cam_obj = bpy.data.objects.new(name, cam_data)
     link_object_exclusively(cam_obj, collection)
 
-    cinematic_lens = max(35.0, min(45.0, float(focal_length or 38.0)))
+    cinematic_lens = max(20.0, min(75.0, float(focal_length or 38.0)))
     cam_obj.data.lens = cinematic_lens
     cam_obj.data.clip_start = 0.2
     cam_obj.data.clip_end = max(3500.0, terrain_spec.size * 22.0)
@@ -1068,8 +1076,33 @@ def setup_hero_camera(
                 ))
                 raw_candidates.append(("Hero Landmark", cam_pos, target, lm + Vector((0.0, 0.0, 1.8))))
 
-        # Archetype B: Shoreline Eye-Level — dry bank points 3-10m from water edge aimed across water
-        if has_water and water_cells:
+        # Archetype B: Shoreline Eye-Level (water biomes) OR Open-Horizon / Coastal Cliff Vista (islands & dry plains/canyons)
+        lf_key = (terrain_spec.landform_type or "VALLEY_RIVER").strip().upper()
+        if lf_key == "COAST_ISLAND" and dry_cells:
+            # Outward-looking headland/cliff vistas facing across the coast toward the sea & horizon
+            sorted_high = sorted(dry_cells, key=lambda p: p[2], reverse=True)
+            coastal_perches = sorted_high[: max(8, len(sorted_high) // 4)]
+            coastal_perches.sort(key=lambda item: math.atan2(item[1], item[0]))
+            c_stride = max(1, len(coastal_perches) // 10)
+            for idx in range(0, len(coastal_perches), c_stride):
+                if len(raw_candidates) >= 24:
+                    break
+                cx, cy, cz = coastal_perches[idx]
+                outward = Vector((cx, cy, 0.0))
+                if outward.length < 3.0:
+                    outward = Vector((0.0, 1.0, 0.0))
+                outward.normalize()
+                # Look obliquely along the headland and out over the water
+                tangent = Vector((-outward.y, outward.x, 0.0))
+                look_dir = (outward * 0.72 + tangent * 0.69).normalized()
+                cam_pos = Vector((cx, cy, max(cz + 2.2, water_z + 2.0 if has_surface else cz + 2.2)))
+                target = Vector((
+                    cx + look_dir.x * (terrain_spec.size * 0.30),
+                    cy + look_dir.y * (terrain_spec.size * 0.30),
+                    max(water_z + 0.5, cz - 1.5),
+                ))
+                raw_candidates.append(("Coastal Cliff Vista", cam_pos, target, None))
+        elif has_water and water_cells:
             shore_banks: list[tuple[float, float, float, float]] = []
             for dx, dy, dz in dry_cells:
                 if dz < water_z + 0.35 or dz > water_z + 6.5:
@@ -1097,6 +1130,30 @@ def setup_hero_camera(
                     max(water_z + 1.5, terrain_spec.height_scale * 0.28),
                 ))
                 raw_candidates.append(("Shoreline Eye-Level", cam_pos, target, None))
+        elif dry_cells:
+            # Dry biomes (dunes, canyons, plains, ridges, calderas): eye-level sweeping terrain vistas
+            outer_dry = [
+                (dx, dy, dz)
+                for dx, dy, dz in dry_cells
+                if math.hypot(dx - focal_center.x, dy - focal_center.y) >= terrain_spec.size * 0.16
+            ] or dry_cells
+            outer_dry.sort(key=lambda item: math.atan2(item[1] - focal_center.y, item[0] - focal_center.x))
+            d_stride = max(1, len(outer_dry) // 12)
+            for idx in range(0, len(outer_dry), d_stride):
+                if len(raw_candidates) >= 24:
+                    break
+                dx, dy, dz = outer_dry[idx]
+                cam_pos = Vector((dx, dy, dz + 2.1))
+                across = Vector((focal_center.x - dx, focal_center.y - dy, 0.0))
+                if across.length < 4.0:
+                    continue
+                across.normalize()
+                target = Vector((
+                    focal_center.x + across.x * (terrain_spec.size * 0.18),
+                    focal_center.y + across.y * (terrain_spec.size * 0.18),
+                    max(dz + 0.4, focal_center.z + 1.2),
+                ))
+                raw_candidates.append(("Open Horizon Vista", cam_pos, target, None))
 
         # Archetype C: Valley Overlook — elevated hillside perches (5-11m above basin floor) aimed down corridor
         overlooks = [

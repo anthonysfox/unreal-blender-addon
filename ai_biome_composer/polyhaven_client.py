@@ -178,18 +178,28 @@ def build_candidate_shortlist(prompt: str, cache_root: Path | None = None) -> di
     model_cat = fetch_catalog("models", cache_root=cache_root)
 
     prompt_l = (prompt or "").lower()
-    wants_overcast = any(w in prompt_l for w in ("overcast", "storm", "rain", "gloomy", "thunder"))
-    if wants_overcast:
+    wants_night = any(w in prompt_l for w in ("night", "moon", "moonlit", "starry", "aurora", "midnight", "nocturnal"))
+    wants_overcast = any(
+        w in prompt_l
+        for w in ("overcast", "storm", "rain", "gloomy", "thunder", "blizzard", "dense fog", "heavy fog")
+    )
+    wants_twilight = any(w in prompt_l for w in ("sunset", "dusk", "twilight", "golden hour", "sundown", "sunrise", "dawn"))
+
+    if wants_night:
+        hdri_query = f"{prompt} night sky stars moon outdoor"
+        hdri_exclude = ("indoor", "studio", "midday", "noon")
+    elif wants_overcast:
         hdri_query = f"{prompt} sky outdoor nature overcast cloudy"
         hdri_exclude = ("indoor", "studio")
     else:
-        # Strip mist/fog/cloud words from HDRI query so sunlit/morning skies win over overcast/foggy domes!
+        # Strip mist/fog/cloud words from HDRI query so clear/sunlit/twilight skies win over overcast domes
         cleaned_hdri_prompt = re.sub(
             r"\b(mist|misty|fog|foggy|cloud|clouds|cloudy|overcast|haze|hazy|shadow|shadows)\b",
             " ",
             prompt_l,
         )
-        hdri_query = f"{cleaned_hdri_prompt} sky outdoor nature sunrise morning clear sunlit"
+        mood_terms = "sky outdoor sunrise sunset twilight" if wants_twilight else "sky outdoor clear sunlit"
+        hdri_query = f"{cleaned_hdri_prompt} {mood_terms}"
         hdri_exclude = ("indoor", "studio", "overcast", "cloudy", "fog", "mist")
 
     # Rely on the user prompt's own tokens + broad neutral category terms (no hardcoded forest/moss/fern bias!)
