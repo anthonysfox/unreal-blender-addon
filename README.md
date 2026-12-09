@@ -52,11 +52,11 @@ Every generated biome is 100% native, editable Blender data organized inside an 
    ```powershell
    python build_zip.py
    ```
-   This outputs `dist/ai_biome_composer-1.2.2-blender5.zip`.
+   This outputs `dist/ai_biome_composer-1.2.3-blender5.zip`.
 2. In **Blender 5.0–5.3+**:
    - Open **Edit → Preferences → Get Extensions**.
    - Click the top-right dropdown (`⌄`) and choose **Install from Disk...**.
-   - Select `dist/ai_biome_composer-1.2.2-blender5.zip`.
+   - Select `dist/ai_biome_composer-1.2.3-blender5.zip`.
 3. Enable online access (needed for Vercel AI Gateway calls):
    - Go to **Edit → Preferences → System → Network** and check **Allow Online Access**.
 4. Configure your Vercel AI Gateway API key:

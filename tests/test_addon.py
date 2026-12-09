@@ -1123,6 +1123,130 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         ui_src = (PKG_DIR / "ui.py").read_text(encoding="utf-8")
         self.assertNotIn("Misty Japanese mountain valley in peak autumn", ui_src)
 
+    def test_multi_reference_images_shrub_grounding_and_catalog_formatting(self):
+        # 1. Multi-reference image normalization (deduplicates, strips blanks, caps at 3)
+        refs = ai_client.normalize_reference_images(
+            reference_image_path=" /tmp/mood.png ",
+            reference_image_paths=["/tmp/mood.png", "", "/tmp/style.jpg", "/tmp/props.webp", "/tmp/extra.png"],
+        )
+        self.assertEqual(refs, ["/tmp/mood.png", "/tmp/style.jpg", "/tmp/props.webp"])
+
+        # 2. build_chat_payload & critique_and_refine_render attach all valid reference images (up to 3)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img1 = Path(tmpdir) / "mood.png"
+            img2 = Path(tmpdir) / "style.jpg"
+            img3 = Path(tmpdir) / "props.webp"
+            render_img = Path(tmpdir) / "render.png"
+            for p in (img1, img2, img3, render_img):
+                p.write_bytes(b"\x89PNG\r\n\x1a\nFAKEIMAGE")
+
+            payload = ai_client.build_chat_payload(
+                prompt="Red sandstone canyon",
+                system_instruction="sys",
+                model="google/gemini-2.5-flash",
+                response_schema={"type": "OBJECT", "properties": {}},
+                reference_image_paths=[str(img1), str(img2), str(img3)],
+            )
+            user_content = payload["messages"][1]["content"]
+            self.assertIsInstance(user_content, list)
+            img_parts = [p for p in user_content if p.get("type") == "image_url"]
+            self.assertEqual(len(img_parts), 3, "Expected all 3 reference images encoded in chat payload")
+            self.assertEqual(user_content[-1]["type"], "text")
+
+            captured_payloads: list[dict] = []
+
+            def _fake_post(api_key, payload, base_url=ai_client.DEFAULT_VERCEL_BASE_URL, timeout_sec=120.0):
+                captured_payloads.append(payload)
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "critique_summary": "Balanced cross-lighting and rock scale.",
+                                        "texture_scale_multiplier": 1.0,
+                                        "exposure": 0.1,
+                                        "prop_density_multiplier": 1.0,
+                                        "prop_scale_multiplier": 1.0,
+                                        "camera_height_delta": 0.0,
+                                        "camera_pitch_delta_deg": 0.0,
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                }
+
+            with mock.patch.object(ai_client, "_post_chat_completions", side_effect=_fake_post):
+                critique = ai_client.critique_and_refine_render(
+                    render_image_path=str(render_img),
+                    current_spec=schema.BiomeSpec(),
+                    original_prompt="Red sandstone canyon",
+                    api_key="test-key",
+                    reference_image_paths=[str(img1), str(img2)],
+                )
+            self.assertIn("Balanced cross-lighting", critique.critique_summary)
+            crit_content = captured_payloads[0]["messages"][1]["content"]
+            crit_img_parts = [p for p in crit_content if p.get("type") == "image_url"]
+            self.assertEqual(len(crit_img_parts), 3, "Expected render + 2 reference images = 3 image parts in Vision Critique")
+
+        # UI & operators expose 3 reference image slots cleanly
+        ui_src = (PKG_DIR / "ui.py").read_text(encoding="utf-8")
+        op_src = (PKG_DIR / "operators.py").read_text(encoding="utf-8")
+        self.assertIn("reference_image_2:", ui_src)
+        self.assertIn("reference_image_3:", ui_src)
+        self.assertIn("def _collect_reference_images(", op_src)
+        self.assertIn("reference_image_paths=ref_imgs", op_src)
+
+        # 3. Mid-story SHRUB scale clamping (0.8-1.8m), landmark base rubble skirts, and scan calibration
+        shrub_o2 = schema.PropLayerSpec.from_dict({"archetype": "SHRUB", "scatter_order": 2, "placement_rule": "OPEN"})
+        shrub_o3 = schema.PropLayerSpec.from_dict({"archetype": "SHRUB", "scatter_order": 3, "placement_rule": "UNDER_CANOPY"})
+        self.assertEqual(shrub_o2.scatter_order, 2)
+        self.assertEqual(shrub_o3.scatter_order, 3)
+        self.assertGreaterEqual(shrub_o2.min_scale, 0.45)
+        self.assertLessEqual(shrub_o2.max_scale, 1.65)
+
+        prop_src = (PKG_DIR / "prop_builder.py").read_text(encoding="utf-8")
+        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        self.assertIn("def _add_base_rubble_skirt(", prop_src)
+        self.assertGreaterEqual(prop_src.count("_add_base_rubble_skirt("), 4, "Expected rubble skirt helper used by BOULDER, ROCK_SPIRE, and RUIN_PILLAR")
+        self.assertIn("gc_obstacles = _join_points(obstacle_pts + understory_pts", prop_src)
+        self.assertIn("use_moisture_fallback = (rule == \"MOIST_HOLLOWS\") or (rule == \"UNDER_CANOPY\" and canopy_ref is None)", prop_src)
+        self.assertIn("calibrate_imported_scan_materials(", prop_src)
+        self.assertIn("def calibrate_imported_scan_materials(", mat_src)
+        self.assertIn("AI_Scan_RoughClamp", mat_src)
+        self.assertIn("AI_Scan_AlbedoHarmony", mat_src)
+
+        # 4. Enriched Poly Haven catalog candidate formatting (categories + tags + summary + outdoor filtering)
+        fake_tex = {
+            "red_sandstone_rock": {
+                "name": "Red Sandstone Rock",
+                "categories": ["rock", "cliff", "terrain"],
+                "tags": ["sandstone", "red", "canyon", "desert", "layered", "rough", "dry"],
+                "download_count": 40000,
+            },
+            "interior_ceramic_tile": {
+                "name": "Interior Ceramic Tile",
+                "categories": ["indoor", "tiles"],
+                "tags": ["ceramic", "kitchen", "interior"],
+                "download_count": 99000,
+            },
+        }
+        hits = polyhaven_client.search_catalog(
+            fake_tex,
+            "red sandstone canyon cliff",
+            required_categories=("rock", "cliff", "terrain"),
+            exclude_categories=("indoor", "interior", "ceramic", "tiles"),
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["id"], "red_sandstone_rock")
+        self.assertIn("summary", hits[0])
+        self.assertGreaterEqual(len(hits[0]["tags"]), 7)
+        self.assertIn("rock", hits[0]["categories"])
+
+        formatted = ai_client._format_candidates_for_prompt({"cliff_textures": hits})
+        self.assertIn("red_sandstone_rock [rock,cliff,terrain | sandstone/red/canyon/desert/layered]", formatted)
+
     def test_vision_critique_spec_clamping(self):
         c = schema.VisionCritiqueSpec.from_dict({
             "critique_summary": "Too bright and sparse",
