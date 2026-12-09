@@ -1,23 +1,44 @@
-"""Blender 5.0 physical sky, height-gradient volumetric fog, cloud gobos, water plane, and camera setup."""
+"""Blender 5.0–5.3.1 physical sky, volumetric fog, cloud gobos, water slab, and depsgraph camera scorer."""
 
 from __future__ import annotations
 
+import json
 import math
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-import bmesh
-import bpy
-from mathutils import Vector
-
-from .material_builder import build_surface_plane_material
-from .node_utils import (
-    ensure_node_tree,
-    get_socket,
-    link_object_exclusively,
-    rgba,
-    set_enum_safe,
+from .schema import (
+    AtmosphereSpec,
+    CameraPresetSpec,
+    PolyHavenAssetsSpec,
+    PropLayerSpec,
+    TerrainSpec,
+    get_performance_budget,
 )
-from .schema import AtmosphereSpec, PolyHavenAssetsSpec, TerrainSpec, get_performance_budget
+
+try:
+    import bmesh
+    import bpy
+    from mathutils import Euler, Vector
+
+    _HAS_BLENDER = True
+except ImportError:  # Allows pure-Python camera scorer unit testing outside Blender
+    bmesh = None  # type: ignore[assignment]
+    bpy = None  # type: ignore[assignment]
+    Euler = None  # type: ignore[assignment]
+    Vector = None  # type: ignore[assignment]
+    _HAS_BLENDER = False
+
+if _HAS_BLENDER:
+    from .material_builder import build_surface_plane_material
+    from .node_utils import (
+        ensure_node_tree,
+        get_socket,
+        link_object_exclusively,
+        rgba,
+        set_enum_safe,
+    )
 
 
 def setup_world_sky(
@@ -546,89 +567,609 @@ def apply_scene_optimizations(scene: bpy.types.Scene, performance_tier: str = "B
                     pass
 
 
+# ---------------------------------------------------------------------------
+# Multi-Candidate Depsgraph Camera Scorer & Top-3 Selection (Pure-Python Core)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CameraRaySample:
+    """Single ray result from a 5x3 frustum probe (row 0=top sky, 1=mid horizon, 2=lower foreground)."""
+
+    hit: bool
+    distance: float
+    hit_x: float
+    hit_y: float
+    hit_z: float
+    hit_name: str
+    row: int
+    col: int
+
+
+def score_camera_candidate(
+    samples: list[CameraRaySample],
+    forward_xy: tuple[float, float],
+    sun_dir_xy: tuple[float, float],
+    terrain_size: float,
+    has_water: bool,
+    landmark_visible: bool = False,
+    landmark_third_offset: float | None = None,
+) -> float:
+    """Score a 5x3 (15-ray) camera candidate for composition, depth, sky, water, landmarks, and cross-lighting."""
+    if not samples:
+        return -1_000_000.0
+
+    # 1. Hard reject: close lens obstruction (any center/inner ray < 4.0m, or outer corner < 1.8m)
+    for s in samples:
+        if not s.hit:
+            continue
+        if s.col in {1, 2, 3} and s.distance < 4.0:
+            return -1_000_000.0
+        if s.distance < 1.8:
+            return -1_000_000.0
+
+    # 2. Hard reject: tile edge / void on lower or mid horizon rows (outer 8% border of terrain_size)
+    edge_limit = float(terrain_size) * 0.42
+    for s in samples:
+        if s.row in {1, 2}:
+            if not s.hit:
+                return -1_000_000.0
+            if max(abs(s.hit_x), abs(s.hit_y)) > edge_limit:
+                return -1_000_000.0
+
+    score = 0.0
+    total = float(len(samples))
+
+    # 3. Depth layering across near (8-22m), mid (22-65m), and far (65m+) hit bands
+    hit_dists = [s.distance for s in samples if s.hit]
+    if hit_dists:
+        has_near = any(8.0 <= d < 22.0 for d in hit_dists)
+        has_mid = any(22.0 <= d < 65.0 for d in hit_dists)
+        has_far = any(d >= 65.0 for d in hit_dists)
+        score += 8.5 * (int(has_near) + int(has_mid) + int(has_far))
+        spread = max(hit_dists) - min(hit_dists)
+        score += min(6.0, spread / 10.0)
+        if max(hit_dists) < 14.0:
+            score -= 16.0
+
+    # 4. Sky balance: reward healthy 18%-40% sky-hit ratio (primarily in top row)
+    sky_hits = sum(1 for s in samples if not s.hit)
+    sky_ratio = sky_hits / total
+    top_sky = sum(1 for s in samples if s.row == 0 and not s.hit)
+    if 0.18 <= sky_ratio <= 0.40:
+        score += 22.0
+    elif sky_ratio == 0.0:
+        score -= 14.0
+    elif sky_ratio < 0.18:
+        score += 22.0 * (sky_ratio / 0.18)
+    elif sky_ratio <= 0.55:
+        score += 22.0 * max(0.0, 1.0 - (sky_ratio - 0.40) / 0.15)
+    else:
+        score -= 12.0
+    if top_sky >= 2:
+        score += 4.0
+
+    # 5. Water framing (when water is active): reward 12%-38% coverage on lower/middle rows
+    if has_water:
+        water_hits = [s for s in samples if s.hit and s.hit_name == "AI_Biome_Surface_Plane"]
+        lower_mid_water = sum(1 for s in water_hits if s.row in {1, 2})
+        water_ratio = len(water_hits) / total
+        if 0.12 <= water_ratio <= 0.38:
+            score += 24.0
+        elif water_ratio == 0.0:
+            score -= 6.0
+        elif water_ratio < 0.12:
+            score += 24.0 * (water_ratio / 0.12)
+        elif water_ratio <= 0.55:
+            score += 24.0 * max(0.0, 1.0 - (water_ratio - 0.38) / 0.17)
+        else:
+            score -= 10.0
+        if lower_mid_water >= 2:
+            score += 4.0
+
+    # 6. Hero landmark sightline + Rule-of-Thirds horizontal offset bonus
+    if landmark_visible:
+        score += 20.0
+        if landmark_third_offset is not None:
+            third_err = abs(abs(float(landmark_third_offset)) - 0.33)
+            score += max(0.0, 1.0 - third_err / 0.35) * 10.0
+
+    # 7. Lighting angle: reward cross-lighting & soft semi-backlighting (60-135 deg) over flat front lighting (< 30 deg)
+    fx, fy = forward_xy
+    sx, sy = sun_dir_xy
+    flen = math.hypot(fx, fy)
+    slen = math.hypot(sx, sy)
+    if flen > 1e-5 and slen > 1e-5:
+        cos_a = max(-1.0, min(1.0, (fx * sx + fy * sy) / (flen * slen)))
+        ang_deg = math.degrees(math.acos(cos_a))
+        if 60.0 <= ang_deg <= 135.0:
+            score += 22.0 * (1.0 - abs(ang_deg - 95.0) / 85.0)
+        elif 135.0 < ang_deg <= 165.0:
+            score += 12.0
+        elif 30.0 <= ang_deg < 60.0:
+            score += 6.0
+        elif ang_deg < 30.0:
+            score -= 18.0
+        else:
+            score -= 4.0
+
+    return round(score, 3)
+
+
+def _wrapped_angle_diff_deg(yaw_a: float, yaw_b: float) -> float:
+    diff = abs(yaw_a - yaw_b) % math.tau
+    if diff > math.pi:
+        diff = math.tau - diff
+    return math.degrees(diff)
+
+
+def select_top_distinct_cameras(
+    candidates: list[CameraPresetSpec],
+    count: int = 3,
+    min_dist: float = 14.0,
+    min_yaw_deg: float = 40.0,
+) -> list[CameraPresetSpec]:
+    """Select up to `count` highest-scoring spatially or angularly distinct camera presets."""
+    if not candidates:
+        return []
+    ordered = sorted(candidates, key=lambda c: c.score, reverse=True)
+    valid = [c for c in ordered if c.score > -500_000.0]
+    pool = valid if valid else ordered
+
+    selected: list[CameraPresetSpec] = []
+    for cand in pool:
+        if len(selected) >= count:
+            break
+        distinct = True
+        for prev in selected:
+            dist = math.sqrt(
+                (cand.location[0] - prev.location[0]) ** 2
+                + (cand.location[1] - prev.location[1]) ** 2
+                + (cand.location[2] - prev.location[2]) ** 2
+            )
+            yaw_diff = _wrapped_angle_diff_deg(cand.rotation_euler[2], prev.rotation_euler[2])
+            if dist < min_dist and yaw_diff < min_yaw_deg:
+                distinct = False
+                break
+        if distinct:
+            selected.append(cand)
+
+    # If strict spacing left fewer than `count` slots, fill gracefully from remaining pool
+    if len(selected) < count:
+        for cand in pool:
+            if len(selected) >= count:
+                break
+            if cand not in selected:
+                selected.append(cand)
+    return selected
+
+
+def apply_camera_preset(
+    scene: "bpy.types.Scene",
+    cam_obj: "bpy.types.Object",
+    preset: CameraPresetSpec,
+) -> None:
+    """Apply a CameraPresetSpec (location, rotation, lens, auto-focused DoF) to AI_Biome_Camera."""
+    cam_obj.location = Vector(preset.location)
+    cam_obj.rotation_euler = Euler(preset.rotation_euler, "XYZ")
+    cam_obj.data.lens = max(18.0, min(85.0, float(preset.lens)))
+    if hasattr(cam_obj.data, "dof"):
+        cam_obj.data.dof.use_dof = True
+        cam_obj.data.dof.focus_distance = max(4.0, min(95.0, float(preset.focus_distance)))
+        cam_obj.data.dof.aperture_fstop = 5.6
+    scene.camera = cam_obj
+
+
+def _probe_candidate_frustum(
+    scene: "bpy.types.Scene",
+    depsgraph: Any,
+    cam_pos: "Vector",
+    target: "Vector",
+    lens_mm: float,
+    max_ray_dist: float,
+) -> tuple[list[CameraRaySample], "Euler", float]:
+    """Cast a 5x3 (15-ray) frustum from cam_pos aimed at target; returns (samples, rotation_euler, center_hit_dist)."""
+    fwd = (target - cam_pos)
+    if fwd.length < 1e-4:
+        fwd = Vector((0.0, 1.0, 0.0))
+    fwd.normalize()
+
+    rot_quat = fwd.to_track_quat("-Z", "Y")
+    rot_euler = rot_quat.to_euler("XYZ")
+    rot_mat = rot_quat.to_matrix()
+
+    # Standard 36mm full-frame 16:9 sensor FOV tangents
+    half_tan_x = 18.0 / max(15.0, float(lens_mm))
+    half_tan_y = half_tan_x * (9.0 / 16.0)
+
+    # 5 columns (-0.72..+0.72) x 3 rows (+0.62 top sky, +0.04 mid horizon, -0.56 lower foreground)
+    col_fracs = (-0.72, -0.36, 0.0, 0.36, 0.72)
+    row_fracs = (0.62, 0.04, -0.56)
+
+    samples: list[CameraRaySample] = []
+    center_hit_dist = max(12.0, min(65.0, (target - cam_pos).length))
+
+    for r_idx, ry in enumerate(row_fracs):
+        for c_idx, cx in enumerate(col_fracs):
+            local_dir = Vector((cx * half_tan_x, ry * half_tan_y, -1.0)).normalized()
+            world_dir = (rot_mat @ local_dir).normalized()
+            hit, hit_loc, _norm, _poly, hit_obj, _mat = scene.ray_cast(
+                depsgraph,
+                cam_pos + world_dir * 0.05,
+                world_dir,
+                distance=max_ray_dist,
+            )
+            if hit:
+                dist = (hit_loc - cam_pos).length
+                h_name = hit_obj.name if hit_obj is not None else ""
+                samples.append(
+                    CameraRaySample(
+                        hit=True,
+                        distance=dist,
+                        hit_x=float(hit_loc.x),
+                        hit_y=float(hit_loc.y),
+                        hit_z=float(hit_loc.z),
+                        hit_name=h_name,
+                        row=r_idx,
+                        col=c_idx,
+                    )
+                )
+                if r_idx == 1 and c_idx == 2:
+                    center_hit_dist = dist
+            else:
+                samples.append(
+                    CameraRaySample(
+                        hit=False,
+                        distance=max_ray_dist,
+                        hit_x=0.0,
+                        hit_y=0.0,
+                        hit_z=0.0,
+                        hit_name="",
+                        row=r_idx,
+                        col=c_idx,
+                    )
+                )
+
+    return samples, rot_euler, center_hit_dist
+
+
+def _collect_order1_landmarks(
+    depsgraph: Any,
+    prop_layers: list[PropLayerSpec] | None,
+    terrain_size: float,
+) -> list["Vector"]:
+    """Gather world-space positions of placed order-1 primary landmark instances inside the interior 75% bounds."""
+    order1_prefixes: set[str] = set()
+    for lyr in prop_layers or ():
+        if getattr(lyr, "scatter_order", 2) == 1:
+            order1_prefixes.add(f"AI_Biome_Props_{lyr.name}")
+
+    if not order1_prefixes:
+        return []
+
+    # Map prototype object names belonging to order-1 collections
+    order1_proto_names: set[str] = set()
+    for col_name in order1_prefixes:
+        col = bpy.data.collections.get(col_name)
+        if col is not None:
+            for obj in col.objects:
+                order1_proto_names.add(obj.name)
+
+    limit = terrain_size * 0.375  # interior 75%
+    landmarks: list[Vector] = []
+    for inst in depsgraph.object_instances:
+        if not inst.is_instance:
+            continue
+        src_obj = inst.object
+        if src_obj is None:
+            continue
+        base_name = getattr(getattr(src_obj, "original", src_obj), "name", src_obj.name)
+        if base_name not in order1_proto_names and not any(base_name.startswith(p) for p in order1_prefixes):
+            continue
+        loc = inst.matrix_world.to_translation()
+        if abs(loc.x) <= limit and abs(loc.y) <= limit:
+            # Deduplicate clustered instances within 4m
+            if all((loc - prev).length > 4.0 for prev in landmarks):
+                landmarks.append(loc.copy())
+        if len(landmarks) >= 16:
+            break
+    return landmarks
+
+
+def _get_sun_horizontal_dir(atmo: AtmosphereSpec | None) -> tuple[float, float]:
+    """Compute horizontal sun travel direction from AI_Biome_Key_Sun or AtmosphereSpec.sun_rotation_deg."""
+    sun_obj = bpy.data.objects.get("AI_Biome_Key_Sun")
+    if sun_obj is not None and sun_obj.type == "LIGHT" and not sun_obj.hide_viewport:
+        light_dir = sun_obj.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))
+        if math.hypot(light_dir.x, light_dir.y) > 1e-4:
+            return (float(light_dir.x), float(light_dir.y))
+    az = math.radians(atmo.sun_rotation_deg if atmo is not None else 55.0)
+    return (math.sin(az), math.cos(az))
+
+
 def setup_hero_camera(
-    scene: bpy.types.Scene,
+    scene: "bpy.types.Scene",
     terrain_spec: TerrainSpec,
     focal_length: float,
-    collection: bpy.types.Collection,
+    collection: "bpy.types.Collection",
     atmosphere: AtmosphereSpec | None = None,
+    prop_layers: list[PropLayerSpec] | None = None,
     name: str = "AI_Biome_Camera",
-) -> bpy.types.Object:
-    """Place an eye-level cinematic 35-45mm camera with subtle DoF looking down the cleared view corridor."""
+) -> "bpy.types.Object":
+    """Evaluate 24-36 depsgraph candidates across 3 shot archetypes, apply #1, and store Top 3 presets."""
     cam_obj = bpy.data.objects.get(name)
     if cam_obj is None or cam_obj.type != "CAMERA":
         cam_data = bpy.data.cameras.new(name=f"{name}_Data")
         cam_obj = bpy.data.objects.new(name, cam_data)
     link_object_exclusively(cam_obj, collection)
 
-    # Cinematic 35-45mm focal length range
     cinematic_lens = max(35.0, min(45.0, float(focal_length or 38.0)))
     cam_obj.data.lens = cinematic_lens
     cam_obj.data.clip_start = 0.2
     cam_obj.data.clip_end = max(1000.0, terrain_spec.size * 12.0)
 
-    bpy.context.view_layer.update()
-    depsgraph = bpy.context.evaluated_depsgraph_get()
+    has_water = atmosphere is not None and atmosphere.water_type == "WATER"
+    has_surface = atmosphere is not None and atmosphere.water_type != "NONE"
+    water_z = (terrain_spec.height_scale * atmosphere.water_level_ratio) if has_surface else -100.0
+    sun_dir_xy = _get_sun_horizontal_dir(atmosphere)
+    max_ray_dist = max(400.0, terrain_spec.size * 2.4)
 
-    # Position on a scenic dry foreground bank looking down biome_view_corridor according to landform_type
-    lf = (getattr(terrain_spec, "landform_type", "VALLEY_RIVER") or "VALLEY_RIVER").strip().upper()
-    half_s = terrain_spec.size * 0.5
-    cam_y = -terrain_spec.size * 0.34
-    ny_cam = cam_y / max(1.0, half_s)
+    # Temporarily hide atmospheric helper boxes so sky & terrain raycasts never strike Fog_Domain or Cloud_Gobo!
+    helper_restore: list[tuple[Any, bool]] = []
+    for h_name in ("AI_Biome_Fog_Domain", "AI_Biome_Cloud_Gobo"):
+        h_obj = bpy.data.objects.get(h_name)
+        if h_obj is not None:
+            helper_restore.append((h_obj, bool(h_obj.hide_viewport)))
+            h_obj.hide_viewport = True
 
-    if lf in {"VALLEY_RIVER", "CANYON_PLATEAU"}:
-        freq = 2.2 if lf == "CANYON_PLATEAU" else 2.4
-        amp = 0.20 if lf == "CANYON_PLATEAU" else 0.22
-        valley_x = math.sin(ny_cam * freq + float(terrain_spec.seed)) * (amp * half_s)
-        cam_x = valley_x + terrain_spec.size * 0.08
-        target_y = terrain_spec.size * 0.18
-        ny_tgt = target_y / max(1.0, half_s)
-        target_x = math.sin(ny_tgt * freq + float(terrain_spec.seed)) * (amp * half_s * 0.85)
-    elif lf == "BASIN_POND":
-        cam_x = terrain_spec.size * 0.06
-        cam_y = -terrain_spec.size * 0.36
-        target_x = 0.0
-        target_y = terrain_spec.size * 0.14
-    elif lf == "CRATER_CALDERA":
-        cam_x = terrain_spec.size * 0.05
-        cam_y = -terrain_spec.size * 0.38
-        target_x = 0.0
-        target_y = terrain_spec.size * 0.12
-    else:
-        cam_x = terrain_spec.size * 0.04
-        target_x = 0.0
-        target_y = terrain_spec.size * 0.20
+    top_presets: list[CameraPresetSpec] = []
+    try:
+        bpy.context.view_layer.update()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
 
-    ground_z = terrain_spec.height_scale * 0.30
+        # 1. Gather placed order-1 primary landmarks from evaluated depsgraph instances
+        landmarks = _collect_order1_landmarks(depsgraph, prop_layers, terrain_spec.size)
 
-    hit, hit_loc, _, _, _, _ = scene.ray_cast(
-        depsgraph,
-        Vector((cam_x, cam_y, terrain_spec.height_scale * 3.0 + 50.0)),
-        Vector((0.0, 0.0, -1.0)),
-    )
-    if hit:
-        ground_z = hit_loc.z
+        # 2. Sample a coarse 12x12 grid over the interior 70% of terrain_spec.size
+        grid_n = 12
+        half_span = terrain_spec.size * 0.35
+        ray_top_z = terrain_spec.height_scale * 3.0 + 60.0
+        dry_cells: list[tuple[float, float, float]] = []
+        water_cells: list[tuple[float, float, float]] = []
 
-    # Keep camera at human eye-level (ground_z + 2.2m) and safely above any water surface (+ 1.8m)
-    min_surface_z = 0.0
-    if atmosphere is not None and atmosphere.water_type != "NONE":
-        min_surface_z = terrain_spec.height_scale * atmosphere.water_level_ratio + 1.8
+        for iy in range(grid_n):
+            gy = -half_span + (2.0 * half_span) * (iy / float(grid_n - 1))
+            for ix in range(grid_n):
+                gx = -half_span + (2.0 * half_span) * (ix / float(grid_n - 1))
+                hit, hloc, _n, _p, hobj, _m = scene.ray_cast(
+                    depsgraph,
+                    Vector((gx, gy, ray_top_z)),
+                    Vector((0.0, 0.0, -1.0)),
+                    distance=ray_top_z + 120.0,
+                )
+                if not hit:
+                    continue
+                is_water_hit = hobj is not None and hobj.name == "AI_Biome_Surface_Plane"
+                if is_water_hit or (has_surface and hloc.z <= water_z + 0.35):
+                    water_cells.append((gx, gy, float(hloc.z)))
+                else:
+                    dry_cells.append((gx, gy, float(hloc.z)))
 
-    cam_z = max(ground_z + 2.2, min_surface_z)
-    cam_pos = Vector((cam_x, cam_y, cam_z))
-    # Frame foreground shoreline/water, midground landmarks, and treeline together without forced upward tilt
-    target_z = max(min_surface_z - 0.8, terrain_spec.height_scale * 0.28)
-    target = Vector((target_x, target_y, target_z))
+        # Compute basin center / water focal center for natural sightline targets
+        if water_cells:
+            wx_c = sum(p[0] for p in water_cells) / len(water_cells)
+            wy_c = sum(p[1] for p in water_cells) / len(water_cells)
+            focal_center = Vector((wx_c, wy_c, max(water_z + 0.8, terrain_spec.height_scale * 0.25)))
+        else:
+            focal_center = Vector((0.0, 0.0, terrain_spec.height_scale * 0.32))
 
-    cam_obj.location = cam_pos
-    direction = target - cam_pos
-    cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+        min_dry_z = min((p[2] for p in dry_cells), default=max(0.0, water_z))
+        basin_floor_z = max(water_z, min_dry_z)
 
-    # Subtle Depth of Field focused on the midground landscape (~35-55m)
-    if hasattr(cam_obj.data, "dof"):
-        cam_obj.data.dof.use_dof = True
-        cam_obj.data.dof.focus_distance = max(18.0, min(65.0, direction.length * 0.55))
-        cam_obj.data.dof.aperture_fstop = 5.6
+        def _sample_ground_z(x: float, y: float) -> tuple[bool, float, bool]:
+            hit, hloc, _n, _p, hobj, _m = scene.ray_cast(
+                depsgraph,
+                Vector((x, y, ray_top_z)),
+                Vector((0.0, 0.0, -1.0)),
+                distance=ray_top_z + 120.0,
+            )
+            if not hit:
+                return False, 0.0, False
+            is_w = (hobj is not None and hobj.name == "AI_Biome_Surface_Plane") or (has_surface and hloc.z <= water_z + 0.25)
+            return True, float(hloc.z), is_w
 
-    scene.camera = cam_obj
+        # 3. Generate 24-36 candidates across 3 shot archetypes:
+        #    (label, cam_pos, target_pos, optional_landmark_pos)
+        raw_candidates: list[tuple[str, Vector, Vector, Vector | None]] = []
+        interior_lim = terrain_spec.size * 0.38
+
+        # Archetype A: Hero Landmark (Rule of Thirds) — up to 4 landmarks x 3 vantage angles = up to 12 candidates
+        for lm_idx, lm in enumerate(landmarks[:4]):
+            for v_idx, ang_off in enumerate((-1.15, 0.35, 1.85)):
+                dist = 14.0 + (v_idx * 6.0) + (lm_idx % 2) * 3.0  # 14..29m
+                base_ang = math.atan2(focal_center.y - lm.y, focal_center.x - lm.x) + math.pi + ang_off
+                cx = lm.x + math.cos(base_ang) * dist
+                cy = lm.y + math.sin(base_ang) * dist
+                if abs(cx) > interior_lim or abs(cy) > interior_lim:
+                    continue
+                ok, gz, is_w = _sample_ground_z(cx, cy)
+                if not ok or is_w or (has_surface and gz <= water_z + 1.4):
+                    continue
+                cam_pos = Vector((cx, cy, max(gz + 2.1, water_z + 1.8 if has_surface else gz + 2.1)))
+                to_lm = (lm - cam_pos)
+                fwd_lm = Vector((to_lm.x, to_lm.y, 0.0)).normalized() if math.hypot(to_lm.x, to_lm.y) > 0.1 else Vector((0.0, 1.0, 0.0))
+                right_lm = Vector((fwd_lm.y, -fwd_lm.x, 0.0))
+                # Offset aim laterally so landmark lands near horizontal 1/3 line rather than dead center!
+                side_sign = 1.0 if ((lm_idx + v_idx) % 2 == 0) else -1.0
+                lat_shift = dist * 0.20 * side_sign
+                target = Vector((
+                    lm.x + fwd_lm.x * 16.0 + right_lm.x * lat_shift,
+                    lm.y + fwd_lm.y * 16.0 + right_lm.y * lat_shift,
+                    max(lm.z + 1.6, focal_center.z + 0.6),
+                ))
+                raw_candidates.append(("Hero Landmark", cam_pos, target, lm + Vector((0.0, 0.0, 1.8))))
+
+        # Archetype B: Shoreline Eye-Level — dry bank points 3-10m from water edge aimed across water
+        if has_water and water_cells:
+            shore_banks: list[tuple[float, float, float, float]] = []
+            for dx, dy, dz in dry_cells:
+                if dz < water_z + 0.35 or dz > water_z + 6.5:
+                    continue
+                d_water = min(math.hypot(dx - wx, dy - wy) for wx, wy, _ in water_cells)
+                if 3.0 <= d_water <= 12.0:
+                    shore_banks.append((dx, dy, dz, d_water))
+            # Spread shoreline candidates evenly around the water body by azimuth
+            shore_banks.sort(key=lambda item: math.atan2(item[1] - focal_center.y, item[0] - focal_center.x))
+            stride = max(1, len(shore_banks) // 12)
+            for idx in range(0, len(shore_banks), stride):
+                if len(raw_candidates) >= 24:
+                    break
+                sx, sy, sz, _dw = shore_banks[idx]
+                eye_z = max(sz + 2.1, water_z + 1.65)
+                cam_pos = Vector((sx, sy, eye_z))
+                across = Vector((focal_center.x - sx, focal_center.y - sy, 0.0))
+                if across.length < 2.0:
+                    continue
+                across.normalize()
+                # Aim slightly past water center toward opposite bank & treeline
+                target = Vector((
+                    focal_center.x + across.x * (terrain_spec.size * 0.14),
+                    focal_center.y + across.y * (terrain_spec.size * 0.14),
+                    max(water_z + 1.5, terrain_spec.height_scale * 0.28),
+                ))
+                raw_candidates.append(("Shoreline Eye-Level", cam_pos, target, None))
+
+        # Archetype C: Valley Overlook — elevated hillside perches (5-11m above basin floor) aimed down corridor
+        overlooks = [
+            (dx, dy, dz)
+            for dx, dy, dz in dry_cells
+            if (basin_floor_z + 5.0) <= dz <= (basin_floor_z + 14.0)
+        ]
+        if len(overlooks) < 8 and dry_cells:
+            sorted_dry = sorted(dry_cells, key=lambda p: p[2], reverse=True)
+            overlooks = sorted_dry[: max(8, len(sorted_dry) // 3)]
+
+        overlooks.sort(key=lambda item: math.atan2(item[1] - focal_center.y, item[0] - focal_center.x))
+        ov_stride = max(1, len(overlooks) // 12)
+        for idx in range(0, len(overlooks), ov_stride):
+            if len(raw_candidates) >= 36:
+                break
+            ox, oy, oz = overlooks[idx]
+            cam_pos = Vector((ox, oy, oz + 2.4))
+            to_ctr = Vector((focal_center.x - ox, focal_center.y - oy, 0.0))
+            if to_ctr.length < 6.0:
+                continue
+            to_ctr.normalize()
+            target = Vector((
+                focal_center.x + to_ctr.x * (terrain_spec.size * 0.12),
+                focal_center.y + to_ctr.y * (terrain_spec.size * 0.12),
+                max(basin_floor_z + 1.2, terrain_spec.height_scale * 0.28),
+            ))
+            raw_candidates.append(("Valley Overlook", cam_pos, target, None))
+
+        # Guarantee at least a classic valley corridor fallback candidate
+        if not raw_candidates:
+            fb_x = terrain_spec.size * 0.06
+            fb_y = -terrain_spec.size * 0.34
+            ok, gz, _ = _sample_ground_z(fb_x, fb_y)
+            cam_z = max((gz if ok else terrain_spec.height_scale * 0.30) + 2.2, water_z + 1.8 if has_surface else 2.2)
+            raw_candidates.append((
+                "Valley Overlook",
+                Vector((fb_x, fb_y, cam_z)),
+                Vector((0.0, terrain_spec.size * 0.16, max(water_z + 1.0, terrain_spec.height_scale * 0.28))),
+                None,
+            ))
+
+        # 4. Probe all candidates with 5x3 frustum raycasts + score + auto-focus DoF
+        scored: list[CameraPresetSpec] = []
+        half_tan_x = 18.0 / max(15.0, cinematic_lens)
+
+        for label, cam_pos, target, lm_ref in raw_candidates[:36]:
+            samples, rot_euler, center_hit_dist = _probe_candidate_frustum(
+                scene,
+                depsgraph,
+                cam_pos,
+                target,
+                cinematic_lens,
+                max_ray_dist,
+            )
+            fwd = (target - cam_pos).normalized()
+
+            # Check unobstructed sightline to any order-1 landmark inside frustum + Rule-of-Thirds offset
+            lm_visible = False
+            lm_third_off: float | None = None
+            focus_dist = center_hit_dist
+            check_lms = [lm_ref] if lm_ref is not None else [p + Vector((0.0, 0.0, 1.8)) for p in landmarks[:6]]
+            right_vec = Vector((fwd.y, -fwd.x, 0.0))
+            if right_vec.length > 1e-4:
+                right_vec.normalize()
+            for lm_pt in check_lms:
+                if lm_pt is None:
+                    continue
+                to_lm = lm_pt - cam_pos
+                lm_dist = to_lm.length
+                if lm_dist < 5.0 or lm_dist > terrain_spec.size * 0.75:
+                    continue
+                lm_dir = to_lm / lm_dist
+                fwd_dot = lm_dir.dot(fwd)
+                if fwd_dot <= 0.65:
+                    continue
+                lat_ratio = (lm_dir.dot(right_vec) / max(0.2, fwd_dot)) / max(0.1, half_tan_x)
+                if abs(lat_ratio) > 0.85:
+                    continue
+                # Cast sightline ray to confirm landmark isn't hidden behind a dense tree/ridge
+                hit, hloc, _n, _p, _o, _m = scene.ray_cast(
+                    depsgraph,
+                    cam_pos + lm_dir * 0.1,
+                    lm_dir,
+                    distance=lm_dist + 2.5,
+                )
+                if not hit or (hloc - cam_pos).length >= lm_dist - 2.8:
+                    lm_visible = True
+                    lm_third_off = lat_ratio
+                    focus_dist = lm_dist
+                    break
+
+            sc = score_camera_candidate(
+                samples=samples,
+                forward_xy=(float(fwd.x), float(fwd.y)),
+                sun_dir_xy=sun_dir_xy,
+                terrain_size=terrain_spec.size,
+                has_water=has_water,
+                landmark_visible=lm_visible,
+                landmark_third_offset=lm_third_off,
+            )
+            scored.append(
+                CameraPresetSpec(
+                    label=label,
+                    location=(float(cam_pos.x), float(cam_pos.y), float(cam_pos.z)),
+                    rotation_euler=(float(rot_euler.x), float(rot_euler.y), float(rot_euler.z)),
+                    lens=cinematic_lens,
+                    focus_distance=max(6.0, min(85.0, float(focus_dist))),
+                    score=sc,
+                )
+            )
+
+        top_presets = select_top_distinct_cameras(scored, count=3, min_dist=14.0, min_yaw_deg=40.0)
+    finally:
+        for h_obj, was_hidden in helper_restore:
+            try:
+                h_obj.hide_viewport = was_hidden
+            except Exception:
+                pass
+
+    if top_presets:
+        apply_camera_preset(scene, cam_obj, top_presets[0])
+        print(
+            f"[AI Biome Composer] Selected Camera 1/{len(top_presets)}: "
+            f"{top_presets[0].label} (score={top_presets[0].score:.1f}, focus={top_presets[0].focus_distance:.1f}m)"
+        )
+
+    # Persist Top 3 distinct camera presets on scene.ai_biome (survives .blend saves & powers Cycle Camera!)
+    props = getattr(scene, "ai_biome", None)
+    if props is not None:
+        if hasattr(props, "camera_presets_json"):
+            props.camera_presets_json = json.dumps([p.to_dict() for p in top_presets])
+        if hasattr(props, "active_camera_index"):
+            props.active_camera_index = 0
+
     return cam_obj

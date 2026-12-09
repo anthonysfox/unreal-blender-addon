@@ -159,15 +159,17 @@ def build_biome_in_scene(
     if optimize_render:
         apply_scene_optimizations(scene, performance_tier=performance_tier)
 
-    # 6. Eye-level cinematic DoF camera looking down the cleared view corridor
+    # 6. Multi-candidate depsgraph camera scorer + Top-3 preset switcher + live Camera Keepout sync
     if create_camera:
-        setup_hero_camera(
+        cam_obj = setup_hero_camera(
             scene,
             spec.terrain,
             spec.camera_focal_length,
             collection=col,
             atmosphere=spec.atmosphere,
+            prop_layers=spec.props,
         )
+        sync_camera_keepout(scene, tuple(cam_obj.location))
 
     # Persist spec on scene
     props = getattr(scene, "ai_biome", None)
@@ -412,4 +414,8 @@ def clear_active_biome(scene: bpy.types.Scene) -> bool:
         props.last_mood_summary = ""
         props.last_critique_notes = ""
         props.last_spec_json = ""
+        if hasattr(props, "camera_presets_json"):
+            props.camera_presets_json = ""
+        if hasattr(props, "active_camera_index"):
+            props.active_camera_index = 0
     return True

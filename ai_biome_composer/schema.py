@@ -365,6 +365,50 @@ class PolyHavenAssetsSpec:
 
 
 @dataclass
+class CameraPresetSpec:
+    label: str = "Valley Overlook"
+    location: tuple[float, float, float] = (0.0, -40.0, 4.0)
+    rotation_euler: tuple[float, float, float] = (1.48, 0.0, 0.0)
+    lens: float = 38.0
+    focus_distance: float = 28.0
+    score: float = 0.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "CameraPresetSpec":
+        d = data or {}
+        raw_loc = d.get("location")
+        loc = (
+            (_clamp(raw_loc[0], -2000.0, 2000.0, 0.0), _clamp(raw_loc[1], -2000.0, 2000.0, -40.0), _clamp(raw_loc[2], -500.0, 2000.0, 4.0))
+            if isinstance(raw_loc, (list, tuple)) and len(raw_loc) >= 3
+            else (0.0, -40.0, 4.0)
+        )
+        raw_rot = d.get("rotation_euler")
+        rot = (
+            (_clamp(raw_rot[0], -6.3, 6.3, 1.48), _clamp(raw_rot[1], -6.3, 6.3, 0.0), _clamp(raw_rot[2], -6.3, 6.3, 0.0))
+            if isinstance(raw_rot, (list, tuple)) and len(raw_rot) >= 3
+            else (1.48, 0.0, 0.0)
+        )
+        return cls(
+            label=str(d.get("label") or "Hero View").strip()[:48],
+            location=loc,
+            rotation_euler=rot,
+            lens=_clamp(d.get("lens"), 18.0, 85.0, 38.0),
+            focus_distance=_clamp(d.get("focus_distance"), 3.0, 200.0, 28.0),
+            score=_clamp(d.get("score"), -1e7, 1e7, 0.0),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "location": [round(v, 4) for v in self.location],
+            "rotation_euler": [round(v, 5) for v in self.rotation_euler],
+            "lens": round(self.lens, 2),
+            "focus_distance": round(self.focus_distance, 3),
+            "score": round(self.score, 2),
+        }
+
+
+@dataclass
 class VisionCritiqueSpec:
     critique_summary: str = "Refined lighting, texture scale, and prop balance."
     texture_scale_multiplier: float = 1.0
