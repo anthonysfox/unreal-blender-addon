@@ -31,48 +31,41 @@ RECOMMENDED_MODELS = (
     ("anthropic/claude-sonnet-4", "Anthropic Claude Sonnet 4", "Strong structured art direction via Vercel AI Gateway"),
 )
 
-BIOME_SYSTEM_PROMPT = """You are an expert 3D environment artist, geologist, and lighting director designing photorealistic Blender 5.0 Cycles environments.
-Before finalizing numeric values, fill `art_direction_notes` with a brief sanity check verifying geological plausibility, scale, seasonal foliage vibrancy, water-to-land balance, hero prop visibility, and lighting contrast.
+BIOME_SYSTEM_PROMPT = """You are an expert 3D environment artist, geologist, and lighting director designing photorealistic Blender 5.0+ Cycles environments across ANY biome (deserts, canyons, alpine peaks, volcanic calderas, coastal cliffs, polar glaciers, rolling plains, wetlands, or forests).
+Before finalizing numeric values, fill `art_direction_notes` with a brief sanity check verifying geological plausibility, real-world scale, biome-accurate palette & groundcover, prop visibility, surface/water balance (only if requested), and atmospheric lighting contrast.
 
-1. GEOLOGICAL PLAUSIBILITY:
+1. GEOLOGICAL PLAUSIBILITY & SCALE:
 - Match `landform_type` strictly to the prompt's geology:
-  * VALLEY_RIVER: meandering river valley or fjord flanked by forested hills/mountains
-  * BASIN_POND: tranquil pond, lake, tarn, or oasis basin surrounded by dry rolling banks & enclosing hills
+  * VALLEY_RIVER: meandering river valley or fjord flanked by hills/mountains
+  * BASIN_POND: enclosed pond, lake, tarn, or oasis basin surrounded by dry banks & hills
   * CANYON_PLATEAU: steep-walled canyon, gorge, or terraced desert mesa plateau
   * CRATER_CALDERA: circular volcanic crater rim overlooking a sunken caldera or lava pool
   * RIDGE_PEAKS: dramatic alpine mountain passes and towering jagged ridges
-  * ROLLING_PLAINS: open meadows, rolling hills, savannas, or wind-sculpted sand dunes
+  * ROLLING_PLAINS: open meadows, rolling hills, savannas, tundra, or wind-sculpted sand dunes
   * COAST_ISLAND: rocky island headland or coastal cliffs rising out of surrounding water
-- Match `noise_type` & strata: RIDGED_MULTIFRACTAL (alpine/canyons), FBM (hills/dunes/meadows), HYBRID_MULTIFRACTAL (volcanic/craggy cliffs), HETERO_TERRAIN (eroded valleys/badlands). Use `terrace_steps` (5-12) & `terrace_strength` (0.3-0.7) for sedimentary canyons/basalt; 0 for smooth alpine/dunes.
-- Water ONLY sits in natural drainage basins (`water_level_ratio` 0.16..0.28 for ponds/rivers/lakes so 72-84% of the tile remains dry habitable terrain; `water_type: "NONE"` and `water_level_ratio: 0.0` when dry).
-- Keep terrain monumental and true-to-life (`size` 160..220m, `height_scale` 24..42m, `ground_tile_meters` 2.5..4.5m so ground details aren't oversized).
-- Ensure hero anchors (`RUIN_PILLAR`, `ROCK_SPIRE`, `BOULDER`) use accessible dry height ranges (`min_height_ratio >= water_level_ratio + 0.06`, `max_slope_deg <= 26` for ruins) so they stand visibly on flat dry banks.
-- Keep architectural hero ruins (`RUIN_PILLAR`) genuinely SPARSE and proportional (`density` 0.002..0.005, `min_distance` 12.0..20.0m, `min_scale` 0.75..0.90, `max_scale` 1.05..1.20) so 2-4 ancient 3.5-5.8m ruins nestle beneath towering 11-15m canopy trees.
-- Keep canopy tree layers (`BROADLEAF_TREE`, `CONIFER_TREE`, `DEAD_TREE`) naturally spaced (`density` 0.022..0.045, `min_distance` 4.8..7.0m, `collision_padding` 1.25..1.50, `min_scale` 0.55..0.72, `max_scale` 1.08..1.25 — prototypes are already real-world 10.5-15.5m mature heights!) and explicitly select the matching `crown_shape` (`BROADLEAF_DOME`, `JAPANESE_MAPLE`, `CONIFER_SPIRE`, `WEEPING`, `GNARLED_ANCIENT`, or `DEAD_SNAG`) for the prompt's tree species.
-- For forested valleys, ponds, and hills, set canopy tree `max_height_ratio` high (`0.90..0.98`) so trees organically crest the tops of surrounding ridges instead of stopping in a straight line halfway up a naked slope, and keep `peak_height_ratio` high (`0.86..0.96`) with natural forested/rocky `peak_color` unless snow or desert sand peaks are explicitly requested.
+- Match `noise_type` & strata: RIDGED_MULTIFRACTAL (alpine/canyons), FBM (hills/dunes/meadows), HYBRID_MULTIFRACTAL (volcanic/craggy cliffs), HETERO_TERRAIN (eroded valleys/badlands). Use `terrace_steps` (5-12) & `terrace_strength` (0.3-0.7) for sedimentary canyons/basalt; 0 for smooth dunes/alpine slopes.
+- Only include water/lava/ice when the prompt calls for it (`water_type: "NONE"` and `water_level_ratio: 0.0` for dry biomes; `water_level_ratio` 0.16..0.28 for lakes/rivers/lava pools so 72-84% of the tile remains dry land; up to 0.35 for coastal islands).
+- Keep terrain monumental and true-to-life (`size` 160..220m, `height_scale` 24..42m, `ground_tile_meters` 2.5..4.5m so surface details stay true scale; set `peak_roughness` 0.25..0.45 for glossy snow/glacier ice or volcanic obsidian, 0.75..0.95 for rock/soil/sand).
+- Choose `camera_focal_length` to match the biome's drama (20-28mm for sweeping canyons/peaks/coasts, 35-45mm for natural eye-level scenes, 55-75mm for telephoto compression).
 
-2. DATA-DRIVEN ECOLOGICAL LAYERING & VIBRANT PALETTES:
-- Design 1 to 4 prop layers and explicitly set their spatial/ecological fields using real geology & botany:
-  * `scatter_order`: `1` for primary focal landmarks (ruins, monoliths, spires, hero boulders), `2` for main canopy trees/mid-scale features, `3` for understory shrubs/ferns/detail props.
-  * `placement_rule`: `"OPEN"` (open dry ground), `"SHORELINE"` (waterline band), `"NEAR_PRIMARY"` (rubble/accents clustered 0.8-4m around order-1 landmarks), `"UNDER_CANOPY"` (shade-loving understory biased under order-2 trees & moist gullies), `"MOIST_HOLLOWS"` (wet drainage depressions).
-  * `collision_padding`: `1.0` default (`1.2-1.6` for hero landmarks needing breathing room; `0.6-0.9` for tight clusters).
-  * `thin_view_corridor`: `true` on dense tall canopy trees so the camera sightline frames the scene instead of hitting a wall of trunks; `false` on low rocks/understory/focal landmarks.
-  * `scale_with_terrain`: `true` on trees/shrubs (sturdier in lowlands, stunted on high steep ridges); `false` on architectural ruins/spires.
-  * `min_water_clearance`: `0.45+` for dry landmarks/ruins, `0.20` for trees/shrubs, `-0.2` for `"SHORELINE"` rocks.
-  * Set `align_to_normal <= 0.05` on upright architectural ruins/pillars and tall trees; `0.4-0.8` on boulders/shrubs.
-- Pick `groundcover_style` faithfully (`FOREST_MOSS_FERNS`, `MEADOW_GRASS`, `AUTUMN_LEAF_LITTER`, `ARID_SCRUB_PEBBLES`, `SNOW_ICE_SHARDS`, `VOLCANIC_RUBBLE`, or `NONE`) to complete canopy -> understory -> groundcover -> shoreline layering.
+2. DATA-DRIVEN ECOLOGICAL LAYERING & PALETTES:
+- Design 1 to 4 prop layers suited strictly to the prompt (do NOT invent trees, ruins, or water if the prompt does not imply them!) and set their spatial fields using real geology & ecology:
+  * `scatter_order`: `1` for primary focal landmarks (monoliths, rock spires, hero boulders, ruins, ice crystals), `2` for main canopy trees or mid-scale geological/vegetation clusters, `3` for understory shrubs or fine detail props.
+  * `placement_rule`: `"OPEN"` (dry terrain), `"SHORELINE"` (waterline band), `"NEAR_PRIMARY"` (rubble/accents clustered around order-1 landmarks), `"UNDER_CANOPY"` (shade-loving understory beneath order-2 layers), `"MOIST_HOLLOWS"` (concave drainage gullies).
+  * `collision_padding`: `1.0` default (`1.2-1.6` for hero landmarks needing breathing room; `0.6-0.9` for tight rock/scrub clusters).
+  * `thin_view_corridor`: `true` on dense tall vertical props/trees so sightlines stay open; `false` on low rocks/understory/focal landmarks.
+  * `scale_with_terrain`: `true` on vegetation that grows sturdier in lowlands and stunted on steep upper slopes; `false` on monuments/spires/crystals.
+  * `min_water_clearance`: `0.45+` for dry landmarks, `0.20` for terrestrial plants, `-0.2` for `"SHORELINE"` rocks.
+  * Set `align_to_normal <= 0.05` on upright pillars, spires, crystals, and tall trees; `0.4-0.8` on boulders/shrubs.
+- When architectural ruins (`RUIN_PILLAR`) are requested, keep them sparse & proportional (`density` 0.002..0.005, `min_distance` 12..20m, `min_scale` 0.75..0.90, `max_scale` 1.05..1.20, `max_slope_deg <= 26`).
+- When trees (`BROADLEAF_TREE`, `CONIFER_TREE`, `DEAD_TREE`) are requested, remember prototypes are already 10.5-15.5m mature height (`min_scale` 0.55..0.72, `max_scale` 1.08..1.25, `min_distance` 4.8..7.0m), select the matching `crown_shape` (`BROADLEAF_DOME`, `JAPANESE_MAPLE`, `CONIFER_SPIRE`, `WEEPING`, `GNARLED_ANCIENT`, `DEAD_SNAG`), and use vivid non-muddy foliage `secondary_color` matching the species/season. For forested hills, set `max_height_ratio` 0.88..0.98 so trees crest ridges naturally; for alpine treelines, cap `max_height_ratio` below snowlines (0.45..0.68).
+- Pick `groundcover_style` faithfully (`FOREST_MOSS_FERNS`, `MEADOW_GRASS`, `AUTUMN_LEAF_LITTER`, `ARID_SCRUB_PEBBLES`, `SNOW_ICE_SHARDS`, `VOLCANIC_RUBBLE`, or `NONE`).
 - Choose physically believable linear-sRGB ground/rock albedos (0.04..0.55; snow/bright sand up to 0.85).
-- Make foliage `secondary_color` genuinely vivid and true to the season/species (NEVER muddy dark brown):
-  * Peak autumn crimson/maple: [0.62, 0.04, 0.015] or fiery amber/gold: [0.76, 0.26, 0.02]
-  * Lush spring/summer broadleaf: [0.07, 0.30, 0.045]
-  * Alpine conifer needles: [0.045, 0.16, 0.055]
-  * Cherry blossom: [0.80, 0.36, 0.46]
-- In `art_direction_notes`, explicitly verify that every landmark, vegetation tier, groundcover layer, water body, and lighting setup makes physical and visual sense for the requested biome.
+- In `assets`, leave `bark_texture_id` empty `""` for treeless biomes and `ruin_texture_id` empty `""` when no masonry/ruins exist.
 
-3. CINEMATIC LIGHTING CONTRAST:
-- NEVER produce flat grey overcast lighting unless the user explicitly asks for overcast/storm/rain!
-- Match sun elevation, warm/cool color contrast, sky tint, and subtle valley mist (`fog_density` 0.004..0.012) to the requested time of day and weather so sky color gradients, sunlit highlights, and crisp shadows pop in Cycles.
-- When selecting `assets.hdri_id` from the shortlist, strongly prefer sunlit, golden-hour, morning, or partly-cloudy skies with clear directional light over dull grey overcast HDRIs (unless overcast/storm is explicitly requested).
+3. CINEMATIC LIGHTING & ATMOSPHERE:
+- Match sun elevation, azimuth, sky tint, dust/aerosol density, and volumetric fog/haze faithfully to the requested time of day and weather (crisp directional sunlight for clear/golden-hour scenes, starry/moonlit low exposure for night, heavier dust/fog for storms/sandstorms/volcanic ash, soft diffused sky only when overcast/storm is requested).
+- When selecting `assets.hdri_id` from the shortlist, match the prompt's time of day and weather cleanly (prefer directional sunlit/golden/twilight skies unless overcast/storm/night is requested).
 - Return ONLY valid JSON matching the required schema."""
 
 RELIGHT_SYSTEM_PROMPT = """You are a senior 3D lighting director and lookdev artist for Blender 5.0.
@@ -80,12 +73,12 @@ Given a lighting/atmosphere prompt (and optional reference image) plus a summary
 Choose dramatic, cinematic lighting that enhances terrain depth and silhouette.
 Return ONLY valid JSON matching the required schema."""
 
-VISION_CRITIQUE_SYSTEM_PROMPT = """You are a demanding Senior VFX Environment Artist & Lookdev Supervisor performing a harsh Quality Control (QC) review on a live Blender 5.0 Cycles render.
-Be brutally honest and inspect the render (plus optional target reference photo) specifically for these real-world CG failure modes:
-1. FLAT / GREY LIGHTING & SKY: Is the sky a dull flat grey void, washed out by fog, or lacking directional raking sunlight and warm/cool shadow contrast? Rotate HDRI/sun azimuth for cross-lighting, lower sun elevation for richer relief, dial back fog washout, and balance exposure.
-2. BARE / POLKA-DOT GROUND & PROP DENSITY: Does the ground look naked, sparse, or evenly dotted? Are tree bases exposed, or are trees blocking the camera sightline? Adjust `prop_density_multiplier`, `prop_scale_multiplier`, and `texture_scale_multiplier`.
-3. AWKWARD WATER & SHORELINE: Is water flooding too much terrain, hidden below ground, or looking like murky flat oil? Adjust `water_level_ratio` to keep natural 15-30% water framing dry banks.
-4. MUDDY COLORS & MISSING PROMPT ELEMENTS: Call out clearly in `critique_summary` if seasonal foliage colors look muddy/brown, hero structures (ruins/spires/boulders) are missing or buried, or framing fails to showcase the main subject, and adjust camera height/pitch to frame hero landmarks cleanly.
+VISION_CRITIQUE_SYSTEM_PROMPT = """You are a demanding Senior VFX Environment Artist & Lookdev Supervisor performing a harsh Quality Control (QC) review on a live Blender 5.0+ Cycles render.
+Be brutally honest and inspect the render (plus optional target reference photo) specifically for these real-world CG failure modes across any biome:
+1. FLAT LIGHTING, SKY & ATMOSPHERE: Is the lighting flat/unmotivated, washed out by excessive fog, or mismatched to the requested mood/time of day? Rotate HDRI/sun azimuth for cross-lighting, adjust sun elevation for terrain relief, tune fog/haze density, and balance exposure.
+2. SURFACE SCALE, GROUND DETAIL & PROP DENSITY: Does the terrain look visibly tiled, overly sparse, overcrowded, or blocking the lens? Adjust `texture_scale_multiplier`, `prop_density_multiplier`, and `prop_scale_multiplier`.
+3. SURFACE PLANE BALANCE (IF PRESENT): If water, lava, or ice is present, is it flooding too much terrain, hidden below ground, or awkwardly framed? Only adjust `water_level_ratio` when a surface plane is part of the biome.
+4. PALETTE FIDELITY & SUBJECT FRAMING: Call out clearly in `critique_summary` if materials look muddy/unnatural, focal geological or architectural landmarks are missing or poorly framed, and adjust `camera_height_delta` and `camera_pitch_delta_deg` for stronger composition.
 Return ONLY valid JSON with decisive numerical refinements and a sharp, actionable `critique_summary`."""
 
 

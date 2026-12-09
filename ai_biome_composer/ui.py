@@ -97,8 +97,8 @@ class AIBiomeSceneProperties(bpy.types.PropertyGroup):
     )
     prompt: bpy.props.StringProperty(
         name="Prompt",
-        description="Describe the terrain, props, time of day, and atmospheric mood",
-        default="Misty Japanese mountain valley in peak autumn, vibrant amber and crimson broadleaf trees and mossy undergrowth surrounding weathered ancient stone ruin pillars beside a tranquil pond, soft warm morning sunlight piercing through cloud shadows",
+        description="Describe any environment: terrain, geology, vegetation or landmarks, time of day, and atmospheric mood",
+        default="Sunlit canyon plateau and mountain ridge at golden hour with layered rock cliffs, weathered boulders, sparse scrub, and crisp atmospheric depth",
     )
     relight_prompt: bpy.props.StringProperty(
         name="Relight Mood",

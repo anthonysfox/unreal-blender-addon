@@ -566,11 +566,11 @@ def get_biome_response_schema() -> dict[str, Any]:
             },
             "art_direction_notes": {
                 "type": "STRING",
-                "description": "Brief 1-2 sentence artist/geologist sanity check verifying landform geology, 15-28% water-to-land balance, vivid seasonal foliage colors, hero prop visibility on dry flat banks, and non-grey lighting contrast.",
+                "description": "Brief 1-2 sentence artist/geologist sanity check verifying landform geology, biome-accurate palette & groundcover, prop placement & scale, water/surface balance (if present), and atmospheric lighting contrast.",
             },
             "camera_focal_length": {
                 "type": "NUMBER",
-                "description": "Camera lens focal length in mm (35-45 for cinematic eye-level framing).",
+                "description": "Camera lens focal length in mm (20-28 for wide sweeping vistas, 35-45 for natural eye-level framing, 55-75 for telephoto compression).",
             },
             "groundcover_style": {
                 "type": "STRING",
@@ -727,11 +727,11 @@ def get_biome_response_schema() -> dict[str, Any]:
                     "lowland_texture_id": {"type": "STRING", "description": "Exact ID from ground_textures shortlist."},
                     "cliff_texture_id": {"type": "STRING", "description": "Exact ID from cliff_textures shortlist."},
                     "peak_texture_id": {"type": "STRING", "description": "Optional exact ID from ground_textures or cliff_textures for peaks/snow."},
-                    "bark_texture_id": {"type": "STRING", "description": "Exact ID from bark_textures shortlist for tree trunks."},
-                    "ruin_texture_id": {"type": "STRING", "description": "Exact ID from ruin_textures shortlist for weathered stone ruins."},
+                    "bark_texture_id": {"type": "STRING", "description": "Exact ID from bark_textures shortlist for tree trunks/wood (leave empty '' if biome has no trees/wood)."},
+                    "ruin_texture_id": {"type": "STRING", "description": "Exact ID from ruin_textures shortlist for masonry/ruins (leave empty '' if biome has no ruins/structures)."},
                     "groundcover_model_ids": {
                         "type": "ARRAY",
-                        "description": "Up to 3 exact model IDs from the Poly Haven 3D models shortlist (real scanned ferns, mossy rocks, stumps, logs) to blend into groundcover/shoreline detail.",
+                        "description": "Up to 3 exact model IDs from the Poly Haven 3D models shortlist matching the biome (rocks, scree, logs, ferns, shrubs, etc.) to blend into groundcover or shoreline detail.",
                         "items": {"type": "STRING"},
                     },
                     "hdri_id": {"type": "STRING", "description": "Exact ID from hdris shortlist matching time of day & sky mood."},
