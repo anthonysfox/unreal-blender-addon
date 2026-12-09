@@ -616,7 +616,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertIn('ShaderNodeBackground', atmo_src)
         self.assertIn('ShaderNodeTexEnvironment', atmo_src)
         self.assertIn('ShaderNodeTexSky', atmo_src)
-        self.assertIn('links.new(get_socket(tint.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])', atmo_src)
+        self.assertIn('links.new(get_socket(hdri_horizon_mix.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])', atmo_src)
         self.assertIn('links.new(get_socket(cloud_mix.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])', atmo_src)
         self.assertIn('links.new(bg.outputs["Background"], out.inputs["Surface"])', atmo_src)
         # Fog domain bottom sits cleanly at water_z - 0.5 (never terminating underwater)
@@ -903,6 +903,134 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertIn('name: str = "AI_Biome_Distant_Horizon_Mat"', mat_src)
         self.assertIn('create_distant_horizon_object(', ba_src)
         self.assertIn('build_distant_horizon_material(', ba_src)
+
+    def test_biome_agnostic_collars_horizon_elevation_and_camera_balance(self):
+        # 1. Non-forest trunk_collar_col filtering via get_trunk_collar_asset_kinds (executed via AST without bpy)
+        prop_src = (PKG_DIR / "prop_builder.py").read_text(encoding="utf-8")
+        prop_ast = ast.parse(prop_src, filename="prop_builder.py")
+        helper_ns: dict = {}
+        for node in prop_ast.body:
+            if isinstance(node, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == "_VEGETATED_GROUNDCOVER_STYLES" for t in node.targets):
+                    exec(compile(ast.Module(body=[node], type_ignores=[]), "prop_builder.py", "exec"), helper_ns)
+            elif isinstance(node, ast.FunctionDef) and node.name == "get_trunk_collar_asset_kinds":
+                exec(compile(ast.Module(body=[node], type_ignores=[]), "prop_builder.py", "exec"), helper_ns)
+        get_collar_kinds = helper_ns["get_trunk_collar_asset_kinds"]
+
+        for non_forest in ("ARID_SCRUB_PEBBLES", "SNOW_ICE_SHARDS", "VOLCANIC_RUBBLE"):
+            kinds = get_collar_kinds(non_forest)
+            self.assertEqual(kinds, ("stone", "twig"), f"{non_forest} must only include stones & twigs in trunk_collar_col")
+            for leafy in ("fern", "herb", "brush", "leaf_litter"):
+                self.assertNotIn(leafy, kinds)
+        self.assertEqual(get_collar_kinds("NONE"), ())
+        for vegetated in ("FOREST_MOSS_FERNS", "MEADOW_GRASS", "AUTUMN_LEAF_LITTER"):
+            kinds = get_collar_kinds(vegetated)
+            for req in ("fern", "brush", "herb", "twig", "stone"):
+                self.assertIn(req, kinds)
+        self.assertIn("leaf_litter", get_collar_kinds("AUTUMN_LEAF_LITTER"))
+        self.assertNotIn("leaf_litter", get_collar_kinds("FOREST_MOSS_FERNS"))
+        self.assertIn("collar_kinds = get_trunk_collar_asset_kinds(style_key)", prop_src)
+
+        # 2. Preserved explicit conifer crown_shape & unchanged max_height_ratio in create_ecosystem_node_group
+        self.assertIn("max_h=layer.max_height_ratio,", prop_src)
+        self.assertNotIn("eff_max_h = max(layer.max_height_ratio, 0.92)", prop_src)
+        self.assertNotIn('if layer.archetype == "CONIFER_TREE" and crown_shape == "BROADLEAF_DOME":', prop_src)
+
+        # 3. Tree-less distant horizon shading skips canopy mottling and uses pure terrain palette
+        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        self.assertIn("has_live_trees = bool(canopy_cols)", mat_src)
+        self.assertIn("if has_live_trees:", mat_src)
+        self.assertIn("get_socket(slope_base.inputs, \"A\", socket_type=\"RGBA\").default_value = rgba(terrain_mat_spec.lowland_color)", mat_src)
+
+        # 4. Balanced camera framing: dry high-relief canyons/landmarks compete evenly with water views
+        Ray = atmosphere_builder.CameraRaySample
+        terrain_size = 180.0
+
+        def _make_relief_frustum(has_water_hits: bool, z_profile: list[list[float]]):
+            out = []
+            dists = [
+                [None, None, None, None, 92.0],
+                [56.0, 48.0, 40.0, 36.0, 74.0],
+                [13.0, 15.0, 19.0, 17.0, 14.0],
+            ]
+            for r in range(3):
+                for c in range(5):
+                    d = dists[r][c]
+                    if d is None:
+                        out.append(Ray(hit=False, distance=400.0, hit_x=0.0, hit_y=0.0, hit_z=0.0, hit_name="", row=r, col=c))
+                    else:
+                        nm = "AI_Biome_Surface_Plane" if (has_water_hits and r == 2 and c in (1, 2)) else "AI_Biome_Terrain"
+                        out.append(Ray(hit=True, distance=d, hit_x=18.0, hit_y=16.0, hit_z=z_profile[r][c], hit_name=nm, row=r, col=c))
+            return out
+
+        canyon_frustum = _make_relief_frustum(
+            has_water_hits=False,
+            z_profile=[
+                [0.0, 0.0, 0.0, 0.0, 26.0],
+                [18.0, 12.0, 14.0, 16.0, 22.0],
+                [2.0, 3.0, 4.0, 3.5, 2.5],
+            ],
+        )
+        pond_frustum = _make_relief_frustum(
+            has_water_hits=True,
+            z_profile=[
+                [0.0, 0.0, 0.0, 0.0, 9.0],
+                [7.0, 6.0, 5.5, 6.0, 8.0],
+                [4.0, 3.5, 3.5, 4.0, 4.2],
+            ],
+        )
+        dry_score = atmosphere_builder.score_camera_candidate(
+            canyon_frustum, forward_xy=(0.0, 1.0), sun_dir_xy=(1.0, 0.0), terrain_size=terrain_size, has_water=False, landmark_visible=True, landmark_third_offset=0.33
+        )
+        water_score = atmosphere_builder.score_camera_candidate(
+            pond_frustum, forward_xy=(0.0, 1.0), sun_dir_xy=(1.0, 0.0), terrain_size=terrain_size, has_water=True, landmark_visible=True, landmark_third_offset=0.33
+        )
+        self.assertGreaterEqual(dry_score, 70.0, "High-relief dry canyon + landmark view must score strongly")
+        self.assertLessEqual(abs(water_score - dry_score), 10.0, "Dry canyon/landmark views must compete evenly with water views")
+
+        # 5. Unbiased Poly Haven catalog queries for non-forest prompts (desert sand ranks above forest moss/ferns)
+        ph_src = (PKG_DIR / "polyhaven_client.py").read_text(encoding="utf-8")
+        self.assertNotIn("forest moss leaves dirt grass mud sand snow", ph_src)
+        self.assertNotIn("fern plant bush tree stump log moss ruin", ph_src)
+
+        fake_textures = {
+            "desert_sand_01": {
+                "name": "Desert Sand Ripples",
+                "categories": ["ground", "sand", "terrain"],
+                "tags": ["desert", "sand", "arid", "dunes"],
+                "download_count": 35000,
+            },
+            "forest_moss_01": {
+                "name": "Forest Moss Floor",
+                "categories": ["ground", "nature", "terrain"],
+                "tags": ["forest", "moss", "leaves", "grass"],
+                "download_count": 90000,
+            },
+        }
+        fake_models = {
+            "red_sandstone_rock_01": {
+                "name": "Red Sandstone Rock",
+                "categories": ["nature", "rock"],
+                "tags": ["desert", "sandstone", "arid", "canyon", "rock"],
+                "download_count": 20000,
+            },
+            "woodland_fern_01": {
+                "name": "Woodland Fern",
+                "categories": ["nature", "plants"],
+                "tags": ["fern", "forest", "moss", "bush"],
+                "download_count": 95000,
+            },
+        }
+        with mock.patch.object(
+            polyhaven_client,
+            "fetch_catalog",
+            side_effect=lambda asset_type, cache_root=None: fake_textures if asset_type == "textures" else (fake_models if asset_type == "models" else {}),
+        ):
+            shortlist = polyhaven_client.build_candidate_shortlist(
+                "Sun-baked arid desert dunes with red sandstone canyons"
+            )
+        self.assertEqual(shortlist["ground_textures"][0]["id"], "desert_sand_01")
+        self.assertEqual(shortlist["models"][0]["id"], "red_sandstone_rock_01")
 
     def test_vision_critique_spec_clamping(self):
         c = schema.VisionCritiqueSpec.from_dict({
