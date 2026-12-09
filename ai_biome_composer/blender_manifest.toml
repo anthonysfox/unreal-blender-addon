@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "ai_biome_composer"
-version = "1.1.0"
+version = "1.2.0"
 name = "AI Biome Composer"
 tagline = "Generate photoreal or stylized terrains, real Poly Haven PBR/3D/HDRI environments, and AI Vision polish"
 maintainer = "AI Biome Composer Contributors"

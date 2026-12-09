@@ -860,6 +860,50 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertIn("camera_presets_json", ui_src)
         self.assertIn("active_camera_index", ui_src)
 
+        # 4. Landmark priority beats non-landmark candidate cleanly for Shot #1, and close bare berm is penalized
+        score_no_lm = atmosphere_builder.score_camera_candidate(
+            good_frustum, forward_xy=(0.0, 1.0), sun_dir_xy=(1.0, 0.0), terrain_size=terrain_size, has_water=True, landmark_visible=False
+        )
+        self.assertGreaterEqual(score_cross - score_no_lm, 40.0, "Framed order-1 landmark must get strong Shot #1 priority boost")
+        berm_frustum = _make_frustum(
+            [
+                [24.0, 22.0, 20.0, 23.0, 25.0],
+                [55.0, 48.0, 42.0, 38.0, 72.0],
+                [12.0, 14.0, 18.0, 16.0, 15.0],
+            ]
+        )
+        score_berm = atmosphere_builder.score_camera_candidate(
+            berm_frustum, forward_xy=(0.0, 1.0), sun_dir_xy=(1.0, 0.0), terrain_size=terrain_size, has_water=False
+        )
+        self.assertLess(score_berm, score_no_lm, "Close bare perimeter berm blocking upper sky must be penalized")
+
+    def test_wispy_fog_root_flares_and_distant_horizon_vista(self):
+        # 1. Wispy water-hugging fog (peak <= 0.0025, low-floor mist noise To Min <= 0.15)
+        atmo_src = (PKG_DIR / "atmosphere_builder.py").read_text(encoding="utf-8")
+        self.assertIn("effective_fog = min(0.0022,", atmo_src)
+        self.assertIn('mist_mod.inputs["To Min"].default_value = 0.08', atmo_src)
+        self.assertIn('cam_obj.data.clip_end = max(3500.0, terrain_spec.size * 22.0)', atmo_src)
+        self.assertIn("hdri_horizon_mix", atmo_src)
+
+        # 2. Widened base root flare (>= 1.6) & strong lower-trunk flute boost in tree_builder.py
+        tb_src = (PKG_DIR / "tree_builder.py").read_text(encoding="utf-8")
+        self.assertIn('flare_map.inputs["To Min"].default_value = 1.68', tb_src)
+        self.assertIn('root_boost.inputs["To Min"].default_value = 3.4', tb_src)
+
+        # 3. Seamless Distant Horizon Vista Skirt (>= 5x hero tile) + ShaderNodeCameraData aerial perspective
+        terr_src = (PKG_DIR / "terrain_builder.py").read_text(encoding="utf-8")
+        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        ba_src = (PKG_DIR / "biome_assembler.py").read_text(encoding="utf-8")
+        self.assertIn('def create_distant_horizon_object(', terr_src)
+        self.assertIn('horizon_size = max(1200.0, float(spec.size) * 8.0)', terr_src)
+        self.assertIn('name: str = "AI_Biome_Distant_Horizon"', terr_src)
+        self.assertIn('def build_distant_horizon_material(', mat_src)
+        self.assertIn('ShaderNodeCameraData', mat_src)
+        self.assertIn('cam_data.outputs["View Z Depth"]', mat_src)
+        self.assertIn('name: str = "AI_Biome_Distant_Horizon_Mat"', mat_src)
+        self.assertIn('create_distant_horizon_object(', ba_src)
+        self.assertIn('build_distant_horizon_material(', ba_src)
+
     def test_vision_critique_spec_clamping(self):
         c = schema.VisionCritiqueSpec.from_dict({
             "critique_summary": "Too bright and sparse",
