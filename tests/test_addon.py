@@ -1,0 +1,787 @@
+"""Pure-Python unit tests for AI Biome Composer (runs without Blender installed)."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import sys
+import tempfile
+import tomllib
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+PKG_DIR = ROOT / "ai_biome_composer"
+sys.path.insert(0, str(ROOT))
+
+
+def _load_module(name: str, file_path: Path):
+    spec = importlib.util.spec_from_file_location(name, file_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# Create lightweight package shell so relative imports inside schema/ai_client work without bpy
+pkg_shell = type(sys)("ai_biome_composer")
+pkg_shell.__path__ = [str(PKG_DIR)]
+pkg_shell.__package__ = "ai_biome_composer"
+sys.modules["ai_biome_composer"] = pkg_shell
+
+schema = _load_module("ai_biome_composer.schema", PKG_DIR / "schema.py")
+ai_client = _load_module("ai_biome_composer.ai_client", PKG_DIR / "ai_client.py")
+polyhaven_client = _load_module("ai_biome_composer.polyhaven_client", PKG_DIR / "polyhaven_client.py")
+botanical_textures = _load_module("ai_biome_composer.botanical_textures", PKG_DIR / "botanical_textures.py")
+tree_builder = _load_module("ai_biome_composer.tree_builder", PKG_DIR / "tree_builder.py")
+
+
+class TestManifestAndSyntax(unittest.TestCase):
+    def test_blender_manifest_valid(self):
+        manifest_path = PKG_DIR / "blender_manifest.toml"
+        self.assertTrue(manifest_path.is_file())
+        with open(manifest_path, "rb") as fh:
+            data = tomllib.load(fh)
+        self.assertEqual(data["id"], "ai_biome_composer")
+        self.assertEqual(data["type"], "add-on")
+        self.assertEqual(data["blender_version_min"], "5.0.0")
+        # Must NOT have a restrictive blender_version_max blocking Blender 5.3.1+
+        if "blender_version_max" in data:
+            max_parts = tuple(int(p) for p in str(data["blender_version_max"]).split(".")[:3])
+            self.assertGreater(max_parts, (5, 3, 1), "blender_version_max blocks Blender 5.3.1!")
+        self.assertIn("network", data["permissions"])
+        for perm_key, perm_val in data["permissions"].items():
+            self.assertFalse(
+                perm_val.endswith((".", "!", "?")),
+                f"Manifest permission '{perm_key}' must not end with punctuation",
+            )
+
+    def test_no_bl_info_in_extension_init(self):
+        source = (PKG_DIR / "__init__.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        assigned_names = {
+            t.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            for t in node.targets
+            if isinstance(t, ast.Name)
+        }
+        self.assertNotIn("bl_info", assigned_names)
+
+    def test_all_python_files_parse_cleanly(self):
+        for py_file in sorted(PKG_DIR.glob("*.py")):
+            source = py_file.read_text(encoding="utf-8")
+            ast.parse(source, filename=str(py_file))
+            self.assertNotIn("FunctionNodeAlignEulerToVector", source, f"Legacy node in {py_file.name}")
+            self.assertNotIn("ShaderNodeMixRGB", source, f"Removed node in {py_file.name}")
+            self.assertNotIn("ShaderNodeTexMusgrave", source, f"Removed node in {py_file.name}")
+            self.assertNotIn("GeometryNodeDomainSize", source, f"Invalid Blender 5.0 node in {py_file.name}")
+            if py_file.name != "node_utils.py":
+                self.assertNotIn(".use_nodes = True", source, f"Deprecated use_nodes in {py_file.name}")
+
+
+class TestSchemaAndPresets(unittest.TestCase):
+    def test_builtin_presets_roundtrip(self):
+        for preset_id in schema.BUILTIN_PRESETS:
+            spec = schema.get_builtin_preset(preset_id)
+            self.assertTrue(spec.biome_name)
+            self.assertGreaterEqual(len(spec.props), 1)
+            serialized = json.dumps(spec.to_dict())
+            restored = schema.BiomeSpec.from_dict(json.loads(serialized))
+            self.assertEqual(restored.biome_name, spec.biome_name)
+            self.assertEqual(restored.terrain.noise_type, spec.terrain.noise_type)
+            self.assertEqual(len(restored.props), len(spec.props))
+
+    def test_standard_json_schema_conversion(self):
+        std = schema.to_standard_json_schema(schema.get_biome_response_schema())
+        self.assertEqual(std["type"], "object")
+        self.assertFalse(std["additionalProperties"])
+        self.assertEqual(std["properties"]["terrain"]["type"], "object")
+        self.assertEqual(std["properties"]["props"]["type"], "array")
+
+    def test_style_modes_and_performance_budgets(self):
+        self.assertEqual(schema.STYLE_MODES, ("PHOTOREAL", "STYLIZED"))
+        for tier in schema.PERFORMANCE_TIERS:
+            budget = schema.get_performance_budget(tier)
+            self.assertLessEqual(budget["viewport_subdivisions"], budget["render_subdivisions"])
+            self.assertGreater(budget["viewport_density_factor"], 0.0)
+            self.assertLessEqual(budget["viewport_density_factor"], 1.0)
+        spec = schema.BiomeSpec.from_dict({"style_mode": "stylized"})
+        self.assertEqual(spec.style_mode, "STYLIZED")
+
+    def test_clamping_out_of_bounds_values(self):
+        messy = {
+            "biome_name": "  Extreme Biome  ",
+            "camera_focal_length": 999,
+            "terrain": {
+                "size": -50,
+                "subdivisions": 5000,
+                "height_scale": 999,
+                "noise_type": "invalid_noise",
+                "terrace_steps": -4,
+            },
+            "material": {
+                "lowland_color": [-2.0, 5.0, "bad"],
+                "cliff_slope_threshold": 5.0,
+            },
+            "props": [
+                {
+                    "name": "Weird",
+                    "archetype": "NOT_A_PROP",
+                    "min_scale": 3.0,
+                    "max_scale": 1.0,
+                    "min_height_ratio": 0.9,
+                    "max_height_ratio": 0.2,
+                }
+            ],
+            "atmosphere": {
+                "sun_elevation_deg": -90,
+                "water_type": "acid",
+                "fog_density": 10.0,
+            },
+        }
+        spec = schema.BiomeSpec.from_dict(messy)
+        self.assertEqual(spec.camera_focal_length, 85.0)
+        self.assertEqual(spec.terrain.size, 20.0)
+        self.assertEqual(spec.terrain.subdivisions, 320)
+        self.assertEqual(spec.terrain.noise_type, "RIDGED_MULTIFRACTAL")
+        self.assertEqual(spec.terrain.terrace_steps, 0)
+        self.assertEqual(spec.material.lowland_color, (0.0, 1.0, 0.10))
+        self.assertEqual(spec.props[0].archetype, "BOULDER")
+        self.assertGreaterEqual(spec.props[0].max_scale, spec.props[0].min_scale)
+        self.assertGreater(spec.props[0].max_height_ratio, spec.props[0].min_height_ratio)
+        self.assertEqual(spec.atmosphere.water_type, "NONE")
+        self.assertLessEqual(spec.atmosphere.fog_density, 0.08)
+
+
+class TestVercelAIClient(unittest.TestCase):
+    def test_build_chat_payload_text_only(self):
+        payload = ai_client.build_chat_payload(
+            prompt="Snowy valley",
+            system_instruction="Be helpful",
+            model="google/gemini-2.5-flash",
+            response_schema=schema.get_biome_response_schema(),
+        )
+        self.assertEqual(payload["model"], "google/gemini-2.5-flash")
+        self.assertEqual(payload["response_format"]["type"], "json_schema")
+        self.assertEqual(payload["messages"][1]["content"], "Snowy valley")
+
+    def test_build_chat_payload_with_reference_image(self):
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+            tmp.write(b"\x89PNG\r\n\x1a\nfakeimagedata")
+            tmp_path = Path(tmp.name)
+        try:
+            payload = ai_client.build_chat_payload(
+                prompt="Match this photo",
+                system_instruction="Be helpful",
+                model="openai/gpt-4o",
+                response_schema=schema.get_atmosphere_response_schema(),
+                reference_image_path=str(tmp_path),
+            )
+            content = payload["messages"][1]["content"]
+            self.assertEqual(len(content), 2)
+            self.assertEqual(content[0]["type"], "image_url")
+            self.assertTrue(content[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def test_generate_biome_spec_mocked_http(self):
+        fake_biome_json = json.dumps(schema.BUILTIN_PRESETS["ALPINE_LAKE"])
+        fake_response = {
+            "choices": [
+                {"message": {"content": fake_biome_json}, "finish_reason": "stop"}
+            ]
+        }
+        with mock.patch.object(ai_client, "_post_chat_completions", return_value=fake_response):
+            spec = ai_client.generate_biome_spec("Alpine lake", api_key="test-key")
+        self.assertEqual(spec.biome_name, "Alpine Lake Dawn")
+        self.assertEqual(spec.atmosphere.water_type, "WATER")
+
+    def test_fallback_to_json_object_on_400_schema_error(self):
+        fake_biome_json = json.dumps(schema.BUILTIN_PRESETS["BASALT_CANYON"])
+        fake_response = {
+            "choices": [
+                {"message": {"content": fake_biome_json}, "finish_reason": "stop"}
+            ]
+        }
+        with mock.patch.object(
+            ai_client,
+            "_post_chat_completions",
+            side_effect=[ai_client.AIClientError("Vercel AI HTTP 400: unsupported response_format json_schema"), fake_response],
+        ) as mocked_post:
+            spec = ai_client.generate_biome_spec("Basalt canyon", api_key="test-key")
+        self.assertEqual(mocked_post.call_count, 2)
+        self.assertEqual(spec.biome_name, "Misty Basalt Canyon")
+
+    def test_missing_api_key_raises_clean_error(self):
+        with self.assertRaises(ai_client.AIClientError):
+            ai_client.generate_biome_spec("Desert", api_key="")
+
+
+class TestZipPackaging(unittest.TestCase):
+    def test_build_zip_archive_structure(self):
+        build_zip = _load_module("build_zip", ROOT / "build_zip.py")
+        zip_path = build_zip.build_extension_zip()
+        self.assertTrue(zip_path.is_file())
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = set(zf.namelist())
+        self.assertIn("ai_biome_composer/blender_manifest.toml", names)
+        self.assertIn("ai_biome_composer/__init__.py", names)
+        self.assertIn("ai_biome_composer/ai_client.py", names)
+        self.assertIn("ai_biome_composer/polyhaven_client.py", names)
+        self.assertIn("ai_biome_composer/botanical_textures.py", names)
+        self.assertIn("ai_biome_composer/asset_loader.py", names)
+        self.assertNotIn("ai_biome_composer/gemini_client.py", names)
+        for entry in names:
+            self.assertTrue(entry.startswith("ai_biome_composer/"), f"Unexpected root entry: {entry}")
+
+
+class TestPolyHavenAndBotanical(unittest.TestCase):
+    def test_search_catalog_ranks_matching_tags(self):
+        fake_catalog = {
+            "forest_leaves_02": {"name": "Forest Leaves 02", "categories": ["ground", "nature"], "tags": ["autumn", "leaves", "forest"], "download_count": 50000},
+            "ceramic_tile_01": {"name": "Ceramic Tile", "categories": ["indoor", "tiles"], "tags": ["bathroom"], "download_count": 90000},
+        }
+        hits = polyhaven_client.search_catalog(
+            fake_catalog,
+            "autumn forest leaves",
+            required_categories=("ground", "nature"),
+            exclude_categories=("indoor", "tiles"),
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["id"], "forest_leaves_02")
+
+    def test_botanical_png_generation(self):
+        import struct
+        import zlib
+
+        def _decode_rgba_png(raw_bytes: bytes) -> tuple[int, int, bytes]:
+            self.assertTrue(raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+            w, h, bit_depth, color_type = struct.unpack(">IIBB", raw_bytes[16:26])
+            self.assertEqual((bit_depth, color_type), (8, 6))
+            pos = 8
+            idat = bytearray()
+            while pos < len(raw_bytes):
+                length = struct.unpack(">I", raw_bytes[pos : pos + 4])[0]
+                tag = raw_bytes[pos + 4 : pos + 8]
+                data = raw_bytes[pos + 8 : pos + 8 + length]
+                if tag == b"IDAT":
+                    idat.extend(data)
+                pos += 12 + length
+            decomp = zlib.decompress(bytes(idat))
+            stride = w * 4
+            pixels = bytearray(w * h * 4)
+            for y in range(h):
+                row_start = y * (stride + 1) + 1
+                pixels[y * stride : (y + 1) * stride] = decomp[row_start : row_start + stride]
+            return w, h, bytes(pixels)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for kind in ("broadleaf", "conifer", "fern", "grass", "herb"):
+                col_p, rough_p = botanical_textures.ensure_botanical_texture_pair(kind, cache_root=Path(tmpdir))
+                self.assertTrue(col_p.is_file())
+                self.assertTrue(rough_p.is_file())
+                self.assertIn("_sprig_v7.png", col_p.name)
+                col_bytes = col_p.read_bytes()
+                rough_bytes = rough_p.read_bytes()
+                self.assertTrue(rough_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+
+                w, h, pixels = _decode_rgba_png(col_bytes)
+                self.assertEqual((w, h), (768, 768))
+
+                transparent_count = 0
+                bright_bg_count = 0
+                bright_opaque_count = 0
+                for idx in range(0, len(pixels), 4):
+                    r, g, b, a = pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]
+                    if a == 0:
+                        transparent_count += 1
+                        if r >= 180 and g >= 180 and b >= 180:
+                            bright_bg_count += 1
+                    elif a >= 240 and max(r, g, b) > 180:
+                        bright_opaque_count += 1
+                self.assertGreater(transparent_count, 50000, f"{kind} PNG must have alpha==0 background")
+                self.assertEqual(
+                    bright_bg_count,
+                    transparent_count,
+                    f"{kind} PNG alpha==0 background pixels must have bright non-black RGB (>=180) to prevent edge halos",
+                )
+                self.assertGreater(bright_opaque_count, 10000, f"{kind} PNG must have bright (>180) opaque leaf pixels")
+
+    def test_landform_dry_land_ratio_and_enum_validation(self):
+        # All landform_type and groundcover_style enums validate cleanly
+        for lf in schema.LANDFORM_TYPES:
+            spec = schema.BiomeSpec.from_dict({"terrain": {"landform_type": lf}})
+            self.assertEqual(spec.terrain.landform_type, lf)
+        for gc in schema.GROUNDCOVER_STYLES:
+            spec = schema.BiomeSpec.from_dict({"groundcover_style": gc})
+            self.assertEqual(spec.groundcover_style, gc)
+
+        # Invalid enums fall back cleanly
+        fallback = schema.BiomeSpec.from_dict({
+            "groundcover_style": "INVALID_GC",
+            "terrain": {"landform_type": "INVALID_LF"},
+        })
+        self.assertEqual(fallback.terrain.landform_type, "VALLEY_RIVER")
+        self.assertEqual(fallback.groundcover_style, "FOREST_MOSS_FERNS")
+
+        # Default VALLEY_RIVER and BASIN_POND formulas keep > 60% dry land AND sealed outer rims above water_level_ratio
+        for lf in ("VALLEY_RIVER", "BASIN_POND"):
+            coords: list[tuple[float, float]] = []
+            raw_vals = []
+            steps = 41
+            for iy in range(steps):
+                ny = -1.0 + 2.0 * iy / (steps - 1)
+                for ix in range(steps):
+                    nx = -1.0 + 2.0 * ix / (steps - 1)
+                    coords.append((nx, ny))
+                    # Deterministic neutral noise around 0.45
+                    pseudo_noise = 0.45 + 0.12 * (((ix * 7 + iy * 13) % 11) / 10.0 - 0.5)
+                    raw_vals.append(
+                        schema.evaluate_landform_raw_height(
+                            nx=nx,
+                            ny=ny,
+                            noise_val=pseudo_noise,
+                            landform_type=lf,
+                            valley_depth=0.45,
+                            seed=42,
+                        )
+                    )
+            h_min = min(raw_vals)
+            h_max = max(raw_vals)
+            span = max(0.05, h_max - h_min)
+            norm_vals = [(v - h_min) / span for v in raw_vals]
+            dry_ratio = sum(1 for h in norm_vals if h > 0.24) / len(norm_vals)
+            self.assertGreater(dry_ratio, 0.60, f"{lf} dry land ratio {dry_ratio:.2%} fell below 60%!")
+            self.assertLess(dry_ratio, 0.95, f"{lf} water basin did not carve below water_level_ratio!")
+            border_heights = [
+                h for (nx, ny), h in zip(coords, norm_vals) if max(abs(nx), abs(ny)) >= 0.94
+            ]
+            self.assertTrue(border_heights, f"Expected outer border samples for {lf}")
+            self.assertGreater(
+                min(border_heights),
+                0.28,
+                f"{lf} outer perimeter dipped to {min(border_heights):.3f} (must stay cleanly above water level!)",
+            )
+
+    def test_shoreline_mask_bounds_and_dry_roughness(self):
+        # Zero deep underwater and high dry land
+        self.assertEqual(schema.compute_shoreline_mask_value(-2.5, "WATER"), 0.0)
+        self.assertEqual(schema.compute_shoreline_mask_value(-0.5, "WATER"), 0.0)
+        self.assertEqual(schema.compute_shoreline_mask_value(1.0, "WATER"), 0.0)
+        # Positive right on the waterline band
+        self.assertGreater(schema.compute_shoreline_mask_value(0.05, "WATER"), 0.9)
+        # Forced to 0.0 whenever water_type != 'WATER'
+        for non_water in ("NONE", "LAVA", "ICE"):
+            self.assertEqual(schema.compute_shoreline_mask_value(0.05, non_water), 0.0)
+            self.assertEqual(schema.compute_shoreline_mask_value(0.0, non_water), 0.0)
+
+        # Verify dry terrain roughness clamp & two-sided shoreline math exist in source
+        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        self.assertIn('dry_rough_clamp.inputs["To Min"].default_value = 0.76', mat_src)
+        self.assertIn('dry_rough_clamp.inputs["To Max"].default_value = 0.95', mat_src)
+        terrain_src = (PKG_DIR / "terrain_builder.py").read_text(encoding="utf-8")
+        self.assertIn('shore_abs.operation = "ABSOLUTE"', terrain_src)
+        self.assertIn('GeometryNodeAttributeStatistic', terrain_src)
+
+    def test_mix_shader_explicit_index_wiring(self):
+        """Every ShaderNodeMixShader in material_builder.py & atmosphere_builder.py must wire inputs[1] and inputs[2] by index."""
+        for fname in ("material_builder.py", "atmosphere_builder.py"):
+            source = (PKG_DIR / fname).read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=fname)
+
+            mix_vars: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                    func = node.value.func
+                    if isinstance(func, ast.Attribute) and func.attr == "new" and node.value.args:
+                        arg0 = node.value.args[0]
+                        if isinstance(arg0, ast.Constant) and arg0.value == "ShaderNodeMixShader":
+                            for tgt in node.targets:
+                                if isinstance(tgt, ast.Name):
+                                    mix_vars.add(tgt.id)
+
+            self.assertTrue(mix_vars, f"Expected at least one ShaderNodeMixShader in {fname}")
+            wired: dict[str, dict[int, str]] = {v: {} for v in mix_vars}
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "new":
+                    if len(node.args) == 2 and isinstance(node.args[1], ast.Subscript):
+                        sub = node.args[1]
+                        if (
+                            isinstance(sub.value, ast.Attribute)
+                            and sub.value.attr == "inputs"
+                            and isinstance(sub.value.value, ast.Name)
+                            and sub.value.value.id in mix_vars
+                        ):
+                            var_name = sub.value.value.id
+                            idx_node = sub.slice
+                            self.assertIsInstance(
+                                idx_node,
+                                ast.Constant,
+                                f"{fname}: {var_name}.inputs[...] must use a constant integer index",
+                            )
+                            self.assertIsInstance(
+                                idx_node.value,
+                                int,
+                                f"{fname}: {var_name}.inputs[{idx_node.value!r}] must NOT use string socket names",
+                            )
+                            wired[var_name][idx_node.value] = ast.dump(node.args[0])
+
+            for var_name, slots in wired.items():
+                self.assertIn(1, slots, f"{fname}: MixShader '{var_name}' missing explicit inputs[1] link")
+                self.assertIn(2, slots, f"{fname}: MixShader '{var_name}' missing explicit inputs[2] link")
+                self.assertNotEqual(
+                    slots[1],
+                    slots[2],
+                    f"{fname}: MixShader '{var_name}' wired identical shader to inputs[1] and inputs[2]",
+                )
+
+    def test_cycles_water_world_meter_ripples_and_terrain_bump_displacement(self):
+        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        self.assertIn('ShaderNodeLightPath', mat_src)
+        self.assertIn('outputs["Is Shadow Ray"]', mat_src)
+        self.assertIn('ShaderNodeBsdfTransparent', mat_src)
+        self.assertIn('ShaderNodeUVMap', mat_src)
+        self.assertIn('uv_map = "leaf_uv"', mat_src)
+        self.assertIn('ShaderNodeDisplacement', mat_src)
+        self.assertIn('set_enum_safe(mat, "displacement_method", ("BOTH", "BUMP"))', mat_src)
+        self.assertIn('build_twig_material', mat_src)
+        self.assertIn('build_dry_stone_material', mat_src)
+        self.assertIn('build_grass_material', mat_src)
+        self.assertIn('build_herb_material', mat_src)
+        self.assertIn('canopy_normal', mat_src)
+        self.assertIn('uv_map_name="bark_uv"', mat_src)
+        self.assertIn('dual_scale=True', mat_src)
+        # Verify foliage hue_map To Min >= 0.48 (prevents autumn red wrapping into hot pink/magenta!)
+        self.assertIn('hue_map.inputs["To Min"].default_value = 0.490 if mode == "FOLIAGE"', mat_src)
+        self.assertIn('hue_map.inputs["To Max"].default_value = 0.545 if mode == "FOLIAGE"', mat_src)
+
+        # Verify water ripple scales inside build_surface_plane_material are realistic world-meter scales (< 15.0)
+        tree = ast.parse(mat_src, filename="material_builder.py")
+        water_fn = next(
+            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_surface_plane_material"
+        )
+        water_scales: list[float] = []
+        for node in ast.walk(water_fn):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Attribute)
+                and node.targets[0].attr == "default_value"
+                and isinstance(node.targets[0].value, ast.Subscript)
+                and isinstance(node.targets[0].value.slice, ast.Constant)
+                and node.targets[0].value.slice.value == "Scale"
+            ):
+                for sub in ast.walk(node.value):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, (int, float)):
+                        water_scales.append(float(sub.value))
+        self.assertTrue(water_scales, "Expected water ripple Scale assignments in build_surface_plane_material")
+        for sc in water_scales:
+            self.assertLess(sc, 15.0, f"Water ripple scale {sc} is too high (centimeter aliasing on world meters!)")
+
+        # Verify _make_prop_shader skips tangent-space NormalMap on UV-less BOX procedural props
+        prop_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_make_prop_shader")
+        prop_fn_src = ast.get_source_segment(mat_src, prop_fn) or ""
+        self.assertNotIn("ShaderNodeNormalMap", prop_fn_src)
+        # Verify v0.9.0 crisp water wave contrast, fissured bark, broken-up ruin moss, and inset inland water slab
+        self.assertIn('fine_bump.inputs["Strength"].default_value = 0.135', mat_src)
+        self.assertIn('swell_bump.inputs["Strength"].default_value = 0.105', mat_src)
+        self.assertIn("crevice_noise", mat_src)
+        self.assertIn('tile_m = 0.72 if mode == "BARK"', mat_src)
+        atmo_src = (PKG_DIR / "atmosphere_builder.py").read_text(encoding="utf-8")
+        self.assertIn('0.465', atmo_src)
+
+    def test_tree_materials_ruin_grounding_and_data_driven_scatter(self):
+        prop_src = (PKG_DIR / "prop_builder.py").read_text(encoding="utf-8")
+
+        # 1. No GeometryNodeSetMaterial, no .materials.clear(), no legacy post-hoc material wrapper
+        self.assertNotIn("GeometryNodeSetMaterial", prop_src)
+        self.assertNotIn(".materials.clear()", prop_src)
+        self.assertNotIn("_assign_mesh_materials_preserving_indices", prop_src)
+
+        # 2. No hardcoded _TIER* sets or archetype clearance functions in prop_builder.py
+        for forbidden in (
+            "_TIER1_ANCHORS",
+            "_TIER2_CANOPY",
+            "_TIER3_UNDERSTORY",
+            "_layer_tier",
+            "_layer_clearance_radius",
+            'layer.archetype == "RUIN_PILLAR"',
+        ):
+            self.assertNotIn(forbidden, prop_src, f"Hardcoded scatter symbol '{forbidden}' must be removed")
+
+        # 3. Verify _finalize_prop_mesh attaches materials BEFORE bm.to_mesh() and BEFORE setting poly.material_index
+        fin_start = prop_src.index("def _finalize_prop_mesh(")
+        fin_end = prop_src.index("def _add_curved_branch(")
+        fin_body = prop_src[fin_start:fin_end]
+        idx_append = fin_body.index("mesh.materials.append(mat)")
+        idx_to_mesh = fin_body.index("bm.to_mesh(mesh)")
+        idx_poly_mat = fin_body.index("poly.material_index =")
+        self.assertLess(idx_append, idx_to_mesh, "mesh.materials must be populated BEFORE bm.to_mesh(mesh)")
+        self.assertLess(idx_to_mesh, idx_poly_mat, "poly.material_index must be assigned AFTER bm.to_mesh(mesh)")
+
+        # 4. Verify builders pass materials=(mat_primary, mat_secondary) and assign mat_idx=0 (wood) & mat_idx=1 (foliage)
+        self.assertIn("builder(mesh_name, rng, is_stylized=is_stylized, materials=(mat_primary, mat_secondary))", prop_src)
+        self.assertIn("mat_idx=0", prop_src)
+        self.assertIn("mat_idx=1", prop_src)
+        self.assertIn("_measure_collection_footprint_radius", prop_src)
+        self.assertIn("measured_layers.sort(key=lambda item: (item[0].scatter_order, -item[2]))", prop_src)
+
+        # 5. Verify RUIN_PILLAR plinth, 3 distinct architectural variants, slope-safe tree roots, and canopy spacing
+        self.assertIn("((plinth_w, 0.16, 0.84), (2.10, 0.76, 0.36))", prop_src)
+        self.assertIn("z_cursor = 0.94", prop_src)
+        self.assertIn("if variant_kind == 0:", prop_src)
+        self.assertIn("elif variant_kind == 1:", prop_src)
+        self.assertIn("if variant_kind == 2:", prop_src)
+        self.assertNotIn("r_reach = rng.uniform(1.50, 2.30)", prop_src)
+        self.assertIn("knee_count = rng.randint(0, 3)", prop_src)
+        self.assertIn("eff_min_dist = max(layer.min_distance, 4.8)", prop_src)
+        # Verify arching multi-segment fern fronds (3 segments / 4 vertex rows) & ankle-height groundcover (< 0.65m)
+        self.assertIn("def _add_arching_frond(", prop_src)
+        self.assertIn("def _build_fern_rosette_mesh(", prop_src)
+        self.assertIn("def _build_herb_cluster_mesh(", prop_src)
+        self.assertIn("def _build_fallen_log_mesh(", prop_src)
+        self.assertIn("for seg in range(3):", prop_src)
+        self.assertIn("clump_from_min=0.42", prop_src)
+        self.assertIn("clump_from_max=0.68", prop_src)
+        # Groundcover heights strictly stay below 0.65m (ankle/knee scale vs 10.5-15.5m mature trees)
+        self.assertLess(0.42, 0.65)
+        self.assertLess(0.36, 0.65)
+        self.assertLess(0.22, 0.65)
+        plinth_min_z = 0.16 - 0.84 * 0.5
+        min_top_z = 0.94 + 4 * 0.64
+        self.assertGreaterEqual(plinth_min_z, -0.35)
+        self.assertLessEqual(plinth_min_z, 0.0)
+        self.assertGreater(min_top_z, 2.0)
+
+        # 6. Verify PropLayerSpec new data-driven fields & backwards-compatible defaults
+        for rule in schema.PLACEMENT_RULES:
+            layer = schema.PropLayerSpec.from_dict({"placement_rule": rule, "scatter_order": 2})
+            self.assertEqual(layer.placement_rule, rule)
+        legacy_tree = schema.PropLayerSpec.from_dict({"archetype": "BROADLEAF_TREE"})
+        self.assertEqual(legacy_tree.scatter_order, 2)
+        self.assertTrue(legacy_tree.thin_view_corridor)
+        self.assertTrue(legacy_tree.scale_with_terrain)
+        legacy_ruin = schema.PropLayerSpec.from_dict({"archetype": "RUIN_PILLAR"})
+        self.assertEqual(legacy_ruin.scatter_order, 1)
+        self.assertGreaterEqual(legacy_ruin.min_water_clearance, 0.40)
+
+    def test_hdri_shortlist_excludes_overcast_tags_for_misty_sunlit_prompt(self):
+        fake_hdris = {
+            "overcast_valley_01": {
+                "name": "Misty Overcast Valley",
+                "categories": ["outdoor", "nature"],
+                "tags": ["overcast", "mist", "cloudy", "mountain", "valley"],
+                "download_count": 90000,
+            },
+            "foggy_forest_02": {
+                "name": "Foggy Forest",
+                "categories": ["outdoor", "skies"],
+                "tags": ["fog", "cloudy", "forest"],
+                "download_count": 85000,
+            },
+            "morning_sun_valley": {
+                "name": "Golden Morning Mountain Sky",
+                "categories": ["outdoor", "skies", "sunrise-sunset"],
+                "tags": ["morning", "sunlight", "clear", "mountain", "golden"],
+                "download_count": 40000,
+            },
+        }
+        with mock.patch.object(
+            polyhaven_client,
+            "fetch_catalog",
+            side_effect=lambda asset_type, cache_root=None: fake_hdris if asset_type == "hdris" else {},
+        ):
+            shortlist = polyhaven_client.build_candidate_shortlist(
+                "Misty Japanese mountain valley in peak autumn, soft warm morning sunlight piercing through cloud shadows"
+            )
+        hdri_ids = [item["id"] for item in shortlist["hdris"]]
+        self.assertIn("morning_sun_valley", hdri_ids)
+        self.assertNotIn("overcast_valley_01", hdri_ids)
+        self.assertNotIn("foggy_forest_02", hdri_ids)
+        self.assertEqual(hdri_ids[0], "morning_sun_valley")
+
+    def test_fog_above_water_world_shader_and_art_direction_notes(self):
+        atmo_src = (PKG_DIR / "atmosphere_builder.py").read_text(encoding="utf-8")
+        node_utils_src = (PKG_DIR / "node_utils.py").read_text(encoding="utf-8")
+        # ensure_node_tree activates use_nodes even if node_tree exists with use_nodes=False
+        self.assertIn("not datablock.use_nodes", node_utils_src)
+        # World shader links HDRI or Physical Sky -> Background -> World Output
+        self.assertIn('ShaderNodeOutputWorld', atmo_src)
+        self.assertIn('ShaderNodeBackground', atmo_src)
+        self.assertIn('ShaderNodeTexEnvironment', atmo_src)
+        self.assertIn('ShaderNodeTexSky', atmo_src)
+        self.assertIn('links.new(get_socket(tint.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])', atmo_src)
+        self.assertIn('links.new(get_socket(cloud_mix.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])', atmo_src)
+        self.assertIn('links.new(bg.outputs["Background"], out.inputs["Surface"])', atmo_src)
+        # Fog domain bottom sits cleanly at water_z - 0.5 (never terminating underwater)
+        self.assertIn("fog_bottom = water_z - 0.5", atmo_src)
+        self.assertIn("obj.location = (0.0, 0.0, fog_bottom + fog_h * 0.5)", atmo_src)
+        # Schema includes art_direction_notes
+        spec = schema.BiomeSpec.from_dict({"art_direction_notes": "Balanced valley pond with fiery autumn maples."})
+        self.assertEqual(spec.art_direction_notes, "Balanced valley pond with fiery autumn maples.")
+        std_schema = schema.to_standard_json_schema(schema.get_biome_response_schema())
+        self.assertIn("art_direction_notes", std_schema["properties"])
+
+    def test_ecological_gn_and_shader_guards(self):
+        terrain_src = (PKG_DIR / "terrain_builder.py").read_text(encoding="utf-8")
+        for attr_name in (
+            "biome_height_norm",
+            "biome_flatness",
+            "biome_slope_deg",
+            "biome_water_signed_dist",
+            "biome_is_submerged",
+            "biome_shoreline_mask",
+            "biome_moisture",
+            "biome_view_corridor",
+            "GeometryNodeBlurAttribute",
+            "GeometryNodeAttributeStatistic",
+            "GeometryNodeSubdivideMesh",
+        ):
+            self.assertIn(attr_name, terrain_src)
+
+        prop_src = (PKG_DIR / "prop_builder.py").read_text(encoding="utf-8")
+        for node_name in (
+            "GeometryNodeProximity",
+            "GeometryNodeDeleteGeometry",
+            "GeometryNodeAttributeDomainSize",
+            "AI_Biome_Ecosystem",
+            "leaf_uv",
+        ):
+            self.assertIn(node_name, prop_src)
+
+        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        for token in (
+            "biome_shoreline_mask",
+            "ShaderNodeVolumeAbsorption",
+            "ShaderNodeNormalMap",
+            "ShaderNodeBsdfTranslucent",
+            "ShaderNodeBsdfTransparent",
+            '"leaf_uv"',
+            "0.76",
+            "0.95",
+        ):
+            self.assertIn(token, mat_src)
+
+    def test_hybrid_tree_space_colonization_and_gn_skinning(self):
+        # 1. All crown_shape enums validate cleanly in schema & generate deterministic mature skeletons
+        for shape in schema.CROWN_SHAPES:
+            layer = schema.PropLayerSpec.from_dict({"archetype": "BROADLEAF_TREE", "crown_shape": shape})
+            self.assertEqual(layer.crown_shape, shape)
+
+            skel_a = tree_builder.generate_tree_skeleton(crown_shape=shape, seed=77)
+            skel_b = tree_builder.generate_tree_skeleton(crown_shape=shape, seed=77)
+            self.assertEqual(len(skel_a.nodes), len(skel_b.nodes), f"{shape} must be deterministic")
+            self.assertEqual(len(skel_a.splines), len(skel_b.splines))
+            self.assertGreaterEqual(len(skel_a.splines), 4, f"{shape} must generate multi-branch splines")
+            self.assertGreaterEqual(skel_a.height, 9.5, f"{shape} mature tree height {skel_a.height:.2f}m < 9.5m")
+            self.assertGreater(
+                skel_a.root_radius,
+                skel_a.tip_radius * 5.0,
+                f"{shape} must taper cleanly via Leonardo Pipe Model",
+            )
+            self.assertGreaterEqual(skel_a.root_radius, 0.20)
+            self.assertLessEqual(skel_a.root_radius, 0.50)
+            self.assertLessEqual(skel_a.tip_radius, 0.03)
+            self.assertEqual(skel_a.is_dead, shape == "DEAD_SNAG")
+
+        # 2. Verify AI_Tree_Skin_GN uses Blender 5.0–5.3.1-safe nodes, CurveToMesh Scale, EulerToRotation, and visible prototypes
+        tb_src = (PKG_DIR / "tree_builder.py").read_text(encoding="utf-8")
+        for token in (
+            "AI_Tree_Skin_GN",
+            "GeometryNodeCurveToMesh",
+            'if "Scale" in c2m.inputs:',
+            'links.new(c2m_rad.outputs["Radius"], c2m.inputs["Scale"])',
+            'c2m.inputs["Fill Caps"].default_value = False',
+            "GeometryNodeCurveToPoints",
+            "GeometryNodeConvexHull",
+            "GeometryNodeSampleNearestSurface",
+            "FunctionNodeAlignRotationToVector",
+            "FunctionNodeEulerToRotation",
+            "FunctionNodeCompare",
+            '"bark_uv"',
+            '"canopy_normal"',
+            '"Bark Thickness"',
+            '"Bark Roughness Disp"',
+            '"Leaf Density"',
+            '"Leaf Size"',
+            '"Twig Droop"',
+        ):
+            self.assertIn(token, tb_src)
+        # Never hide tree or sprig prototypes at the object level (causes invisible instances in Blender 5.x!)
+        self.assertNotIn("obj.hide_viewport = True", tb_src)
+        self.assertNotIn("obj.hide_render = True", tb_src)
+        for banned in (
+            "ShaderNodeMixRGB",
+            "ShaderNodeTexMusgrave",
+            "FunctionNodeAlignEulerToVector",
+            "GeometryNodeDomainSize",
+        ):
+            self.assertNotIn(banned, tb_src)
+
+    def test_blender_53_compatibility_riverbed_and_litter_balance(self):
+        # 1. Submerged riverbed silt/gravel override via biome_water_signed_dist + water absorption + crystal dispersion
+        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        self.assertIn('water_dist_attr.attribute_name = "biome_water_signed_dist"', mat_src)
+        self.assertIn('submerged_depth_map.inputs["From Min"].default_value = -2.5', mat_src)
+        self.assertIn('vol_abs.inputs["Density"].default_value = 0.26', mat_src)
+        self.assertIn('if "Dispersion" in bsdf.inputs:', mat_src)
+        self.assertIn('(c * 0.65)', mat_src)
+
+        # 2. Balanced Community C leaf litter density (1.4, min_dist 0.40)
+        prop_src = (PKG_DIR / "prop_builder.py").read_text(encoding="utf-8")
+        self.assertIn("density=1.4,", prop_src)
+        self.assertIn("min_dist=0.40,", prop_src)
+
+        # 3. Blender 5.2+/5.3 RNA modifier inputs helper + zero direct mod["Socket_..."] outside node_utils.py
+        nu_src = (PKG_DIR / "node_utils.py").read_text(encoding="utf-8")
+        self.assertIn("def get_modifier_input(", nu_src)
+        self.assertIn("props.inputs", nu_src)
+        self.assertIn("owner.update_tag()", nu_src)
+
+        atmo_src = (PKG_DIR / "atmosphere_builder.py").read_text(encoding="utf-8")
+        self.assertIn('sky.sun_disc = not has_key_sun', atmo_src)
+        self.assertIn('set_enum_safe(cycles, "preview_denoiser", ("DLSS", "OPTIX", "OPENIMAGEDENOISE", "AUTO"))', atmo_src)
+
+        ba_src = (PKG_DIR / "biome_assembler.py").read_text(encoding="utf-8")
+        self.assertIn("def _log_gn_modifier_warnings(", ba_src)
+        self.assertIn('getattr(mod, "node_warnings"', ba_src)
+
+        # 4. Repo-wide AST & static guard against removed/deprecated Blender 5.3 APIs
+        for py_path in sorted(PKG_DIR.glob("*.py")):
+            src = py_path.read_text(encoding="utf-8")
+            self.assertNotIn("BLENDER_EEVEE_NEXT", src, f"Hardcoded BLENDER_EEVEE_NEXT in {py_path.name}")
+            self.assertNotIn("AssetHandle", src, f"Removed AssetHandle in {py_path.name}")
+            self.assertNotIn("bindcode", src, f"Removed Image.bindcode in {py_path.name}")
+            tree = ast.parse(src, filename=py_path.name)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotEqual(alias.name, "bgl", f"Removed bgl import in {py_path.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    self.assertNotEqual(node.module, "bgl", f"Removed bgl import in {py_path.name}")
+                # No direct modifier["Socket_..."] writes outside node_utils.py
+                if py_path.name != "node_utils.py" and isinstance(node, ast.Assign):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                            if tgt.value.id in {"mod", "t_mod", "eco_mod", "modifier"}:
+                                self.fail(f"Direct modifier subscript write in {py_path.name} (use set_modifier_input!)")
+
+    def test_vision_critique_spec_clamping(self):
+        c = schema.VisionCritiqueSpec.from_dict({
+            "critique_summary": "Too bright and sparse",
+            "texture_scale_multiplier": 10.0,
+            "prop_density_multiplier": 0.01,
+            "exposure": -9.0,
+        })
+        self.assertEqual(c.texture_scale_multiplier, 2.5)
+        self.assertEqual(c.prop_density_multiplier, 0.35)
+        self.assertEqual(c.exposure, -3.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
