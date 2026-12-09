@@ -941,8 +941,11 @@ def _make_prop_shader(
         links.new(sun_grad.outputs["Result"], get_socket(leaf_mix_fac.inputs, "A", socket_type="VALUE"))
         links.new(leaf_noise.outputs["Fac"], get_socket(leaf_mix_fac.inputs, "B", socket_type="VALUE"))
 
-        dark_leaf = tuple(max(0.02, c * (0.72 if not is_stylized else 0.65)) for c in color)
-        bright_leaf = tuple(min(1.0, c * (1.48 if not is_stylized else 1.50)) for c in color)
+        is_ground_plant = foliage_kind in {"fern", "grass", "herb"}
+        dark_mult = 0.46 if (is_ground_plant and not is_stylized) else (0.72 if not is_stylized else 0.65)
+        bright_mult = 1.42 if (is_ground_plant and not is_stylized) else (1.48 if not is_stylized else 1.50)
+        dark_leaf = tuple(max(0.012, c * dark_mult) for c in color)
+        bright_leaf = tuple(min(1.0, c * bright_mult) for c in color)
         get_socket(mix_col.inputs, "A", socket_type="RGBA").default_value = rgba(dark_leaf)
         get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = rgba(bright_leaf)
         links.new(get_socket(leaf_mix_fac.outputs, "Result", socket_type="VALUE"), get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
@@ -1452,22 +1455,23 @@ def build_grass_material(
     style_mode: str = "PHOTOREAL",
     prefix: str = "AI_Biome_GC",
 ) -> bpy.types.Material:
-    """Create a wispy woodland grass / sedge blade cutout material."""
+    """Create a rich chlorophyll woodland grass / sedge blade cutout material (low specular glare)."""
     is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
     low_c = terrain_mat_spec.lowland_color
     grass_col = (
-        max(0.055, min(0.32, low_c[0] * 1.15 + 0.045)),
-        max(0.095, min(0.38, low_c[1] * 1.32 + 0.06)),
-        max(0.018, min(0.12, low_c[2] * 0.78 + 0.012)),
+        max(0.032, min(0.18, low_c[0] * 0.72 + 0.022)),
+        max(0.085, min(0.28, low_c[1] * 1.25 + 0.055)),
+        max(0.012, min(0.075, low_c[2] * 0.58 + 0.008)),
     )
     return _make_prop_shader(
         name=f"{prefix}_WoodlandGrass",
         color=grass_col,
-        accent_color=(0.24, 0.28, 0.07),
-        roughness=0.60,
+        accent_color=(0.14, 0.24, 0.04),
+        roughness=0.68,
         mode="FOLIAGE",
         is_stylized=is_stylized,
         foliage_kind="grass",
+        specular_ior=0.22,
     )
 
 
@@ -1476,22 +1480,23 @@ def build_herb_material(
     style_mode: str = "PHOTOREAL",
     prefix: str = "AI_Biome_GC",
 ) -> bpy.types.Material:
-    """Create a low spreading woodland broadleaf herb / clover groundcover material."""
+    """Create a deep saturated broadleaf woodland herb / clover groundcover material (low specular glare)."""
     is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
     low_c = terrain_mat_spec.lowland_color
     herb_col = (
-        max(0.032, min(0.22, low_c[0] * 0.88 + 0.022)),
-        max(0.075, min(0.34, low_c[1] * 1.36 + 0.05)),
-        max(0.020, min(0.14, low_c[2] * 0.82 + 0.014)),
+        max(0.022, min(0.14, low_c[0] * 0.62 + 0.016)),
+        max(0.078, min(0.26, low_c[1] * 1.32 + 0.052)),
+        max(0.014, min(0.082, low_c[2] * 0.62 + 0.009)),
     )
     return _make_prop_shader(
         name=f"{prefix}_WoodlandHerb",
         color=herb_col,
         accent_color=terrain_mat_spec.midland_color,
-        roughness=0.58,
+        roughness=0.66,
         mode="FOLIAGE",
         is_stylized=is_stylized,
         foliage_kind="herb",
+        specular_ior=0.22,
     )
 
 
@@ -1509,10 +1514,11 @@ def build_groundcover_materials(
     pbr = downloaded_pbr or {}
     low_c = terrain_mat_spec.lowland_color
 
+    # Rich deep chlorophyll woodland green (never washes out to chalky grey-green under direct sun!)
     lush_green = (
-        max(0.025, min(0.24, low_c[0] * 0.85 + 0.02)),
-        max(0.055, min(0.32, low_c[1] * 1.28 + 0.045)),
-        max(0.015, min(0.14, low_c[2] * 0.75 + 0.01)),
+        max(0.020, min(0.14, low_c[0] * 0.58 + 0.014)),
+        max(0.072, min(0.25, low_c[1] * 1.30 + 0.048)),
+        max(0.012, min(0.075, low_c[2] * 0.55 + 0.008)),
     )
 
     if style_key == "AUTUMN_LEAF_LITTER":
@@ -1531,36 +1537,39 @@ def build_groundcover_materials(
             name=f"{prefix}_AutumnLitter",
             color=leaf_col,
             accent_color=(0.30, 0.14, 0.032),
-            roughness=0.72,
+            roughness=0.74,
             mode="FOLIAGE",
             is_stylized=is_stylized,
             foliage_kind="broadleaf",
+            specular_ior=0.22,
         )
         secondary_mat = _make_prop_shader(
             name=f"{prefix}_ForestFern",
             color=lush_green,
             accent_color=terrain_mat_spec.midland_color,
-            roughness=0.66,
+            roughness=0.70,
             mode="FOLIAGE",
             is_stylized=is_stylized,
             foliage_kind="fern",
+            specular_ior=0.22,
         )
         return primary_mat, secondary_mat
 
     if style_key == "MEADOW_GRASS":
         meadow_col = (
-            max(0.05, min(0.32, low_c[0] * 1.1 + 0.04)),
-            max(0.11, min(0.42, low_c[1] * 1.4 + 0.07)),
-            max(0.02, min(0.14, low_c[2] * 0.8 + 0.015)),
+            max(0.038, min(0.22, low_c[0] * 0.82 + 0.028)),
+            max(0.095, min(0.32, low_c[1] * 1.35 + 0.062)),
+            max(0.015, min(0.09, low_c[2] * 0.62 + 0.010)),
         )
         primary_mat = _make_prop_shader(
             name=f"{prefix}_MeadowGrass",
             color=meadow_col,
-            accent_color=(0.24, 0.30, 0.08),
-            roughness=0.62,
+            accent_color=(0.18, 0.28, 0.05),
+            roughness=0.68,
             mode="FOLIAGE",
             is_stylized=is_stylized,
             foliage_kind="grass",
+            specular_ior=0.22,
         )
         secondary_mat = _make_prop_shader(
             name=f"{prefix}_FieldStone",
@@ -1645,10 +1654,11 @@ def build_groundcover_materials(
         name=f"{prefix}_ForestFern",
         color=lush_green,
         accent_color=terrain_mat_spec.midland_color,
-        roughness=0.66,
+        roughness=0.70,
         mode="FOLIAGE",
         is_stylized=is_stylized,
         foliage_kind="fern",
+        specular_ior=0.22,
     )
     stone_mat = _make_prop_shader(
         name=f"{prefix}_WoodlandStone",
@@ -1661,6 +1671,169 @@ def build_groundcover_materials(
         pbr_maps=pbr.get("cliff") if not is_stylized else None,
     )
     return grass_mat, stone_mat
+
+
+def build_distant_horizon_material(
+    terrain_mat_spec: TerrainMaterialSpec,
+    terrain_size: float,
+    atmosphere: AtmosphereSpec | None = None,
+    prop_layers: list[PropLayerSpec] | None = None,
+    style_mode: str = "PHOTOREAL",
+    name: str = "AI_Biome_Distant_Horizon_Mat",
+) -> bpy.types.Material:
+    """Lightweight forested mountain-range shader with canopy mottling and ShaderNodeCameraData aerial perspective."""
+    is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
+    atmo = atmosphere or AtmosphereSpec()
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name=name)
+    tree = ensure_node_tree(mat)
+    nodes = tree.nodes
+    links = tree.links
+    nodes.clear()
+
+    out = nodes.new("ShaderNodeOutputMaterial")
+    out.location = (1320, 0)
+
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (980, 0)
+    bsdf.inputs["Roughness"].default_value = 0.92
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.14
+    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    geom = nodes.new("ShaderNodeNewGeometry")
+    geom.location = (-1080, 200)
+
+    sep_n = nodes.new("ShaderNodeSeparateXYZ")
+    sep_n.location = (-840, 340)
+    links.new(geom.outputs["Normal"], sep_n.inputs["Vector"])
+
+    sep_p = nodes.new("ShaderNodeSeparateXYZ")
+    sep_p.location = (-840, 120)
+    links.new(geom.outputs["Position"], sep_p.inputs["Vector"])
+
+    # Collect canopy tree colors so distant slopes read as lush forested mountain ranges matching the biome season!
+    canopy_cols = [
+        lyr.secondary_color
+        for lyr in (prop_layers or [])
+        if lyr.archetype in {"BROADLEAF_TREE", "CONIFER_TREE"}
+    ]
+    canopy_a = canopy_cols[0] if canopy_cols else terrain_mat_spec.lowland_color
+    canopy_b = canopy_cols[1] if len(canopy_cols) > 1 else tuple(max(0.02, c * 0.62) for c in canopy_a)
+    # Slightly darken distant canopy albedo for realistic tree-shadow depth at 300-1500m
+    forest_a = tuple(max(0.015, c * 0.58) for c in canopy_a)
+    forest_b = tuple(max(0.015, c * 0.52) for c in canopy_b)
+
+    # Multi-scale procedural canopy/foliage mottling noise
+    mottle_macro = nodes.new("ShaderNodeTexNoise")
+    mottle_macro.location = (-840, -120)
+    mottle_macro.inputs["Scale"].default_value = 0.018
+    mottle_macro.inputs["Detail"].default_value = 6.0
+    mottle_macro.inputs["Roughness"].default_value = 0.62
+    links.new(geom.outputs["Position"], mottle_macro.inputs["Vector"])
+
+    mottle_fine = nodes.new("ShaderNodeTexNoise")
+    mottle_fine.location = (-840, -380)
+    mottle_fine.inputs["Scale"].default_value = 0.11
+    mottle_fine.inputs["Detail"].default_value = 8.0
+    mottle_fine.inputs["Roughness"].default_value = 0.72
+    links.new(geom.outputs["Position"], mottle_fine.inputs["Vector"])
+
+    canopy_mix = nodes.new("ShaderNodeMix")
+    canopy_mix.data_type = "RGBA"
+    canopy_mix.location = (-460, -140)
+    links.new(mottle_macro.outputs["Fac"], get_socket(canopy_mix.inputs, "Factor", socket_type="VALUE"))
+    get_socket(canopy_mix.inputs, "A", socket_type="RGBA").default_value = rgba(forest_a)
+    get_socket(canopy_mix.inputs, "B", socket_type="RGBA").default_value = rgba(forest_b)
+
+    # Blend woodland floor / midland with forested canopy mottling
+    slope_base = nodes.new("ShaderNodeMix")
+    slope_base.data_type = "RGBA"
+    slope_base.location = (-220, 40)
+    get_socket(slope_base.inputs, "Factor", socket_type="VALUE").default_value = 0.72 if canopy_cols else 0.35
+    get_socket(slope_base.inputs, "A", socket_type="RGBA").default_value = rgba(terrain_mat_spec.midland_color)
+    links.new(get_socket(canopy_mix.outputs, "Result", socket_type="RGBA"), get_socket(slope_base.inputs, "B", socket_type="RGBA"))
+
+    # Steep exposed cliff rock mask from Normal.Z
+    cliff_mask = nodes.new("ShaderNodeMapRange")
+    cliff_mask.location = (-480, 320)
+    cliff_mask.clamp = True
+    cliff_mask.interpolation_type = "SMOOTHSTEP"
+    cliff_mask.inputs["From Min"].default_value = max(0.35, terrain_mat_spec.cliff_slope_threshold - 0.14)
+    cliff_mask.inputs["From Max"].default_value = min(0.92, terrain_mat_spec.cliff_slope_threshold + 0.08)
+    cliff_mask.inputs["To Min"].default_value = 1.0
+    cliff_mask.inputs["To Max"].default_value = 0.0
+    links.new(sep_n.outputs["Z"], cliff_mask.inputs["Value"])
+
+    rock_mix = nodes.new("ShaderNodeMix")
+    rock_mix.data_type = "RGBA"
+    rock_mix.location = (40, 120)
+    links.new(cliff_mask.outputs["Result"], get_socket(rock_mix.inputs, "Factor", socket_type="VALUE"))
+    links.new(get_socket(slope_base.outputs, "Result", socket_type="RGBA"), get_socket(rock_mix.inputs, "A", socket_type="RGBA"))
+    get_socket(rock_mix.inputs, "B", socket_type="RGBA").default_value = rgba(terrain_mat_spec.cliff_color)
+
+    # Subtle high-elevation crest tint
+    crest_map = nodes.new("ShaderNodeMapRange")
+    crest_map.location = (-480, 120)
+    crest_map.clamp = True
+    crest_map.interpolation_type = "SMOOTHSTEP"
+    crest_map.inputs["From Min"].default_value = 45.0
+    crest_map.inputs["From Max"].default_value = 165.0
+    crest_map.inputs["To Min"].default_value = 0.0
+    crest_map.inputs["To Max"].default_value = 0.45
+    links.new(sep_p.outputs["Z"], crest_map.inputs["Value"])
+
+    crest_mix = nodes.new("ShaderNodeMix")
+    crest_mix.data_type = "RGBA"
+    crest_mix.location = (280, 120)
+    links.new(crest_map.outputs["Result"], get_socket(crest_mix.inputs, "Factor", socket_type="VALUE"))
+    links.new(get_socket(rock_mix.outputs, "Result", socket_type="RGBA"), get_socket(crest_mix.inputs, "A", socket_type="RGBA"))
+    get_socket(crest_mix.inputs, "B", socket_type="RGBA").default_value = rgba(terrain_mat_spec.peak_color)
+
+    # Distance-driven Aerial Perspective via ShaderNodeCameraData -> View Z Depth (0.6*size .. 4.5*size)
+    cam_data = nodes.new("ShaderNodeCameraData")
+    cam_data.location = (-220, -440)
+
+    aerial_map = nodes.new("ShaderNodeMapRange")
+    aerial_map.location = (40, -440)
+    aerial_map.clamp = True
+    aerial_map.interpolation_type = "SMOOTHSTEP"
+    aerial_map.inputs["From Min"].default_value = max(60.0, float(terrain_size) * 0.6)
+    aerial_map.inputs["From Max"].default_value = max(350.0, float(terrain_size) * 4.5)
+    aerial_map.inputs["To Min"].default_value = 0.0
+    aerial_map.inputs["To Max"].default_value = 0.84 if not is_stylized else 0.72
+    links.new(cam_data.outputs["View Z Depth"], aerial_map.inputs["Value"])
+
+    # Atmospheric horizon haze color derived from fog_color + sky_tint
+    haze_col = tuple(
+        min(1.0, max(0.06, fc * 0.70 + st * 0.30))
+        for fc, st in zip(atmo.fog_color, atmo.sky_tint)
+    )
+    aerial_mix = nodes.new("ShaderNodeMix")
+    aerial_mix.data_type = "RGBA"
+    aerial_mix.location = (620, 120)
+    links.new(aerial_map.outputs["Result"], get_socket(aerial_mix.inputs, "Factor", socket_type="VALUE"))
+    links.new(get_socket(crest_mix.outputs, "Result", socket_type="RGBA"), get_socket(aerial_mix.inputs, "A", socket_type="RGBA"))
+    get_socket(aerial_mix.inputs, "B", socket_type="RGBA").default_value = rgba(haze_col)
+    links.new(get_socket(aerial_mix.outputs, "Result", socket_type="RGBA"), bsdf.inputs["Base Color"])
+
+    # Gentle atmospheric emission lift on farthest mountain ridges so they dissolve softly into the horizon sky
+    if "Emission Color" in bsdf.inputs and "Emission Strength" in bsdf.inputs:
+        bsdf.inputs["Emission Color"].default_value = rgba(haze_col)
+        em_scale = nodes.new("ShaderNodeMath")
+        em_scale.operation = "MULTIPLY"
+        em_scale.location = (620, -240)
+        em_scale.inputs[1].default_value = 0.12
+        links.new(aerial_map.outputs["Result"], em_scale.inputs[0])
+        links.new(em_scale.outputs["Value"], bsdf.inputs["Emission Strength"])
+
+    # Crisp macro canopy & geological ridge bump for raking distant sunlight
+    bump = nodes.new("ShaderNodeBump")
+    bump.location = (620, -480)
+    bump.inputs["Strength"].default_value = 0.55 if not is_stylized else 0.25
+    bump.inputs["Distance"].default_value = 1.6
+    links.new(mottle_fine.outputs["Fac"], bump.inputs["Height"])
+    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    return mat
 
 
 def build_surface_plane_material(
