@@ -14,6 +14,26 @@ NOISE_TYPES = (
     "HETERO_TERRAIN",
 )
 
+LANDFORM_TYPES = (
+    "VALLEY_RIVER",
+    "BASIN_POND",
+    "CANYON_PLATEAU",
+    "CRATER_CALDERA",
+    "RIDGE_PEAKS",
+    "ROLLING_PLAINS",
+    "COAST_ISLAND",
+)
+
+GROUNDCOVER_STYLES = (
+    "FOREST_MOSS_FERNS",
+    "MEADOW_GRASS",
+    "AUTUMN_LEAF_LITTER",
+    "ARID_SCRUB_PEBBLES",
+    "SNOW_ICE_SHARDS",
+    "VOLCANIC_RUBBLE",
+    "NONE",
+)
+
 PROP_ARCHETYPES = (
     "BOULDER",
     "ROCK_SPIRE",
@@ -120,6 +140,7 @@ class TerrainSpec:
     size: float = 120.0
     subdivisions: int = 180
     height_scale: float = 18.0
+    landform_type: str = "VALLEY_RIVER"
     noise_type: str = "RIDGED_MULTIFRACTAL"
     macro_scale: float = 0.018
     macro_detail: float = 7.0
@@ -140,6 +161,7 @@ class TerrainSpec:
             size=_clamp(d.get("size"), 20.0, 400.0, 120.0),
             subdivisions=_clamp_int(d.get("subdivisions"), 48, 320, 180),
             height_scale=_clamp(d.get("height_scale"), 1.0, 80.0, 18.0),
+            landform_type=_choose(d.get("landform_type"), LANDFORM_TYPES, "VALLEY_RIVER"),
             noise_type=_choose(d.get("noise_type"), NOISE_TYPES, "RIDGED_MULTIFRACTAL"),
             macro_scale=_clamp(d.get("macro_scale"), 0.003, 0.15, 0.018),
             macro_detail=_clamp(d.get("macro_detail"), 1.0, 12.0, 7.0),
@@ -347,7 +369,7 @@ class AtmosphereSpec:
             cloud_gobo_enabled=bool(d.get("cloud_gobo_enabled", True)),
             cloud_gobo_coverage=_clamp(d.get("cloud_gobo_coverage"), 0.1, 0.85, 0.45),
             water_type=_choose(d.get("water_type"), WATER_TYPES, "NONE"),
-            water_level_ratio=_clamp(d.get("water_level_ratio"), 0.02, 0.65, 0.22),
+            water_level_ratio=_clamp(d.get("water_level_ratio"), 0.0, 0.60, 0.22),
             water_color=_clamp_color(d.get("water_color"), (0.04, 0.16, 0.20)),
             exposure=_clamp(d.get("exposure"), -4.0, 4.0, -0.35),
         )
@@ -358,6 +380,7 @@ class BiomeSpec:
     biome_name: str = "Procedural Biome"
     mood_summary: str = "Atmospheric procedural environment."
     style_mode: str = "PHOTOREAL"
+    groundcover_style: str = "FOREST_MOSS_FERNS"
     terrain: TerrainSpec = field(default_factory=TerrainSpec)
     material: TerrainMaterialSpec = field(default_factory=TerrainMaterialSpec)
     props: list[PropLayerSpec] = field(default_factory=list)
@@ -380,6 +403,7 @@ class BiomeSpec:
             biome_name=biome_name or "AI Biome",
             mood_summary=mood_summary,
             style_mode=_choose(d.get("style_mode"), STYLE_MODES, "PHOTOREAL"),
+            groundcover_style=_choose(d.get("groundcover_style"), GROUNDCOVER_STYLES, "FOREST_MOSS_FERNS"),
             terrain=TerrainSpec.from_dict(d.get("terrain")),
             material=TerrainMaterialSpec.from_dict(d.get("material")),
             props=props_list,
@@ -415,7 +439,12 @@ def get_biome_response_schema() -> dict[str, Any]:
             },
             "camera_focal_length": {
                 "type": "NUMBER",
-                "description": "Camera lens focal length in mm (24 for wide sweeping vistas, 35-50 for cinematic framing).",
+                "description": "Camera lens focal length in mm (35-45 for cinematic eye-level framing).",
+            },
+            "groundcover_style": {
+                "type": "STRING",
+                "enum": list(GROUNDCOVER_STYLES),
+                "description": "Biome-appropriate Tier 4 groundcover style matching the floor (FOREST_MOSS_FERNS, MEADOW_GRASS, AUTUMN_LEAF_LITTER, ARID_SCRUB_PEBBLES, SNOW_ICE_SHARDS, VOLCANIC_RUBBLE, NONE).",
             },
             "terrain": {
                 "type": "OBJECT",
@@ -423,6 +452,11 @@ def get_biome_response_schema() -> dict[str, Any]:
                     "size": {"type": "NUMBER", "description": "Terrain width/depth in meters (80-220)."},
                     "subdivisions": {"type": "INTEGER", "description": "Grid resolution (140-220)."},
                     "height_scale": {"type": "NUMBER", "description": "Max terrain relief height in meters (6-45)."},
+                    "landform_type": {
+                        "type": "STRING",
+                        "enum": list(LANDFORM_TYPES),
+                        "description": "Macro terrain topology: VALLEY_RIVER (meandering river valley), BASIN_POND (enclosed pond/lake basin), CANYON_PLATEAU (steep canyon & mesas), CRATER_CALDERA (volcanic crater rim), RIDGE_PEAKS (dramatic alpine ridges), ROLLING_PLAINS (dunes/hills/meadows), COAST_ISLAND (coastal headland/island).",
+                    },
                     "noise_type": {
                         "type": "STRING",
                         "enum": list(NOISE_TYPES),
@@ -443,6 +477,7 @@ def get_biome_response_schema() -> dict[str, Any]:
                 "required": [
                     "size",
                     "height_scale",
+                    "landform_type",
                     "noise_type",
                     "macro_scale",
                     "macro_roughness",
@@ -542,6 +577,7 @@ def get_biome_response_schema() -> dict[str, Any]:
         "required": [
             "biome_name",
             "mood_summary",
+            "groundcover_style",
             "terrain",
             "material",
             "props",
@@ -649,7 +685,7 @@ def get_atmosphere_response_schema() -> dict[str, Any]:
             "cloud_gobo_enabled": {"type": "BOOLEAN", "description": "Place an off-camera cloud shadow plane overhead for dappled sunlight."},
             "cloud_gobo_coverage": {"type": "NUMBER", "description": "Cloud shadow coverage 0.25-0.75."},
             "water_type": {"type": "STRING", "enum": list(WATER_TYPES)},
-            "water_level_ratio": {"type": "NUMBER", "description": "Normalized height 0.05..0.50 for water/lava/ice plane."},
+            "water_level_ratio": {"type": "NUMBER", "description": "Normalized height 0.15..0.32 for ponds/rivers/lakes, or 0.0 when water_type is NONE."},
             "water_color": _rgb_schema("Water/lava/ice base tint."),
             "exposure": {"type": "NUMBER", "description": "Scene color management exposure (-2.0 to 1.5)."},
         },
@@ -673,11 +709,13 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
     "BASALT_CANYON": {
         "biome_name": "Misty Basalt Canyon",
         "mood_summary": "Terraced volcanic canyon carved through dark basalt cliffs under low golden-hour mist.",
-        "camera_focal_length": 32.0,
+        "groundcover_style": "FOREST_MOSS_FERNS",
+        "camera_focal_length": 36.0,
         "terrain": {
             "size": 140.0,
             "subdivisions": 180,
             "height_scale": 24.0,
+            "landform_type": "CANYON_PLATEAU",
             "noise_type": "RIDGED_MULTIFRACTAL",
             "macro_scale": 0.017,
             "macro_detail": 7.5,
@@ -763,11 +801,13 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
     "ALPINE_LAKE": {
         "biome_name": "Alpine Lake Dawn",
         "mood_summary": "Snow-dusted alpine ridges encircling a crisp glacial basin lined with conifers.",
-        "camera_focal_length": 35.0,
+        "groundcover_style": "MEADOW_GRASS",
+        "camera_focal_length": 38.0,
         "terrain": {
             "size": 160.0,
             "subdivisions": 190,
             "height_scale": 30.0,
+            "landform_type": "BASIN_POND",
             "noise_type": "RIDGED_MULTIFRACTAL",
             "macro_scale": 0.015,
             "macro_detail": 8.0,
@@ -853,11 +893,13 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
     "DESERT_RUINS": {
         "biome_name": "Sun-Baked Desert Ruins",
         "mood_summary": "Wind-sculpted ochre dunes and weathered stone ruins glowing under a dusty amber sky.",
-        "camera_focal_length": 28.0,
+        "groundcover_style": "ARID_SCRUB_PEBBLES",
+        "camera_focal_length": 35.0,
         "terrain": {
             "size": 150.0,
             "subdivisions": 170,
             "height_scale": 13.0,
+            "landform_type": "ROLLING_PLAINS",
             "noise_type": "FBM",
             "macro_scale": 0.016,
             "macro_detail": 5.0,
@@ -935,7 +977,7 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
             "cloud_gobo_enabled": False,
             "cloud_gobo_coverage": 0.3,
             "water_type": "NONE",
-            "water_level_ratio": 0.1,
+            "water_level_ratio": 0.0,
             "water_color": [0.2, 0.2, 0.2],
             "exposure": -0.5,
         },
@@ -943,11 +985,13 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
     "VOLCANIC_CALDERA": {
         "biome_name": "Volcanic Obsidian Caldera",
         "mood_summary": "Jagged obsidian ridges overlooking glowing lava pools and sulfurous twilight haze.",
-        "camera_focal_length": 30.0,
+        "groundcover_style": "VOLCANIC_RUBBLE",
+        "camera_focal_length": 36.0,
         "terrain": {
             "size": 140.0,
             "subdivisions": 180,
             "height_scale": 22.0,
+            "landform_type": "CRATER_CALDERA",
             "noise_type": "HYBRID_MULTIFRACTAL",
             "macro_scale": 0.020,
             "macro_detail": 8.5,
@@ -1036,6 +1080,90 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
 def get_builtin_preset(preset_id: str) -> BiomeSpec:
     data = BUILTIN_PRESETS.get(preset_id) or BUILTIN_PRESETS["BASALT_CANYON"]
     return BiomeSpec.from_dict(data)
+
+
+def _smoothstep(edge0: float, edge1: float, x: float) -> float:
+    if abs(edge1 - edge0) < 1e-8:
+        return 0.0
+    t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def evaluate_landform_raw_height(
+    nx: float,
+    ny: float,
+    noise_val: float,
+    landform_type: str = "VALLEY_RIVER",
+    valley_depth: float = 0.35,
+    seed: int = 42,
+) -> float:
+    """Pure-Python reference mirror of terrain_builder.py's Geometry Nodes landform shaping formula."""
+    import math
+
+    lf = (landform_type or "VALLEY_RIVER").strip().upper()
+    vd = max(0.0, min(1.0, float(valley_depth)))
+    n_centered = float(noise_val) - 0.45
+
+    if lf == "BASIN_POND":
+        px = nx * 1.05
+        py = (ny - 0.08) * 0.92
+        pond_r = math.hypot(px, py)
+        basin = _smoothstep(0.76, 0.12, pond_r)
+        rim = _smoothstep(0.62, 1.22, pond_r)
+        base = 0.34 + 0.44 * rim - (0.34 + 0.16 * vd) * basin
+        return base + n_centered * (0.36 * (1.0 - 0.50 * basin))
+
+    if lf == "CANYON_PLATEAU":
+        cx = 0.20 * math.sin(ny * 2.2 + float(seed))
+        d = abs(nx - cx)
+        plateau = _smoothstep(0.22, 0.44, d)
+        base = 0.08 + 0.68 * plateau
+        return base + n_centered * 0.28
+
+    if lf == "CRATER_CALDERA":
+        r = math.hypot(nx, ny)
+        dip = _smoothstep(0.55, 0.0, r)
+        rim_ring = _smoothstep(0.32, 0.74, r) * _smoothstep(1.30, 0.74, r)
+        base = 0.30 + 0.52 * rim_ring - (0.28 + 0.14 * vd) * dip
+        return base + n_centered * 0.36
+
+    if lf == "RIDGE_PEAKS":
+        back_rise = _smoothstep(-0.85, 0.85, ny)
+        flank_rise = _smoothstep(0.25, 1.05, abs(nx))
+        base = 0.22 + 0.32 * back_rise + 0.26 * flank_rise
+        return base + n_centered * 0.56
+
+    if lf == "ROLLING_PLAINS":
+        r = math.hypot(nx, ny)
+        gentle_bowl = _smoothstep(0.40, 1.25, r) * 0.14
+        base = 0.30 + gentle_bowl
+        return base + n_centered * 0.46
+
+    if lf == "COAST_ISLAND":
+        r = math.hypot(nx, ny)
+        island = _smoothstep(0.96, 0.18, r)
+        base = 0.04 + 0.66 * island
+        return base + n_centered * (0.40 * (0.35 + 0.65 * island))
+
+    # Default: VALLEY_RIVER (meandering channel ~16-24% width + broad rolling banks + enclosing ridges)
+    cx = 0.22 * math.sin(ny * 2.4 + float(seed))
+    d = abs(nx - cx)
+    chan = _smoothstep(0.34, 0.0, d)
+    wall = _smoothstep(0.24, 1.05, d)
+    base = 0.34 + 0.42 * wall - (0.34 + 0.16 * vd) * chan
+    return base + n_centered * (0.40 * (1.0 - 0.55 * chan))
+
+
+def compute_shoreline_mask_value(
+    water_signed_dist: float,
+    water_type: str = "WATER",
+    jitter: float = 0.0,
+) -> float:
+    """Pure-Python mirror of terrain_builder.py's two-sided biome_shoreline_mask (-0.35m..+0.45m band)."""
+    if (water_type or "NONE").strip().upper() != "WATER":
+        return 0.0
+    dist_from_center = abs((water_signed_dist + jitter) - 0.05)
+    return 1.0 - _smoothstep(0.0, 0.40, dist_from_center)
 
 
 def to_standard_json_schema(schema_node: Any) -> Any:

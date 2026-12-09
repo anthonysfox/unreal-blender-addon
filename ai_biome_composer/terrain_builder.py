@@ -1,4 +1,4 @@
-"""Non-destructive Geometry Nodes terrain builder with Viewport/Render LOD & Ecological Analysis Attributes."""
+"""Non-destructive Geometry Nodes multi-landform terrain builder with Z-normalization & Ecological Attributes."""
 
 from __future__ import annotations
 
@@ -14,6 +14,153 @@ from .node_utils import (
 from .schema import AtmosphereSpec, TerrainSpec, get_performance_budget
 
 
+def _build_landform_shaping(
+    nodes,
+    links,
+    landform_type: str,
+    nx_sock,
+    ny_sock,
+    terraced_noise_sock,
+    valley_depth_sock,
+    seed_sock,
+):
+    """Build Geometry Nodes macro landform shaping returning (raw_height_sock, view_corridor_sock)."""
+    lf = (landform_type or "VALLEY_RIVER").strip().upper()
+
+    def _smooth_map(val_sock, fmin: float, fmax: float, tmin: float, tmax: float, loc: tuple[float, float]):
+        mr = nodes.new("ShaderNodeMapRange")
+        mr.location = loc
+        mr.clamp = True
+        mr.interpolation_type = "SMOOTHSTEP"
+        mr.inputs["From Min"].default_value = fmin
+        mr.inputs["From Max"].default_value = fmax
+        mr.inputs["To Min"].default_value = tmin
+        mr.inputs["To Max"].default_value = tmax
+        links.new(val_sock, mr.inputs["Value"])
+        return mr.outputs["Result"]
+
+    def _math(op: str, a, b=None, loc=(0, 0), clamp=False):
+        m = nodes.new("ShaderNodeMath")
+        m.operation = op
+        m.use_clamp = clamp
+        m.location = loc
+        if hasattr(a, "node"):
+            links.new(a, m.inputs[0])
+        else:
+            m.inputs[0].default_value = float(a)
+        if b is not None:
+            if hasattr(b, "node"):
+                links.new(b, m.inputs[1])
+            else:
+                m.inputs[1].default_value = float(b)
+        return m.outputs["Value"]
+
+    def _madd(a, b, c, loc=(0, 0), clamp=False):
+        m = nodes.new("ShaderNodeMath")
+        m.operation = "MULTIPLY_ADD"
+        m.use_clamp = clamp
+        m.location = loc
+        for idx, val in enumerate((a, b, c)):
+            if hasattr(val, "node"):
+                links.new(val, m.inputs[idx])
+            else:
+                m.inputs[idx].default_value = float(val)
+        return m.outputs["Value"]
+
+    # Center noise around 0.0 (mean ~0.45)
+    n_centered = _math("SUBTRACT", terraced_noise_sock, 0.45, loc=(520, -480))
+    vd_pos = _math("MAXIMUM", valley_depth_sock, 0.0, loc=(320, -1040), clamp=True)
+
+    # Radial helper sqrt(nx^2 + ny^2)
+    def _radial(sx: float = 1.0, sy: float = 1.0, oy: float = 0.0):
+        px = _math("MULTIPLY", nx_sock, sx, loc=(-200, -1240))
+        py_shifted = _math("ADD", ny_sock, oy, loc=(-200, -1380)) if abs(oy) > 1e-6 else ny_sock
+        py = _math("MULTIPLY", py_shifted, sy, loc=(-20, -1380))
+        r2 = _math("ADD", _math("MULTIPLY", px, px, loc=(140, -1240)), _math("MULTIPLY", py, py, loc=(140, -1380)), loc=(300, -1300))
+        return _math("SQRT", r2, loc=(460, -1300))
+
+    # Central corridor sightline fallback: abs(nx) mapped 0.08..0.46 -> 1..0
+    abs_nx = _math("ABSOLUTE", nx_sock, loc=(120, -1580))
+
+    if lf == "BASIN_POND":
+        pond_r = _radial(sx=1.05, sy=0.92, oy=-0.08)
+        basin = _smooth_map(pond_r, 0.12, 0.76, 1.0, 0.0, (640, -1240))
+        rim = _smooth_map(pond_r, 0.62, 1.22, 0.0, 1.0, (640, -1420))
+        carve_coeff = _madd(vd_pos, 0.16, 0.34, loc=(640, -1060))
+        carve_term = _math("MULTIPLY", carve_coeff, basin, loc=(820, -1160))
+        base = _math("SUBTRACT", _madd(rim, 0.44, 0.34, loc=(820, -1360)), carve_term, loc=(980, -1240))
+        noise_amp = _math("MULTIPLY", _madd(basin, -0.50, 1.0, loc=(820, -960)), 0.36, loc=(980, -960))
+        raw_h = _madd(n_centered, noise_amp, base, loc=(1140, -960))
+        corridor = _smooth_map(abs_nx, 0.06, 0.42, 1.0, 0.0, (680, -1620))
+        return raw_h, corridor
+
+    if lf == "CANYON_PLATEAU":
+        y_phase = _madd(ny_sock, 2.2, seed_sock, loc=(-160, -1240))
+        cx = _math("MULTIPLY", _math("SINE", y_phase, loc=(20, -1240)), 0.20, loc=(180, -1240))
+        d = _math("ABSOLUTE", _math("SUBTRACT", nx_sock, cx, loc=(340, -1240)), loc=(500, -1240))
+        plateau = _smooth_map(d, 0.22, 0.44, 0.0, 1.0, (680, -1240))
+        base = _madd(plateau, 0.68, 0.08, loc=(860, -1240))
+        raw_h = _madd(n_centered, 0.28, base, loc=(1040, -1100))
+        corridor = _smooth_map(d, 0.08, 0.45, 1.0, 0.0, (680, -1560))
+        return raw_h, corridor
+
+    if lf == "CRATER_CALDERA":
+        r = _radial()
+        dip = _smooth_map(r, 0.0, 0.55, 1.0, 0.0, (640, -1200))
+        rim_in = _smooth_map(r, 0.32, 0.74, 0.0, 1.0, (640, -1380))
+        rim_out = _smooth_map(r, 0.74, 1.30, 1.0, 0.0, (640, -1560))
+        rim_ring = _math("MULTIPLY", rim_in, rim_out, loc=(820, -1440))
+        carve_coeff = _madd(vd_pos, 0.14, 0.28, loc=(640, -1040))
+        base = _math(
+            "SUBTRACT",
+            _madd(rim_ring, 0.52, 0.30, loc=(980, -1380)),
+            _math("MULTIPLY", carve_coeff, dip, loc=(820, -1160)),
+            loc=(1120, -1240),
+        )
+        raw_h = _madd(n_centered, 0.36, base, loc=(1260, -1100))
+        corridor = _smooth_map(abs_nx, 0.06, 0.40, 1.0, 0.0, (680, -1720))
+        return raw_h, corridor
+
+    if lf == "RIDGE_PEAKS":
+        back_rise = _smooth_map(ny_sock, -0.85, 0.85, 0.0, 1.0, (640, -1220))
+        flank_rise = _smooth_map(abs_nx, 0.25, 1.05, 0.0, 1.0, (640, -1420))
+        base = _madd(flank_rise, 0.26, _madd(back_rise, 0.32, 0.22, loc=(820, -1220)), loc=(980, -1320))
+        raw_h = _madd(n_centered, 0.56, base, loc=(1140, -1120))
+        corridor = _smooth_map(abs_nx, 0.06, 0.38, 1.0, 0.0, (680, -1620))
+        return raw_h, corridor
+
+    if lf == "ROLLING_PLAINS":
+        r = _radial()
+        gentle_bowl = _math("MULTIPLY", _smooth_map(r, 0.40, 1.25, 0.0, 1.0, (640, -1280)), 0.14, loc=(820, -1280))
+        base = _math("ADD", gentle_bowl, 0.30, loc=(980, -1280))
+        raw_h = _madd(n_centered, 0.46, base, loc=(1140, -1120))
+        corridor = _smooth_map(abs_nx, 0.06, 0.36, 1.0, 0.0, (680, -1560))
+        return raw_h, corridor
+
+    if lf == "COAST_ISLAND":
+        r = _radial()
+        island = _smooth_map(r, 0.18, 0.96, 1.0, 0.0, (640, -1260))
+        base = _madd(island, 0.66, 0.04, loc=(820, -1260))
+        noise_amp = _math("MULTIPLY", _madd(island, 0.65, 0.35, loc=(820, -1060)), 0.40, loc=(980, -1060))
+        raw_h = _madd(n_centered, noise_amp, base, loc=(1140, -1100))
+        corridor = _smooth_map(abs_nx, 0.06, 0.38, 1.0, 0.0, (680, -1560))
+        return raw_h, corridor
+
+    # Default: VALLEY_RIVER (meandering channel ~16-24% width + broad rolling habitable banks + enclosing ridges)
+    y_phase = _madd(ny_sock, 2.4, seed_sock, loc=(-160, -1240))
+    cx = _math("MULTIPLY", _math("SINE", y_phase, loc=(20, -1240)), 0.22, loc=(180, -1240))
+    d = _math("ABSOLUTE", _math("SUBTRACT", nx_sock, cx, loc=(340, -1240)), loc=(500, -1240))
+    chan = _smooth_map(d, 0.0, 0.34, 1.0, 0.0, (660, -1220))
+    wall = _smooth_map(d, 0.24, 1.05, 0.0, 1.0, (660, -1400))
+    carve_coeff = _madd(vd_pos, 0.16, 0.34, loc=(660, -1040))
+    carve_term = _math("MULTIPLY", carve_coeff, chan, loc=(840, -1140))
+    base = _math("SUBTRACT", _madd(wall, 0.42, 0.34, loc=(840, -1360)), carve_term, loc=(1000, -1220))
+    noise_amp = _math("MULTIPLY", _madd(chan, -0.55, 1.0, loc=(840, -940)), 0.40, loc=(1000, -940))
+    raw_h = _madd(n_centered, noise_amp, base, loc=(1160, -960))
+    corridor = _smooth_map(d, 0.08, 0.44, 1.0, 0.0, (680, -1580))
+    return raw_h, corridor
+
+
 def create_terrain_node_group(
     spec: TerrainSpec,
     material: bpy.types.Material,
@@ -21,7 +168,7 @@ def create_terrain_node_group(
     performance_tier: str = "BALANCED",
     group_name: str = "AI_Biome_Terrain_GN",
 ) -> bpy.types.NodeTree:
-    """Create terrain GN group with Viewport/Render LOD, rocky micro-relief, and ecological point attributes."""
+    """Create multi-landform terrain GN group with strict [0..height_scale] Z-normalization and ecological attributes."""
     existing = bpy.data.node_groups.get(group_name)
     if existing is not None:
         bpy.data.node_groups.remove(existing)
@@ -63,7 +210,7 @@ def create_terrain_node_group(
     group_in.location = (-1800, 0)
 
     group_out = nodes.new("NodeGroupOutput")
-    group_out.location = (2500, 260)
+    group_out.location = (2700, 260)
 
     # 1. Viewport vs Render Resolution LOD switch
     is_vp = nodes.new("GeometryNodeIsViewport")
@@ -96,7 +243,7 @@ def create_terrain_node_group(
         links.new(grid.outputs["UV Map"], get_socket(store_uv.inputs, "Value", socket_type="VECTOR"))
         geom_stream = store_uv.outputs["Geometry"]
 
-    # 3. Seeded XY coordinates for noise sampling
+    # 3. Seeded XY coordinates + normalized [-1..1] coordinates (nx, ny)
     pos = nodes.new("GeometryNodeInputPosition")
     pos.location = (-1600, -340)
 
@@ -123,22 +270,50 @@ def create_terrain_node_group(
     links.new(pos.outputs["Position"], sample_pos.inputs[0])
     links.new(seed_vec.outputs["Vector"], sample_pos.inputs[1])
 
-    # 4. Macro geological noise
+    sep_pos = nodes.new("ShaderNodeSeparateXYZ")
+    sep_pos.location = (-1140, -1240)
+    links.new(pos.outputs["Position"], sep_pos.inputs["Vector"])
+
+    half_size = nodes.new("ShaderNodeMath")
+    half_size.operation = "MULTIPLY"
+    half_size.location = (-1140, -1420)
+    half_size.inputs[1].default_value = 0.5
+    links.new(group_in.outputs["Size"], half_size.inputs[0])
+
+    safe_half = nodes.new("ShaderNodeMath")
+    safe_half.operation = "MAXIMUM"
+    safe_half.location = (-960, -1420)
+    safe_half.inputs[1].default_value = 1.0
+    links.new(half_size.outputs["Value"], safe_half.inputs[0])
+
+    nx_node = nodes.new("ShaderNodeMath")
+    nx_node.operation = "DIVIDE"
+    nx_node.location = (-740, -1200)
+    links.new(sep_pos.outputs["X"], nx_node.inputs[0])
+    links.new(safe_half.outputs["Value"], nx_node.inputs[1])
+
+    ny_node = nodes.new("ShaderNodeMath")
+    ny_node.operation = "DIVIDE"
+    ny_node.location = (-740, -1360)
+    links.new(sep_pos.outputs["Y"], ny_node.inputs[0])
+    links.new(safe_half.outputs["Value"], ny_node.inputs[1])
+
+    # 4. Macro geological noise (capped roughness prevents jagged sawtooth needle spikes)
     macro_noise = nodes.new("ShaderNodeTexNoise")
     macro_noise.location = (-660, -120)
     macro_noise.noise_dimensions = "3D"
     set_enum_safe(macro_noise, "noise_type", (spec.noise_type, "FBM"))
     if hasattr(macro_noise, "normalize"):
         macro_noise.normalize = True
-    macro_noise.inputs["Detail"].default_value = spec.macro_detail
-    macro_noise.inputs["Roughness"].default_value = spec.macro_roughness
+    macro_noise.inputs["Detail"].default_value = min(7.5, spec.macro_detail)
+    macro_noise.inputs["Roughness"].default_value = min(0.58, spec.macro_roughness)
     if "Lacunarity" in macro_noise.inputs:
-        macro_noise.inputs["Lacunarity"].default_value = spec.macro_lacunarity
+        macro_noise.inputs["Lacunarity"].default_value = min(2.25, spec.macro_lacunarity)
     macro_noise.inputs["Distortion"].default_value = spec.macro_distortion
     links.new(sample_pos.outputs["Vector"], macro_noise.inputs["Vector"])
     links.new(group_in.outputs["Macro Scale"], macro_noise.inputs["Scale"])
 
-    # 5. Secondary erosion/detail noise + 3rd high-frequency rocky micro-relief (breaks up smooth clay banks!)
+    # 5. Secondary erosion/detail noise + fine geological micro-relief
     detail_noise = nodes.new("ShaderNodeTexNoise")
     detail_noise.location = (-660, -440)
     detail_noise.noise_dimensions = "3D"
@@ -146,8 +321,8 @@ def create_terrain_node_group(
     if hasattr(detail_noise, "normalize"):
         detail_noise.normalize = True
     detail_noise.inputs["Scale"].default_value = spec.detail_scale
-    detail_noise.inputs["Detail"].default_value = 7.0
-    detail_noise.inputs["Roughness"].default_value = 0.65
+    detail_noise.inputs["Detail"].default_value = 6.0
+    detail_noise.inputs["Roughness"].default_value = 0.58
     links.new(sample_pos.outputs["Vector"], detail_noise.inputs["Vector"])
 
     micro_rock_noise = nodes.new("ShaderNodeTexNoise")
@@ -156,9 +331,9 @@ def create_terrain_node_group(
     set_enum_safe(micro_rock_noise, "noise_type", ("RIDGED_MULTIFRACTAL", "FBM"))
     if hasattr(micro_rock_noise, "normalize"):
         micro_rock_noise.normalize = True
-    micro_rock_noise.inputs["Scale"].default_value = max(0.18, spec.detail_scale * 2.8)
-    micro_rock_noise.inputs["Detail"].default_value = 8.0
-    micro_rock_noise.inputs["Roughness"].default_value = 0.68
+    micro_rock_noise.inputs["Scale"].default_value = max(0.14, spec.detail_scale * 2.2)
+    micro_rock_noise.inputs["Detail"].default_value = 6.5
+    micro_rock_noise.inputs["Roughness"].default_value = 0.56
     links.new(sample_pos.outputs["Vector"], micro_rock_noise.inputs["Vector"])
 
     detail_centered = nodes.new("ShaderNodeMath")
@@ -173,218 +348,137 @@ def create_terrain_node_group(
     links.new(detail_centered.outputs["Value"], detail_scaled.inputs[0])
     links.new(group_in.outputs["Detail Strength"], detail_scaled.inputs[1])
 
-    micro_centered = nodes.new("ShaderNodeMath")
-    micro_centered.operation = "SUBTRACT"
-    micro_centered.location = (-400, -740)
-    micro_centered.inputs[1].default_value = 0.5
-    links.new(micro_rock_noise.outputs["Fac"], micro_centered.inputs[0])
-
-    micro_scaled = nodes.new("ShaderNodeMath")
-    micro_scaled.operation = "MULTIPLY"
-    micro_scaled.location = (-200, -740)
-    micro_scaled.inputs[1].default_value = 0.065
-    links.new(micro_centered.outputs["Value"], micro_scaled.inputs[0])
-
-    detail_total = nodes.new("ShaderNodeMath")
-    detail_total.operation = "ADD"
-    detail_total.location = (-20, -540)
-    links.new(detail_scaled.outputs["Value"], detail_total.inputs[0])
-    links.new(micro_scaled.outputs["Value"], detail_total.inputs[1])
-
     combined_h = nodes.new("ShaderNodeMath")
     combined_h.operation = "ADD"
     combined_h.use_clamp = True
-    combined_h.location = (140, -180)
+    combined_h.location = (60, -240)
     links.new(macro_noise.outputs["Fac"], combined_h.inputs[0])
-    links.new(detail_total.outputs["Value"], combined_h.inputs[1])
+    links.new(detail_scaled.outputs["Value"], combined_h.inputs[1])
 
     # 6. Geological terracing
     safe_steps = nodes.new("ShaderNodeMath")
     safe_steps.operation = "MAXIMUM"
-    safe_steps.location = (-20, -760)
+    safe_steps.location = (-40, -640)
     safe_steps.inputs[1].default_value = 1.0
     links.new(group_in.outputs["Terrace Steps"], safe_steps.inputs[0])
 
     has_terrace = nodes.new("ShaderNodeMath")
     has_terrace.operation = "GREATER_THAN"
-    has_terrace.location = (-20, -940)
+    has_terrace.location = (-40, -820)
     has_terrace.inputs[1].default_value = 0.5
     links.new(group_in.outputs["Terrace Steps"], has_terrace.inputs[0])
 
     effective_terrace_fac = nodes.new("ShaderNodeMath")
     effective_terrace_fac.operation = "MULTIPLY"
     effective_terrace_fac.use_clamp = True
-    effective_terrace_fac.location = (160, -840)
+    effective_terrace_fac.location = (140, -740)
     links.new(has_terrace.outputs["Value"], effective_terrace_fac.inputs[0])
     links.new(group_in.outputs["Terrace Strength"], effective_terrace_fac.inputs[1])
 
     h_mul_steps = nodes.new("ShaderNodeMath")
     h_mul_steps.operation = "MULTIPLY"
-    h_mul_steps.location = (160, -440)
+    h_mul_steps.location = (140, -440)
     links.new(combined_h.outputs["Value"], h_mul_steps.inputs[0])
     links.new(safe_steps.outputs["Value"], h_mul_steps.inputs[1])
 
     h_floor = nodes.new("ShaderNodeMath")
     h_floor.operation = "FLOOR"
-    h_floor.location = (320, -440)
+    h_floor.location = (280, -440)
     links.new(h_mul_steps.outputs["Value"], h_floor.inputs[0])
 
     h_terraced = nodes.new("ShaderNodeMath")
     h_terraced.operation = "DIVIDE"
-    h_terraced.location = (480, -440)
+    h_terraced.location = (420, -440)
     links.new(h_floor.outputs["Value"], h_terraced.inputs[0])
     links.new(safe_steps.outputs["Value"], h_terraced.inputs[1])
 
     mix_terrace = nodes.new("ShaderNodeMix")
     mix_terrace.data_type = "FLOAT"
-    mix_terrace.location = (640, -240)
+    mix_terrace.location = (580, -240)
     links.new(effective_terrace_fac.outputs["Value"], get_socket(mix_terrace.inputs, "Factor", socket_type="VALUE"))
     links.new(combined_h.outputs["Value"], get_socket(mix_terrace.inputs, "A", socket_type="VALUE"))
     links.new(h_terraced.outputs["Value"], get_socket(mix_terrace.inputs, "B", socket_type="VALUE"))
 
-    # 7. Meandering valley/fjord channel + flanking mountain ridges + view corridor
-    sep_pos = nodes.new("ShaderNodeSeparateXYZ")
-    sep_pos.location = (-780, -1140)
-    links.new(pos.outputs["Position"], sep_pos.inputs["Vector"])
+    # 7. Multi-Biome Landform Macro Shaping (7 topologies)
+    raw_h_sock, corridor_sock = _build_landform_shaping(
+        nodes=nodes,
+        links=links,
+        landform_type=spec.landform_type,
+        nx_sock=nx_node.outputs["Value"],
+        ny_sock=ny_node.outputs["Value"],
+        terraced_noise_sock=get_socket(mix_terrace.outputs, "Result", socket_type="VALUE"),
+        valley_depth_sock=group_in.outputs["Valley Depth"],
+        seed_sock=group_in.outputs["Seed"],
+    )
 
-    y_freq = nodes.new("ShaderNodeMath")
-    y_freq.operation = "MULTIPLY"
-    y_freq.location = (-560, -1240)
-    y_freq.inputs[1].default_value = 0.032
-    links.new(sep_pos.outputs["Y"], y_freq.inputs[0])
+    # 7b. Exact Post-Shaping Z-Range Normalization via AttributeStatistic -> [0.0 .. 1.0]
+    # Guarantees water_level_ratio always behaves predictably without flooding 85% of the tile!
+    h_stat = nodes.new("GeometryNodeAttributeStatistic")
+    h_stat.data_type = "FLOAT"
+    h_stat.domain = "POINT"
+    h_stat.location = (1320, -680)
+    links.new(geom_stream, h_stat.inputs["Geometry"])
+    links.new(raw_h_sock, get_socket(h_stat.inputs, "Attribute", socket_type="VALUE"))
 
-    y_phase = nodes.new("ShaderNodeMath")
-    y_phase.operation = "ADD"
-    y_phase.location = (-380, -1240)
-    links.new(y_freq.outputs["Value"], y_phase.inputs[0])
-    links.new(group_in.outputs["Seed"], y_phase.inputs[1])
+    min_plus_eps = nodes.new("ShaderNodeMath")
+    min_plus_eps.operation = "ADD"
+    min_plus_eps.location = (1500, -820)
+    min_plus_eps.inputs[1].default_value = 0.05
+    links.new(h_stat.outputs["Min"], min_plus_eps.inputs[0])
 
-    sin_y = nodes.new("ShaderNodeMath")
-    sin_y.operation = "SINE"
-    sin_y.location = (-200, -1240)
-    links.new(y_phase.outputs["Value"], sin_y.inputs[0])
+    safe_max = nodes.new("ShaderNodeMath")
+    safe_max.operation = "MAXIMUM"
+    safe_max.location = (1660, -760)
+    links.new(h_stat.outputs["Max"], safe_max.inputs[0])
+    links.new(min_plus_eps.outputs["Value"], safe_max.inputs[1])
 
-    meander_amp = nodes.new("ShaderNodeMath")
-    meander_amp.operation = "MULTIPLY"
-    meander_amp.location = (-380, -1400)
-    meander_amp.inputs[1].default_value = 0.14
-    links.new(group_in.outputs["Size"], meander_amp.inputs[0])
+    norm_h_map = nodes.new("ShaderNodeMapRange")
+    norm_h_map.location = (1840, -680)
+    norm_h_map.clamp = True
+    norm_h_map.inputs["To Min"].default_value = 0.0
+    norm_h_map.inputs["To Max"].default_value = 1.0
+    links.new(raw_h_sock, norm_h_map.inputs["Value"])
+    links.new(h_stat.outputs["Min"], norm_h_map.inputs["From Min"])
+    links.new(safe_max.outputs["Value"], norm_h_map.inputs["From Max"])
 
-    x_center = nodes.new("ShaderNodeMath")
-    x_center.operation = "MULTIPLY"
-    x_center.location = (-20, -1300)
-    links.new(sin_y.outputs["Value"], x_center.inputs[0])
-    links.new(meander_amp.outputs["Value"], x_center.inputs[1])
+    # Gentle 2-pass blur removes jagged sawtooth needle spikes while preserving macro ridges
+    smooth_h = nodes.new("GeometryNodeBlurAttribute")
+    smooth_h.data_type = "FLOAT"
+    smooth_h.location = (2020, -680)
+    smooth_h.inputs["Iterations"].default_value = 2
+    if "Weight" in smooth_h.inputs:
+        smooth_h.inputs["Weight"].default_value = 0.75
+    links.new(norm_h_map.outputs["Result"], get_socket(smooth_h.inputs, "Value", socket_type="VALUE"))
 
-    x_diff = nodes.new("ShaderNodeMath")
-    x_diff.operation = "SUBTRACT"
-    x_diff.location = (160, -1160)
-    links.new(sep_pos.outputs["X"], x_diff.inputs[0])
-    links.new(x_center.outputs["Value"], x_diff.inputs[1])
+    # Add crisp, non-spiky rocky micro-relief back on top
+    micro_centered = nodes.new("ShaderNodeMath")
+    micro_centered.operation = "SUBTRACT"
+    micro_centered.location = (-200, -760)
+    micro_centered.inputs[1].default_value = 0.5
+    links.new(micro_rock_noise.outputs["Fac"], micro_centered.inputs[0])
 
-    x_abs = nodes.new("ShaderNodeMath")
-    x_abs.operation = "ABSOLUTE"
-    x_abs.location = (320, -1160)
-    links.new(x_diff.outputs["Value"], x_abs.inputs[0])
-
-    channel_half_w = nodes.new("ShaderNodeMath")
-    channel_half_w.operation = "MULTIPLY"
-    channel_half_w.location = (160, -1360)
-    channel_half_w.inputs[1].default_value = 0.42
-    links.new(group_in.outputs["Size"], channel_half_w.inputs[0])
-
-    dx_norm = nodes.new("ShaderNodeMath")
-    dx_norm.operation = "DIVIDE"
-    dx_norm.use_clamp = True
-    dx_norm.location = (480, -1220)
-    links.new(x_abs.outputs["Value"], dx_norm.inputs[0])
-    links.new(channel_half_w.outputs["Value"], dx_norm.inputs[1])
-
-    # View corridor mask along valley sightline (1.0 in central corridor, fading smoothly to 0.0 on flanks)
-    corridor_map = nodes.new("ShaderNodeMapRange")
-    corridor_map.location = (680, -1540)
-    corridor_map.clamp = True
-    corridor_map.interpolation_type = "SMOOTHSTEP"
-    corridor_map.inputs["From Min"].default_value = 0.08
-    corridor_map.inputs["From Max"].default_value = 0.46
-    corridor_map.inputs["To Min"].default_value = 1.0
-    corridor_map.inputs["To Max"].default_value = 0.0
-    links.new(dx_norm.outputs["Value"], corridor_map.inputs["Value"])
-
-    valley_wall = nodes.new("ShaderNodeMath")
-    valley_wall.operation = "MULTIPLY"
-    valley_wall.location = (640, -1220)
-    links.new(dx_norm.outputs["Value"], valley_wall.inputs[0])
-    links.new(dx_norm.outputs["Value"], valley_wall.inputs[1])
-
-    inv_wall = nodes.new("ShaderNodeMath")
-    inv_wall.operation = "SUBTRACT"
-    inv_wall.use_clamp = True
-    inv_wall.location = (640, -1380)
-    inv_wall.inputs[0].default_value = 1.0
-    links.new(valley_wall.outputs["Value"], inv_wall.inputs[1])
-
-    channel_sq = nodes.new("ShaderNodeMath")
-    channel_sq.operation = "MULTIPLY"
-    channel_sq.location = (800, -1380)
-    links.new(inv_wall.outputs["Value"], channel_sq.inputs[0])
-    links.new(inv_wall.outputs["Value"], channel_sq.inputs[1])
-
-    pos_vd = nodes.new("ShaderNodeMath")
-    pos_vd.operation = "MAXIMUM"
-    pos_vd.location = (480, -1000)
-    pos_vd.inputs[1].default_value = 0.0
-    links.new(group_in.outputs["Valley Depth"], pos_vd.inputs[0])
-
-    wall_lift_term = nodes.new("ShaderNodeMath")
-    wall_lift_term.operation = "MULTIPLY_ADD"
-    wall_lift_term.location = (800, -1080)
-    wall_lift_term.inputs[1].default_value = 0.55
-    wall_lift_term.inputs[2].default_value = -0.18
-    links.new(valley_wall.outputs["Value"], wall_lift_term.inputs[0])
-
-    flank_mult = nodes.new("ShaderNodeMath")
-    flank_mult.operation = "MULTIPLY_ADD"
-    flank_mult.location = (960, -1080)
-    flank_mult.inputs[2].default_value = 1.0
-    links.new(wall_lift_term.outputs["Value"], flank_mult.inputs[0])
-    links.new(pos_vd.outputs["Value"], flank_mult.inputs[1])
-
-    h_flanked = nodes.new("ShaderNodeMath")
-    h_flanked.operation = "MULTIPLY"
-    h_flanked.use_clamp = True
-    h_flanked.location = (760, -560)
-    links.new(get_socket(mix_terrace.outputs, "Result", socket_type="VALUE"), h_flanked.inputs[0])
-    links.new(flank_mult.outputs["Value"], h_flanked.inputs[1])
-
-    carve_amt = nodes.new("ShaderNodeMath")
-    carve_amt.operation = "MULTIPLY"
-    carve_amt.location = (960, -1260)
-    links.new(channel_sq.outputs["Value"], carve_amt.inputs[0])
-    links.new(group_in.outputs["Valley Depth"], carve_amt.inputs[1])
-
-    carve_scaled = nodes.new("ShaderNodeMath")
-    carve_scaled.operation = "MULTIPLY"
-    carve_scaled.location = (960, -820)
-    carve_scaled.inputs[1].default_value = 0.45
-    links.new(carve_amt.outputs["Value"], carve_scaled.inputs[0])
+    micro_scaled = nodes.new("ShaderNodeMath")
+    micro_scaled.operation = "MULTIPLY"
+    micro_scaled.location = (1840, -920)
+    micro_scaled.inputs[1].default_value = 0.028
+    links.new(micro_centered.outputs["Value"], micro_scaled.inputs[0])
 
     final_norm_h = nodes.new("ShaderNodeMath")
-    final_norm_h.operation = "SUBTRACT"
+    final_norm_h.operation = "ADD"
     final_norm_h.use_clamp = True
-    final_norm_h.location = (960, -540)
-    links.new(h_flanked.outputs["Value"], final_norm_h.inputs[0])
-    links.new(carve_scaled.outputs["Value"], final_norm_h.inputs[1])
+    final_norm_h.location = (2200, -680)
+    links.new(get_socket(smooth_h.outputs, "Value", socket_type="VALUE"), final_norm_h.inputs[0])
+    links.new(micro_scaled.outputs["Value"], final_norm_h.inputs[1])
 
-    # 8. Scale to world height and displace Z
+    # 8. Scale to exact [0 .. Height Scale] and displace Z
     world_z = nodes.new("ShaderNodeMath")
     world_z.operation = "MULTIPLY"
-    world_z.location = (1120, -240)
+    world_z.location = (2380, -440)
     links.new(final_norm_h.outputs["Value"], world_z.inputs[0])
     links.new(group_in.outputs["Height Scale"], world_z.inputs[1])
 
     offset_vec = nodes.new("ShaderNodeCombineXYZ")
-    offset_vec.location = (1120, -40)
+    offset_vec.location = (2540, -340)
     links.new(world_z.outputs["Value"], offset_vec.inputs["Z"])
 
     set_pos = nodes.new("GeometryNodeSetPosition")
@@ -406,8 +500,27 @@ def create_terrain_node_group(
         links.new(value_sock, get_socket(st.inputs, "Value", socket_type=sock_type))
         return st.outputs["Geometry"]
 
-    # 9a. biome_height_norm
-    cur_geo = _store_point_attr(cur_geo, "biome_height_norm", "FLOAT", final_norm_h.outputs["Value"], 460)
+    # 9a. Actual displaced Position.Z -> exact biome_height_norm (avoids re-evaluating 3D noise after Z displacement!)
+    post_pos = nodes.new("GeometryNodeInputPosition")
+    post_pos.location = (360, -20)
+    sep_post_pos = nodes.new("ShaderNodeSeparateXYZ")
+    sep_post_pos.location = (540, -20)
+    links.new(post_pos.outputs["Position"], sep_post_pos.inputs["Vector"])
+
+    safe_h_scale = nodes.new("ShaderNodeMath")
+    safe_h_scale.operation = "MAXIMUM"
+    safe_h_scale.location = (540, -200)
+    safe_h_scale.inputs[1].default_value = 0.5
+    links.new(group_in.outputs["Height Scale"], safe_h_scale.inputs[0])
+
+    actual_h_norm = nodes.new("ShaderNodeMath")
+    actual_h_norm.operation = "DIVIDE"
+    actual_h_norm.use_clamp = True
+    actual_h_norm.location = (740, -80)
+    links.new(sep_post_pos.outputs["Z"], actual_h_norm.inputs[0])
+    links.new(safe_h_scale.outputs["Value"], actual_h_norm.inputs[1])
+
+    cur_geo = _store_point_attr(cur_geo, "biome_height_norm", "FLOAT", actual_h_norm.outputs["Value"], 460)
 
     # 9b. biome_flatness (Normal.Z) & biome_slope_deg
     norm_in = nodes.new("GeometryNodeInputNormal")
@@ -430,12 +543,6 @@ def create_terrain_node_group(
     cur_geo = _store_point_attr(cur_geo, "biome_slope_deg", "FLOAT", slope_deg.outputs["Value"], 940)
 
     # 9c. Water signed distance & submerged boolean (evaluated on actual displaced Position.Z)
-    post_pos = nodes.new("GeometryNodeInputPosition")
-    post_pos.location = (960, -20)
-    sep_post_pos = nodes.new("ShaderNodeSeparateXYZ")
-    sep_post_pos.location = (1140, -20)
-    links.new(post_pos.outputs["Position"], sep_post_pos.inputs["Vector"])
-
     raw_water_dist = nodes.new("ShaderNodeMath")
     raw_water_dist.operation = "SUBTRACT"
     raw_water_dist.location = (1320, -60)
@@ -455,45 +562,57 @@ def create_terrain_node_group(
     is_submerged_cmp.operation = "LESS_EQUAL"
     is_submerged_cmp.location = (1680, -60)
     links.new(water_dist_out, get_socket(is_submerged_cmp.inputs, "A", socket_type="VALUE"))
-    get_socket(is_submerged_cmp.inputs, "B", socket_type="VALUE").default_value = 0.18
+    get_socket(is_submerged_cmp.inputs, "B", socket_type="VALUE").default_value = 0.16
 
     cur_geo = _store_point_attr(cur_geo, "biome_water_signed_dist", "FLOAT", water_dist_out, 1180)
     cur_geo = _store_point_attr(cur_geo, "biome_is_submerged", "BOOLEAN", is_submerged_cmp.outputs["Result"], 1420)
 
-    # 9d. Crisp biome_shoreline_mask: strictly 0.15m..0.35m band above water with noise breakup;
-    # FORCED TO 0.0 whenever Has Liquid Water is False (NONE / LAVA / ICE)!
+    # 9d. STRICT TWO-SIDED biome_shoreline_mask (-0.35m .. +0.45m band around waterline):
+    # Guaranteed 0.0 deep underwater (< -0.35m), 0.0 high dry land (> +0.45m), AND 0.0 whenever water_type != 'WATER'!
     shore_noise = nodes.new("ShaderNodeTexNoise")
-    shore_noise.location = (1320, -340)
+    shore_noise.location = (1160, -340)
     shore_noise.inputs["Scale"].default_value = 0.45
     shore_noise.inputs["Detail"].default_value = 4.0
     links.new(post_pos.outputs["Position"], shore_noise.inputs["Vector"])
 
     shore_jitter = nodes.new("ShaderNodeMath")
     shore_jitter.operation = "MULTIPLY_ADD"
-    shore_jitter.location = (1500, -340)
+    shore_jitter.location = (1340, -340)
     shore_jitter.inputs[1].default_value = 0.16
     shore_jitter.inputs[2].default_value = -0.08
     links.new(shore_noise.outputs["Fac"], shore_jitter.inputs[0])
 
     jittered_dist = nodes.new("ShaderNodeMath")
     jittered_dist.operation = "ADD"
-    jittered_dist.location = (1680, -300)
+    jittered_dist.location = (1520, -300)
     links.new(water_dist_out, jittered_dist.inputs[0])
     links.new(shore_jitter.outputs["Value"], jittered_dist.inputs[1])
 
+    # Center band at +0.05m with half-width 0.40m -> strictly covers [-0.35m .. +0.45m]
+    shore_offset = nodes.new("ShaderNodeMath")
+    shore_offset.operation = "SUBTRACT"
+    shore_offset.location = (1680, -300)
+    shore_offset.inputs[1].default_value = 0.05
+    links.new(jittered_dist.outputs["Value"], shore_offset.inputs[0])
+
+    shore_abs = nodes.new("ShaderNodeMath")
+    shore_abs.operation = "ABSOLUTE"
+    shore_abs.location = (1840, -300)
+    links.new(shore_offset.outputs["Value"], shore_abs.inputs[0])
+
     shore_band = nodes.new("ShaderNodeMapRange")
-    shore_band.location = (1860, -300)
+    shore_band.location = (2000, -300)
     shore_band.clamp = True
     shore_band.interpolation_type = "SMOOTHSTEP"
-    shore_band.inputs["From Min"].default_value = -0.10
-    shore_band.inputs["From Max"].default_value = 0.34
+    shore_band.inputs["From Min"].default_value = 0.0
+    shore_band.inputs["From Max"].default_value = 0.40
     shore_band.inputs["To Min"].default_value = 1.0
     shore_band.inputs["To Max"].default_value = 0.0
-    links.new(jittered_dist.outputs["Value"], shore_band.inputs["Value"])
+    links.new(shore_abs.outputs["Value"], shore_band.inputs["Value"])
 
     shore_sw = nodes.new("GeometryNodeSwitch")
     shore_sw.input_type = "FLOAT"
-    shore_sw.location = (2040, -300)
+    shore_sw.location = (2180, -300)
     links.new(group_in.outputs["Has Liquid Water"], shore_sw.inputs["Switch"])
     get_socket(shore_sw.inputs, "False", socket_type="VALUE").default_value = 0.0
     links.new(shore_band.outputs["Result"], get_socket(shore_sw.inputs, "True", socket_type="VALUE"))
@@ -536,16 +655,16 @@ def create_terrain_node_group(
     cur_geo = _store_point_attr(cur_geo, "biome_moisture", "FLOAT", moisture_final.outputs["Value"], 1880)
 
     # 9f. biome_view_corridor
-    cur_geo = _store_point_attr(cur_geo, "biome_view_corridor", "FLOAT", corridor_map.outputs["Result"], 2080)
+    cur_geo = _store_point_attr(cur_geo, "biome_view_corridor", "FLOAT", corridor_sock, 2080)
 
     # 10. Smooth shading + terrain material
     smooth = nodes.new("GeometryNodeSetShadeSmooth")
-    smooth.location = (2240, 260)
+    smooth.location = (2320, 260)
     smooth.inputs["Shade Smooth"].default_value = True
     links.new(cur_geo, smooth.inputs["Geometry"])
 
     set_mat = nodes.new("GeometryNodeSetMaterial")
-    set_mat.location = (2380, 260)
+    set_mat.location = (2500, 260)
     links.new(smooth.outputs["Geometry"], set_mat.inputs["Geometry"])
     links.new(group_in.outputs["Terrain Material"], set_mat.inputs["Material"])
 

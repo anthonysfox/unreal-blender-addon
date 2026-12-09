@@ -195,15 +195,15 @@ def _draw_serrated_leaf(
             vein_abs = vein_phase if vein_phase >= 0.0 else -vein_phase
             vein = max(0.0, 1.0 - vein_abs * 7.5) * (1.0 - vn * 0.85) * 0.55
 
-            # Organic base darkening near petiole (un near 0) + sunlit tip brightness
-            base_darken = 0.76 + 0.28 * min(1.0, un * 2.2)
-            blade_curve = 0.92 + 0.14 * un - 0.12 * vn
-            shade = tone * base_darken * blade_curve * (1.0 - 0.24 * midrib - 0.18 * vein)
+            # Subtle organic base shading near petiole + sunlit tip brightness with bright neutral luminance (~0.85-0.98 sRGB)
+            base_darken = 0.88 + 0.14 * min(1.0, un * 2.2)
+            blade_curve = 0.94 + 0.08 * un - 0.06 * vn
+            shade = tone * base_darken * blade_curve * (1.0 - 0.16 * midrib - 0.12 * vein)
 
-            base_c = shade * 246.0
-            r = int(min(255.0, max(55.0, base_c * tr)))
-            g = int(min(255.0, max(55.0, base_c * tg)))
-            b = int(min(255.0, max(48.0, base_c * tb)))
+            base_c = shade * 252.0
+            r = int(min(255.0, max(165.0, base_c * tr)))
+            g = int(min(255.0, max(165.0, base_c * tg)))
+            b = int(min(255.0, max(158.0, base_c * tb)))
 
             # Paired roughness/bump: waxy glossy blade (rough ~95-120), rougher matte veins (rough ~195-225)
             r_val = int(min(245.0, max(75.0, 108.0 + 95.0 * midrib + 70.0 * vein + 25.0 * vn)))
@@ -233,23 +233,23 @@ def _generate_broadleaf_sprig(size: int = 768) -> tuple[bytearray, bytearray]:
     rough_buf = bytearray([140] * (size * size))
     cx = size * 0.5
 
-    # Woody central twig + short lateral petioles
-    _draw_line(buf, rough_buf, size, size, cx, size * 0.96, cx, size * 0.16, thickness=size * 0.0085, color=(92, 66, 48), rough_val=225)
+    # Neutral-warm woody central twig + short lateral petioles (avoids dark muddy patches at UV center)
+    _draw_line(buf, rough_buf, size, size, cx, size * 0.96, cx, size * 0.16, thickness=size * 0.0075, color=(158, 140, 122), rough_val=225)
 
-    # 11 overlapping serrated leaves with subtle natural per-leaf tonal/warmth variation
+    # 11 overlapping serrated leaves with bright neutral luminance & subtle per-leaf warmth variation
     leaves = [
         # (x_frac, y_frac, angle_rad, len_frac, wid_frac, tone, tint_shift)
-        (0.50, 0.87, -math.pi * 0.82, 0.28, 0.20, 0.84, (1.03, 0.98, 0.92)),
-        (0.50, 0.85, -math.pi * 0.18, 0.29, 0.21, 0.88, (0.98, 1.02, 0.95)),
-        (0.50, 0.72, -math.pi * 0.77, 0.35, 0.25, 0.94, (1.05, 0.99, 0.91)),
-        (0.50, 0.70, -math.pi * 0.23, 0.35, 0.24, 0.90, (0.97, 1.01, 0.96)),
-        (0.50, 0.56, -math.pi * 0.74, 0.36, 0.25, 0.98, (1.04, 1.00, 0.92)),
-        (0.50, 0.54, -math.pi * 0.26, 0.35, 0.24, 0.92, (1.00, 1.02, 0.95)),
-        (0.50, 0.40, -math.pi * 0.69, 0.32, 0.22, 1.01, (1.05, 0.98, 0.90)),
-        (0.50, 0.39, -math.pi * 0.31, 0.31, 0.22, 0.96, (0.99, 1.03, 0.94)),
-        (0.50, 0.28, -math.pi * 0.60, 0.26, 0.19, 1.02, (1.04, 1.01, 0.93)),
-        (0.50, 0.27, -math.pi * 0.40, 0.26, 0.19, 0.99, (1.01, 1.02, 0.95)),
-        (0.50, 0.22, -math.pi * 0.50, 0.24, 0.18, 1.05, (1.06, 1.00, 0.92)),
+        (0.50, 0.87, -math.pi * 0.82, 0.28, 0.20, 0.92, (1.03, 0.99, 0.95)),
+        (0.50, 0.85, -math.pi * 0.18, 0.29, 0.21, 0.95, (0.98, 1.02, 0.97)),
+        (0.50, 0.72, -math.pi * 0.77, 0.35, 0.25, 0.98, (1.04, 1.00, 0.94)),
+        (0.50, 0.70, -math.pi * 0.23, 0.35, 0.24, 0.95, (0.98, 1.01, 0.98)),
+        (0.50, 0.56, -math.pi * 0.74, 0.36, 0.25, 1.00, (1.03, 1.00, 0.95)),
+        (0.50, 0.54, -math.pi * 0.26, 0.35, 0.24, 0.96, (1.00, 1.02, 0.97)),
+        (0.50, 0.40, -math.pi * 0.69, 0.32, 0.22, 1.02, (1.04, 0.99, 0.94)),
+        (0.50, 0.39, -math.pi * 0.31, 0.31, 0.22, 0.99, (0.99, 1.02, 0.96)),
+        (0.50, 0.28, -math.pi * 0.60, 0.26, 0.19, 1.03, (1.03, 1.01, 0.95)),
+        (0.50, 0.27, -math.pi * 0.40, 0.26, 0.19, 1.01, (1.00, 1.02, 0.97)),
+        (0.50, 0.22, -math.pi * 0.50, 0.24, 0.18, 1.05, (1.04, 1.00, 0.95)),
     ]
     for xf, yf, ang, lf, wf, tone, tint in leaves:
         _draw_serrated_leaf(
@@ -285,7 +285,7 @@ def _generate_conifer_sprig(size: int = 768) -> tuple[bytearray, bytearray]:
         (cx, size * 0.33, size * 0.67, size * 0.11, 0.0045),
     ]
     for x0, y0, x1, y1, th in shoots:
-        _draw_line(buf, rough_buf, size, size, x0, y0, x1, y1, thickness=size * th, color=(86, 62, 44), rough_val=230)
+        _draw_line(buf, rough_buf, size, size, x0, y0, x1, y1, thickness=size * th, color=(150, 134, 116), rough_val=230)
         ang_shoot = math.atan2(y1 - y0, x1 - x0)
         steps = 34
         for i in range(2, steps):
@@ -297,7 +297,7 @@ def _generate_conifer_sprig(size: int = 768) -> tuple[bytearray, bytearray]:
                 n_ang = ang_shoot + side * (0.58 + 0.14 * math.sin(i * 1.9))
                 nx = px + math.cos(n_ang) * needle_len
                 ny = py + math.sin(n_ang) * needle_len
-                shade = max(145, min(248, int(188 + 48 * t + 16 * math.sin(i * 2.7))))
+                shade = max(202, min(252, int(214 + 30 * t + 10 * math.sin(i * 2.7))))
                 _draw_line(
                     buf,
                     rough_buf,
@@ -319,7 +319,7 @@ def _generate_fern_frond(size: int = 768) -> tuple[bytearray, bytearray]:
     buf = bytearray(size * size * 4)
     rough_buf = bytearray([145] * (size * size))
     cx = size * 0.5
-    _draw_line(buf, rough_buf, size, size, cx, size * 0.96, cx, size * 0.07, thickness=size * 0.007, color=(122, 136, 98), rough_val=200)
+    _draw_line(buf, rough_buf, size, size, cx, size * 0.96, cx, size * 0.07, thickness=size * 0.0065, color=(188, 198, 174), rough_val=200)
     pairs = 17
     for i in range(pairs):
         t = i / max(1, pairs - 1)
@@ -327,7 +327,7 @@ def _generate_fern_frond(size: int = 768) -> tuple[bytearray, bytearray]:
         env = math.sin(math.pi * (0.10 + 0.86 * t))
         pinna_len = max(size * 0.055, size * 0.37 * env)
         pinna_w = max(size * 0.028, size * 0.082 * (1.0 - t * 0.35))
-        tone = 0.86 + 0.18 * t
+        tone = 0.94 + 0.10 * t
         _draw_serrated_leaf(buf, rough_buf, size, size, cx, y, -math.pi * 0.85 + 0.15 * t, pinna_len, pinna_w, tone, lobed=False)
         _draw_serrated_leaf(buf, rough_buf, size, size, cx, y, -math.pi * 0.15 - 0.15 * t, pinna_len, pinna_w, tone, lobed=False)
     return buf, rough_buf
@@ -340,8 +340,8 @@ def ensure_botanical_texture_pair(kind: str, cache_root: Path | None = None) -> 
     if clean not in {"broadleaf", "conifer", "fern"}:
         clean = "broadleaf"
 
-    color_path = root / "botanical" / f"{clean}_sprig_v3.png"
-    rough_path = root / "botanical" / f"{clean}_rough_v3.png"
+    color_path = root / "botanical" / f"{clean}_sprig_v4.png"
+    rough_path = root / "botanical" / f"{clean}_rough_v4.png"
 
     if (
         color_path.is_file()

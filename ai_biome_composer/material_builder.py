@@ -734,8 +734,8 @@ def _make_prop_shader(
         links.new(sun_grad.outputs["Result"], get_socket(leaf_mix_fac.inputs, "A", socket_type="VALUE"))
         links.new(leaf_noise.outputs["Fac"], get_socket(leaf_mix_fac.inputs, "B", socket_type="VALUE"))
 
-        dark_leaf = tuple(max(0.015, c * (0.62 if not is_stylized else 0.58)) for c in color)
-        bright_leaf = tuple(min(1.0, c * (1.55 if not is_stylized else 1.50)) for c in color)
+        dark_leaf = tuple(max(0.02, c * (0.72 if not is_stylized else 0.65)) for c in color)
+        bright_leaf = tuple(min(1.0, c * (1.48 if not is_stylized else 1.50)) for c in color)
         get_socket(mix_col.inputs, "A", socket_type="RGBA").default_value = rgba(dark_leaf)
         get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = rgba(bright_leaf)
         links.new(get_socket(leaf_mix_fac.outputs, "Result", socket_type="VALUE"), get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
@@ -747,17 +747,16 @@ def _make_prop_shader(
             bot_rough_img = _load_image_cached(bot_rough_path, colorspace="Non-Color", pack=True)
 
             if bot_img is not None:
-                uv_attr = nodes.new("ShaderNodeAttribute")
-                uv_attr.attribute_name = "leaf_uv"
-                if hasattr(uv_attr, "attribute_type"):
-                    set_enum_safe(uv_attr, "attribute_type", ("GEOMETRY",))
-                uv_attr.location = (-560, -360)
+                # Explicit ShaderNodeUVMap("leaf_uv") evaluates cleanly on unrealized Cycles GN instances!
+                uv_map = nodes.new("ShaderNodeUVMap")
+                uv_map.uv_map = "leaf_uv"
+                uv_map.location = (-560, -360)
 
                 bot_tex = nodes.new("ShaderNodeTexImage")
                 bot_tex.image = bot_img
                 bot_tex.extension = "CLIP"
                 bot_tex.location = (-280, -340)
-                links.new(uv_attr.outputs["Vector"], bot_tex.inputs["Vector"])
+                links.new(uv_map.outputs["UV"], bot_tex.inputs["Vector"])
 
                 # Crisp binary alpha cutout (Alpha > 0.35)
                 alpha_cut = nodes.new("ShaderNodeMath")
@@ -774,7 +773,7 @@ def _make_prop_shader(
                 vein_mul.data_type = "RGBA"
                 vein_mul.blend_type = "MULTIPLY"
                 vein_mul.location = (200, 40)
-                get_socket(vein_mul.inputs, "Factor", socket_type="VALUE").default_value = 0.50
+                get_socket(vein_mul.inputs, "Factor", socket_type="VALUE").default_value = 0.34
                 links.new(get_socket(mix_col.outputs, "Result", socket_type="RGBA"), get_socket(vein_mul.inputs, "A", socket_type="RGBA"))
                 links.new(bot_tex.outputs["Color"], get_socket(vein_mul.inputs, "B", socket_type="RGBA"))
                 mix_col = vein_mul
@@ -784,7 +783,7 @@ def _make_prop_shader(
                     r_tex.image = bot_rough_img
                     r_tex.extension = "CLIP"
                     r_tex.location = (-280, -620)
-                    links.new(uv_attr.outputs["Vector"], r_tex.inputs["Vector"])
+                    links.new(uv_map.outputs["UV"], r_tex.inputs["Vector"])
 
                     leaf_rough_map = nodes.new("ShaderNodeMapRange")
                     leaf_rough_map.location = (40, -600)
@@ -1014,6 +1013,7 @@ def _make_prop_shader(
     links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
 
     # Photoreal backlit Translucent + crisp Transparent cutout shader for botanical leaf cards!
+    # Wire ALL ShaderNodeMixShader inputs strictly by index: inputs[0]=Fac, inputs[1]=Shader1, inputs[2]=Shader2
     if mode == "FOLIAGE" and foliage_alpha_cutout_sock is not None:
         translucent = nodes.new("ShaderNodeBsdfTranslucent")
         translucent.location = (660, -420)
@@ -1022,7 +1022,7 @@ def _make_prop_shader(
 
         leaf_mix = nodes.new("ShaderNodeMixShader")
         leaf_mix.location = (900, -140)
-        leaf_mix.inputs["Fac"].default_value = 0.28
+        leaf_mix.inputs[0].default_value = 0.30
         links.new(bsdf.outputs["BSDF"], leaf_mix.inputs[1])
         links.new(translucent.outputs["BSDF"], leaf_mix.inputs[2])
 
@@ -1031,7 +1031,7 @@ def _make_prop_shader(
 
         cutout_mix = nodes.new("ShaderNodeMixShader")
         cutout_mix.location = (1120, 0)
-        links.new(foliage_alpha_cutout_sock, cutout_mix.inputs["Fac"])
+        links.new(foliage_alpha_cutout_sock, cutout_mix.inputs[0])
         links.new(transp.outputs["BSDF"], cutout_mix.inputs[1])
         links.new(leaf_mix.outputs["Shader"], cutout_mix.inputs[2])
 
@@ -1043,38 +1043,204 @@ def _make_prop_shader(
     return mat
 
 
-def build_groundcover_materials(
+def build_shore_rock_material(
     terrain_mat_spec: TerrainMaterialSpec,
     style_mode: str = "PHOTOREAL",
+    downloaded_pbr: dict[str, dict[str, Path]] | None = None,
+    prefix: str = "AI_Biome_Shore",
+) -> bpy.types.Material:
+    """Create a dark wet granite/slate shoreline rock material (no smooth green oval tint)."""
+    is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
+    pbr = downloaded_pbr or {}
+    cliff_c = terrain_mat_spec.cliff_color
+    wet_granite = (
+        max(0.035, min(0.14, cliff_c[0] * 0.55 + 0.02)),
+        max(0.038, min(0.145, cliff_c[1] * 0.55 + 0.022)),
+        max(0.042, min(0.16, cliff_c[2] * 0.58 + 0.026)),
+    )
+    mat = _make_prop_shader(
+        name=f"{prefix}_WetRock",
+        color=wet_granite,
+        accent_color=wet_granite,
+        roughness=0.34 if not is_stylized else 0.55,
+        mode="ROCK",
+        is_stylized=is_stylized,
+        top_accent=False,
+        pbr_maps=pbr.get("cliff") if not is_stylized else None,
+    )
+    # Give shoreline wet granite realistic damp sheen (roughness 0.24..0.46, specular 0.50)
+    if not is_stylized and mat.node_tree:
+        for nd in mat.node_tree.nodes:
+            if nd.type == "BSDF_PRINCIPLED":
+                if "Specular IOR Level" in nd.inputs:
+                    nd.inputs["Specular IOR Level"].default_value = 0.50
+            elif nd.type == "MAP_RANGE" and abs(nd.inputs["To Min"].default_value - 0.72) < 0.02:
+                nd.inputs["To Min"].default_value = 0.24
+                nd.inputs["To Max"].default_value = 0.46
+    return mat
+
+
+def build_groundcover_materials(
+    terrain_mat_spec: TerrainMaterialSpec,
+    groundcover_style: str = "FOREST_MOSS_FERNS",
+    prop_layers: list[PropLayerSpec] | None = None,
+    style_mode: str = "PHOTOREAL",
+    downloaded_pbr: dict[str, dict[str, Path]] | None = None,
     prefix: str = "AI_Biome_GC",
 ) -> tuple[bpy.types.Material, bpy.types.Material]:
-    """Create lightweight matte/translucent grass-tuft and forest-pebble materials for Tier 4 groundcover."""
+    """Create biome-adaptive Tier 4 groundcover materials matching groundcover_style."""
     is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
+    style_key = (groundcover_style or "FOREST_MOSS_FERNS").strip().upper()
+    pbr = downloaded_pbr or {}
     low_c = terrain_mat_spec.lowland_color
-    grass_col = (
-        max(0.02, min(0.28, low_c[0] * 0.95 + 0.02)),
-        max(0.04, min(0.32, low_c[1] * 1.25 + 0.04)),
-        max(0.015, min(0.18, low_c[2] * 0.85 + 0.01)),
+
+    lush_green = (
+        max(0.025, min(0.24, low_c[0] * 0.85 + 0.02)),
+        max(0.055, min(0.32, low_c[1] * 1.28 + 0.045)),
+        max(0.015, min(0.14, low_c[2] * 0.75 + 0.01)),
     )
+
+    if style_key == "AUTUMN_LEAF_LITTER":
+        # Inherit vivid autumn foliage tone from canopy broadleaf layer if present
+        leaf_col = (0.48, 0.14, 0.025)
+        for lyr in prop_layers or []:
+            if lyr.archetype == "BROADLEAF_TREE":
+                leaf_col = lyr.secondary_color
+                break
+        primary_mat = _make_prop_shader(
+            name=f"{prefix}_AutumnLitter",
+            color=leaf_col,
+            accent_color=(0.56, 0.24, 0.03),
+            roughness=0.62,
+            mode="FOLIAGE",
+            is_stylized=is_stylized,
+            foliage_kind="broadleaf",
+        )
+        secondary_mat = _make_prop_shader(
+            name=f"{prefix}_ForestFern",
+            color=lush_green,
+            accent_color=terrain_mat_spec.midland_color,
+            roughness=0.66,
+            mode="FOLIAGE",
+            is_stylized=is_stylized,
+            foliage_kind="fern",
+        )
+        return primary_mat, secondary_mat
+
+    if style_key == "MEADOW_GRASS":
+        meadow_col = (
+            max(0.05, min(0.32, low_c[0] * 1.1 + 0.04)),
+            max(0.11, min(0.42, low_c[1] * 1.4 + 0.07)),
+            max(0.02, min(0.14, low_c[2] * 0.8 + 0.015)),
+        )
+        primary_mat = _make_prop_shader(
+            name=f"{prefix}_MeadowGrass",
+            color=meadow_col,
+            accent_color=(0.24, 0.30, 0.08),
+            roughness=0.62,
+            mode="FOLIAGE",
+            is_stylized=is_stylized,
+            foliage_kind="fern",
+        )
+        secondary_mat = _make_prop_shader(
+            name=f"{prefix}_FieldStone",
+            color=terrain_mat_spec.cliff_color,
+            accent_color=meadow_col,
+            roughness=0.86,
+            mode="ROCK",
+            is_stylized=is_stylized,
+            top_accent=False,
+            pbr_maps=pbr.get("cliff") if not is_stylized else None,
+        )
+        return primary_mat, secondary_mat
+
+    if style_key == "ARID_SCRUB_PEBBLES":
+        scrub_col = (0.24, 0.23, 0.13)
+        primary_mat = _make_prop_shader(
+            name=f"{prefix}_AridScree",
+            color=terrain_mat_spec.midland_color,
+            accent_color=terrain_mat_spec.cliff_color,
+            roughness=0.88,
+            mode="ROCK",
+            is_stylized=is_stylized,
+            top_accent=False,
+            pbr_maps=pbr.get("cliff") if not is_stylized else None,
+        )
+        secondary_mat = _make_prop_shader(
+            name=f"{prefix}_AridScrub",
+            color=scrub_col,
+            accent_color=terrain_mat_spec.lowland_color,
+            roughness=0.82,
+            mode="FOLIAGE",
+            is_stylized=is_stylized,
+            foliage_kind="fern",
+        )
+        return primary_mat, secondary_mat
+
+    if style_key == "SNOW_ICE_SHARDS":
+        primary_mat = _make_prop_shader(
+            name=f"{prefix}_IceShards",
+            color=(0.74, 0.84, 0.94),
+            accent_color=(0.88, 0.92, 0.98),
+            roughness=0.18,
+            mode="CRYSTAL",
+            is_stylized=is_stylized,
+        )
+        secondary_mat = _make_prop_shader(
+            name=f"{prefix}_FrostScree",
+            color=terrain_mat_spec.cliff_color,
+            accent_color=terrain_mat_spec.peak_color,
+            roughness=0.78,
+            mode="ROCK",
+            is_stylized=is_stylized,
+            top_accent=True,
+        )
+        return primary_mat, secondary_mat
+
+    if style_key == "VOLCANIC_RUBBLE":
+        volc_col = (0.045, 0.045, 0.05)
+        primary_mat = _make_prop_shader(
+            name=f"{prefix}_BasaltRubble",
+            color=volc_col,
+            accent_color=(0.10, 0.09, 0.09),
+            roughness=0.82,
+            mode="ROCK",
+            is_stylized=is_stylized,
+            top_accent=False,
+            pbr_maps=pbr.get("cliff") if not is_stylized else None,
+        )
+        secondary_mat = _make_prop_shader(
+            name=f"{prefix}_AshScree",
+            color=(0.08, 0.075, 0.075),
+            accent_color=volc_col,
+            roughness=0.90,
+            mode="ROCK",
+            is_stylized=is_stylized,
+            top_accent=False,
+        )
+        return primary_mat, secondary_mat
+
+    # Default: FOREST_MOSS_FERNS
     grass_mat = _make_prop_shader(
-        name=f"{prefix}_Grass",
-        color=grass_col,
+        name=f"{prefix}_ForestFern",
+        color=lush_green,
         accent_color=terrain_mat_spec.midland_color,
-        roughness=0.68,
+        roughness=0.66,
         mode="FOLIAGE",
-        is_stylized=True if is_stylized else False,
+        is_stylized=is_stylized,
         foliage_kind="fern",
     )
-    pebble_mat = _make_prop_shader(
-        name=f"{prefix}_Pebble",
+    stone_mat = _make_prop_shader(
+        name=f"{prefix}_WoodlandStone",
         color=terrain_mat_spec.cliff_color,
-        accent_color=grass_col,
-        roughness=0.84,
+        accent_color=lush_green,
+        roughness=0.86,
         mode="ROCK",
         is_stylized=is_stylized,
         top_accent=True,
+        pbr_maps=pbr.get("cliff") if not is_stylized else None,
     )
-    return grass_mat, pebble_mat
+    return grass_mat, stone_mat
 
 
 def build_surface_plane_material(
@@ -1173,52 +1339,73 @@ def build_surface_plane_material(
         links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
 
     else:
-        # Physically transmissive water: clear refractive surface + biome-tinted Volume Absorption + crisp wind ripples
+        # Physically transmissive Cycles water:
+        # - Two-scale crisp wind ripples (macro swells + fine ripples, strength 0.055-0.068)
+        # - Light Path -> Is Shadow Ray -> Transparent BSDF bypass so sunlight illuminates riverbeds & shore rocks!
+        # - Gentle low-density Volume Absorption (paired with solidified watertight water slab, never pitch black!)
         geom = nodes.new("ShaderNodeNewGeometry")
         geom.location = (-740, -180)
 
         # Macro gentle swells
-        noise.inputs["Scale"].default_value = 1.6
-        noise.inputs["Detail"].default_value = 4.0
-        noise.inputs["Roughness"].default_value = 0.45
+        noise.inputs["Scale"].default_value = 1.8
+        noise.inputs["Detail"].default_value = 4.5
+        noise.inputs["Roughness"].default_value = 0.48
         links.new(geom.outputs["Position"], noise.inputs["Vector"])
 
-        # Fine high-frequency wind ripples (scale 38) to break up sky & tree reflections crisply
+        # Fine high-frequency wind ripples to break up sky & tree reflections crisply
         fine_ripple = nodes.new("ShaderNodeTexNoise")
         fine_ripple.location = (-440, -260)
-        fine_ripple.inputs["Scale"].default_value = 38.0 if not is_stylized else 12.0
+        fine_ripple.inputs["Scale"].default_value = 32.0 if not is_stylized else 12.0
         fine_ripple.inputs["Detail"].default_value = 6.0
-        fine_ripple.inputs["Roughness"].default_value = 0.55
+        fine_ripple.inputs["Roughness"].default_value = 0.56
         links.new(geom.outputs["Position"], fine_ripple.inputs["Vector"])
 
         fine_bump = nodes.new("ShaderNodeBump")
         fine_bump.location = (-40, -260)
-        fine_bump.inputs["Strength"].default_value = 0.038 if not is_stylized else 0.02
-        fine_bump.inputs["Distance"].default_value = 0.03
+        fine_bump.inputs["Strength"].default_value = 0.068 if not is_stylized else 0.032
+        fine_bump.inputs["Distance"].default_value = 0.035
         links.new(fine_ripple.outputs["Fac"], fine_bump.inputs["Height"])
 
         swell_bump = nodes.new("ShaderNodeBump")
         swell_bump.location = (200, -180)
-        swell_bump.inputs["Strength"].default_value = 0.042 if not is_stylized else 0.03
-        swell_bump.inputs["Distance"].default_value = 0.06
+        swell_bump.inputs["Strength"].default_value = 0.055 if not is_stylized else 0.038
+        swell_bump.inputs["Distance"].default_value = 0.08
         links.new(noise.outputs["Fac"], swell_bump.inputs["Height"])
         links.new(fine_bump.outputs["Normal"], swell_bump.inputs["Normal"])
         links.new(swell_bump.outputs["Normal"], bsdf.inputs["Normal"])
 
         if not is_stylized:
-            # Near-white surface with Transmission=1.0 so shallow shore rocks show through!
-            bsdf.inputs["Base Color"].default_value = (0.94, 0.98, 0.98, 1.0)
-            bsdf.inputs["Roughness"].default_value = 0.028
+            bsdf.inputs["Base Color"].default_value = (0.95, 0.99, 0.99, 1.0)
+            bsdf.inputs["Roughness"].default_value = 0.025
             bsdf.inputs["IOR"].default_value = 1.333
             if "Transmission Weight" in bsdf.inputs:
                 bsdf.inputs["Transmission Weight"].default_value = 1.0
 
-            # Volume Absorption tints deeper water murky green-brown / deep fjord teal naturally!
+            # Cycles shadow-ray bypass: let direct sunlight illuminate shallow beds & submerged rocks!
+            light_path = nodes.new("ShaderNodeLightPath")
+            light_path.location = (460, 320)
+
+            water_transp = nodes.new("ShaderNodeBsdfTransparent")
+            water_transp.location = (460, -120)
+            water_transp.inputs["Color"].default_value = (0.88, 0.94, 0.95, 1.0)
+
+            shadow_mix = nodes.new("ShaderNodeMixShader")
+            shadow_mix.location = (740, 80)
+            links.new(light_path.outputs["Is Shadow Ray"], shadow_mix.inputs[0])
+            links.new(bsdf.outputs["BSDF"], shadow_mix.inputs[1])
+            links.new(water_transp.outputs["BSDF"], shadow_mix.inputs[2])
+
+            out.location = (980, 80)
+            for lnk in list(out.inputs["Surface"].links):
+                links.remove(lnk)
+            links.new(shadow_mix.outputs["Shader"], out.inputs["Surface"])
+
+            # Gentle low-density Volume Absorption on solidified water slab (crystal clear shallows -> rich biome deep)
             vol_abs = nodes.new("ShaderNodeVolumeAbsorption")
-            vol_abs.location = (460, -280)
-            abs_col = tuple(max(0.04, min(0.75, c * 1.8 + 0.08)) for c in atmo.water_color)
+            vol_abs.location = (640, -280)
+            abs_col = tuple(max(0.26, min(0.88, c * 2.2 + 0.22)) for c in atmo.water_color)
             vol_abs.inputs["Color"].default_value = rgba(abs_col)
-            vol_abs.inputs["Density"].default_value = 0.85
+            vol_abs.inputs["Density"].default_value = 0.24
             links.new(vol_abs.outputs["Volume"], out.inputs["Volume"])
         else:
             water_col = tuple(min(1.0, c * 1.45) for c in atmo.water_color)

@@ -74,6 +74,7 @@ def build_biome_in_scene(
         parent_collection=col,
         terrain_mat_spec=spec.material,
         atmosphere=spec.atmosphere,
+        groundcover_style=spec.groundcover_style,
         style_mode=active_style,
         performance_tier=performance_tier,
         downloaded_pbr=bundle.pbr,

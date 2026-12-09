@@ -72,18 +72,18 @@ def setup_world_sky(
         tint.data_type = "RGBA"
         tint.blend_type = "MULTIPLY"
         tint.location = (120, 0)
-        get_socket(tint.inputs, "Factor", socket_type="VALUE").default_value = 0.22
+        get_socket(tint.inputs, "Factor", socket_type="VALUE").default_value = 0.16
         links.new(env_tex.outputs["Color"], get_socket(tint.inputs, "A", socket_type="RGBA"))
         get_socket(tint.inputs, "B", socket_type="RGBA").default_value = rgba(atmo.sky_tint)
 
         links.new(get_socket(tint.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])
-        bg.inputs["Strength"].default_value = max(0.25, asset_cfg.hdri_strength)
+        bg.inputs["Strength"].default_value = max(0.50, asset_cfg.hdri_strength)
     else:
-        elev_t = max(0.0, min(1.0, (atmo.sun_elevation_deg - 4.0) / 36.0))
-        base_sky_scale = 0.28 * (1.0 - elev_t) + 0.14 * elev_t
+        elev_t = max(0.0, min(1.0, (atmo.sun_elevation_deg - 4.0) / 40.0))
+        base_sky_scale = 0.36 * (1.0 - elev_t) + 0.18 * elev_t
         if is_stylized:
             base_sky_scale *= 1.18
-        bg.inputs["Strength"].default_value = max(0.06, atmo.world_strength * base_sky_scale)
+        bg.inputs["Strength"].default_value = max(0.12, atmo.world_strength * base_sky_scale)
 
         sky = nodes.new("ShaderNodeTexSky")
         sky.location = (-280, 0)
@@ -94,7 +94,7 @@ def setup_world_sky(
         if hasattr(sky, "sun_size"):
             sky.sun_size = math.radians(1.2 if is_stylized else 0.65)
         if hasattr(sky, "sun_intensity"):
-            sky.sun_intensity = min(2.0, atmo.sun_intensity * 0.85)
+            sky.sun_intensity = min(2.4, max(0.35, atmo.sun_intensity))
         if hasattr(sky, "sun_elevation"):
             sky.sun_elevation = math.radians(atmo.sun_elevation_deg)
         if hasattr(sky, "sun_rotation"):
@@ -112,14 +112,14 @@ def setup_world_sky(
         tint.data_type = "RGBA"
         tint.blend_type = "MULTIPLY"
         tint.location = (20, 0)
-        get_socket(tint.inputs, "Factor", socket_type="VALUE").default_value = 0.85 if is_stylized else 0.72
+        get_socket(tint.inputs, "Factor", socket_type="VALUE").default_value = 0.65 if is_stylized else 0.45
         links.new(sky.outputs["Color"], get_socket(tint.inputs, "A", socket_type="RGBA"))
         get_socket(tint.inputs, "B", socket_type="RGBA").default_value = rgba(atmo.sky_tint)
         links.new(get_socket(tint.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])
 
     # Exposure & AgX view transform + look contrast
     try:
-        scene.view_settings.exposure = max(-2.0, min(1.8, atmo.exposure * 0.55 + (0.25 if is_stylized else 0.05)))
+        scene.view_settings.exposure = max(-2.0, min(1.8, atmo.exposure * 0.65 + (0.20 if is_stylized else 0.10)))
         set_enum_safe(scene.view_settings, "view_transform", ("AgX", "Filmic", "Standard"))
         if is_stylized:
             set_enum_safe(scene.view_settings, "look", ("AgX - Punchy", "AgX - High Contrast", "None"))
@@ -154,9 +154,9 @@ def build_fog_domain(
     obj = bpy.data.objects.new(name, mesh)
     link_object_exclusively(obj, collection)
 
-    fog_h = max(12.0, terrain_spec.height_scale * 1.45)
-    obj.scale = (terrain_spec.size * 1.08, terrain_spec.size * 1.08, fog_h)
-    obj.location = (0.0, 0.0, fog_h * 0.5 - 2.0)
+    fog_h = max(8.0, terrain_spec.height_scale * 0.92)
+    obj.scale = (terrain_spec.size * 1.06, terrain_spec.size * 1.06, fog_h)
+    obj.location = (0.0, 0.0, fog_h * 0.5 - 1.5)
     obj.display_type = "BOUNDS"
     obj.hide_select = True
 
@@ -172,8 +172,8 @@ def build_fog_domain(
     vol = nodes.new("ShaderNodeVolumePrincipled")
     vol.location = (360, 0)
     vol.inputs["Color"].default_value = rgba(atmo.fog_color)
-    # Forward-scattering anisotropy (0.65-0.75) for natural volumetric sun shafts!
-    vol.inputs["Anisotropy"].default_value = max(0.65, min(0.78, atmo.fog_anisotropy))
+    # Forward-scattering anisotropy (0.65-0.75) for natural sunbeams
+    vol.inputs["Anisotropy"].default_value = max(0.65, min(0.75, atmo.fog_anisotropy))
     links.new(vol.outputs["Volume"], out.inputs["Volume"])
 
     tex_coord = nodes.new("ShaderNodeTexCoord")
@@ -183,14 +183,14 @@ def build_fog_domain(
     sep.location = (-400, 120)
     links.new(tex_coord.outputs["Generated"], sep.inputs["Vector"])
 
-    # Height falloff: subtle valley-hugging atmospheric depth (avoid whiteout across 120m+ distances!)
-    effective_fog = min(0.0055, max(0.0005, atmo.fog_density * 0.28))
+    # Strictly height-clamped valley mist (<= 0.0025 density) fading cleanly to 0.0 well below the upper sky!
+    effective_fog = min(0.0025, max(0.0003, atmo.fog_density * 0.22))
     height_falloff = nodes.new("ShaderNodeMapRange")
     height_falloff.location = (-160, 140)
     height_falloff.clamp = True
     height_falloff.interpolation_type = "SMOOTHSTEP"
     height_falloff.inputs["From Min"].default_value = 0.0
-    height_falloff.inputs["From Max"].default_value = max(0.15, min(0.55, atmo.fog_height_falloff * 0.65))
+    height_falloff.inputs["From Max"].default_value = max(0.16, min(0.45, atmo.fog_height_falloff * 0.52))
     height_falloff.inputs["To Min"].default_value = effective_fog
     height_falloff.inputs["To Max"].default_value = 0.0
     links.new(sep.outputs["Z"], height_falloff.inputs["Value"])
@@ -288,13 +288,13 @@ def build_cloud_gobo(
 
     cloud_noise = nodes.new("ShaderNodeTexNoise")
     cloud_noise.location = (-320, 0)
-    cloud_noise.inputs["Scale"].default_value = 3.8
+    cloud_noise.inputs["Scale"].default_value = 2.8
     cloud_noise.inputs["Detail"].default_value = 5.0
     cloud_noise.inputs["Roughness"].default_value = 0.55
     links.new(tex_coord.outputs["Generated"], cloud_noise.inputs["Vector"])
 
-    # Coverage maps noise into soft cloud shadow density (never 100% pitch black)
-    threshold = max(0.12, min(0.85, 1.0 - atmo.cloud_gobo_coverage))
+    # Coverage maps noise into soft dappled cloud shadows (open bright sunlit gaps; wired strictly by index!)
+    threshold = max(0.18, min(0.84, 1.0 - atmo.cloud_gobo_coverage))
     cloud_mask = nodes.new("ShaderNodeMapRange")
     cloud_mask.location = (-60, 0)
     cloud_mask.clamp = True
@@ -302,9 +302,9 @@ def build_cloud_gobo(
     cloud_mask.inputs["From Min"].default_value = max(0.05, threshold - 0.14)
     cloud_mask.inputs["From Max"].default_value = min(0.95, threshold + 0.14)
     cloud_mask.inputs["To Min"].default_value = 0.0
-    cloud_mask.inputs["To Max"].default_value = 0.72
+    cloud_mask.inputs["To Max"].default_value = 0.58
     links.new(cloud_noise.outputs["Fac"], cloud_mask.inputs["Value"])
-    links.new(cloud_mask.outputs["Result"], mix_sh.inputs["Fac"])
+    links.new(cloud_mask.outputs["Result"], mix_sh.inputs[0])
 
     obj.data.materials.clear()
     obj.data.materials.append(mat)
@@ -318,7 +318,7 @@ def build_water_plane(
     style_mode: str = "PHOTOREAL",
     name: str = "AI_Biome_Surface_Plane",
 ) -> bpy.types.Object | None:
-    """Create an optional water, lava, or ice plane at the biome's water_level_ratio."""
+    """Create a closed watertight water slab (for physically clean Cycles Volume Absorption) or lava/ice surface."""
     existing = bpy.data.objects.get(name)
     if existing is not None:
         bpy.data.objects.remove(existing, do_unlink=True)
@@ -326,15 +326,30 @@ def build_water_plane(
     if atmo.water_type == "NONE":
         return None
 
+    water_z = terrain_spec.height_scale * atmo.water_level_ratio
+    half_xy = terrain_spec.size * 0.495
+
     bm = bmesh.new()
-    bmesh.ops.create_grid(bm, x_segments=4, y_segments=4, size=terrain_spec.size * 0.495)
+    if atmo.water_type == "WATER":
+        # Closed manifold watertight slab so Cycles Volume Absorption exits cleanly and never turns pitch black!
+        slab_depth = max(4.0, water_z + 2.5)
+        bmesh.ops.create_cube(bm, size=1.0)
+        for v in bm.verts:
+            v.co.x *= half_xy * 2.0
+            v.co.y *= half_xy * 2.0
+            # Top face sits cleanly at local Z = 0.0; bottom sits below terrain floor at Z = -slab_depth
+            v.co.z = 0.0 if v.co.z > 0.0 else -slab_depth
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    else:
+        bmesh.ops.create_grid(bm, x_segments=4, y_segments=4, size=half_xy)
+
     mesh = bpy.data.meshes.new(f"{name}_Mesh")
     bm.to_mesh(mesh)
     bm.free()
 
     obj = bpy.data.objects.new(name, mesh)
     link_object_exclusively(obj, collection)
-    obj.location = (0.0, 0.0, terrain_spec.height_scale * atmo.water_level_ratio)
+    obj.location = (0.0, 0.0, water_z)
 
     mat = build_surface_plane_material(atmo, style_mode=style_mode, name=f"{name}_Mat")
     obj.data.materials.clear()
@@ -348,7 +363,7 @@ def build_key_sun_light(
     enabled: bool = True,
     name: str = "AI_Biome_Key_Sun",
 ) -> bpy.types.Object | None:
-    """Add a warm low raking key SUN lamp cross/backlit relative to the valley camera for translucent foliage & god-rays."""
+    """Add a schema-driven directional SUN lamp matching AtmosphereSpec elevation, azimuth, and intensity."""
     existing = bpy.data.objects.get(name)
     if existing is not None:
         bpy.data.objects.remove(existing, do_unlink=True)
@@ -357,26 +372,27 @@ def build_key_sun_light(
         return None
 
     light_data = bpy.data.lights.new(name=f"{name}_Data", type="SUN")
-    # Clamp raking golden-hour/morning key sun nicely into cinematic 14..26 deg unless explicitly high noon
-    raking_elev = max(12.0, min(26.0, atmo.sun_elevation_deg)) if atmo.sun_elevation_deg < 32.0 else atmo.sun_elevation_deg
-    elev_t = max(0.0, min(1.0, (raking_elev - 10.0) / 30.0))
+    # Physically derive sun color smoothly from AtmosphereSpec sun elevation (no hardcoded golden override)
+    sun_elev = max(2.0, min(85.0, float(atmo.sun_elevation_deg)))
+    elev_t = max(0.0, min(1.0, (sun_elev - 4.0) / 32.0))
+    phys_r = 1.0
+    phys_g = 0.72 + 0.26 * elev_t
+    phys_b = 0.46 + 0.52 * elev_t
+    # Gently blend with AtmosphereSpec sky_tint so moody/stylized/overcast prompts render faithfully
+    tint_r, tint_g, tint_b = atmo.sky_tint
     light_data.color = (
-        1.0,
-        0.78 + 0.18 * elev_t,
-        0.52 + 0.42 * elev_t,
+        max(0.2, min(1.0, phys_r * (0.75 + 0.25 * tint_r))),
+        max(0.2, min(1.0, phys_g * (0.75 + 0.25 * tint_g))),
+        max(0.2, min(1.0, phys_b * (0.75 + 0.25 * tint_b))),
     )
-    light_data.energy = max(1.6, min(4.8, atmo.sun_intensity * 3.0))
-    light_data.angle = math.radians(1.8)
+    light_data.energy = max(2.4, min(7.5, atmo.sun_intensity * 4.2))
+    light_data.angle = math.radians(1.6)
 
-    # Prefer cross/backlit azimuth (120..150 deg relative to +Y camera) if AI gives flat front-lighting
-    rot_deg = atmo.sun_rotation_deg % 360.0
-    if rot_deg < 35.0 or rot_deg > 325.0:
-        rot_deg = 135.0
-
+    rot_deg = float(atmo.sun_rotation_deg) % 360.0
     obj = bpy.data.objects.new(name, light_data)
     link_object_exclusively(obj, collection)
     obj.location = (0.0, 0.0, 40.0)
-    tilt_from_zenith = math.radians(max(5.0, 90.0 - raking_elev))
+    tilt_from_zenith = math.radians(max(5.0, 90.0 - sun_elev))
     obj.rotation_euler = (tilt_from_zenith, 0.0, math.radians(rot_deg))
     return obj
 
@@ -457,11 +473,36 @@ def setup_hero_camera(
     bpy.context.view_layer.update()
     depsgraph = bpy.context.evaluated_depsgraph_get()
 
-    # Position on the scenic valley bank looking right down the cleared biome_view_corridor
+    # Position on a scenic dry foreground bank looking down biome_view_corridor according to landform_type
+    lf = (getattr(terrain_spec, "landform_type", "VALLEY_RIVER") or "VALLEY_RIVER").strip().upper()
+    half_s = terrain_spec.size * 0.5
     cam_y = -terrain_spec.size * 0.34
-    valley_x = math.sin(cam_y * 0.032 + float(terrain_spec.seed)) * (terrain_spec.size * 0.14)
-    cam_x = valley_x + terrain_spec.size * 0.035
-    ground_z = terrain_spec.height_scale * 0.24
+    ny_cam = cam_y / max(1.0, half_s)
+
+    if lf in {"VALLEY_RIVER", "CANYON_PLATEAU"}:
+        freq = 2.2 if lf == "CANYON_PLATEAU" else 2.4
+        amp = 0.20 if lf == "CANYON_PLATEAU" else 0.22
+        valley_x = math.sin(ny_cam * freq + float(terrain_spec.seed)) * (amp * half_s)
+        cam_x = valley_x + terrain_spec.size * 0.08
+        target_y = terrain_spec.size * 0.18
+        ny_tgt = target_y / max(1.0, half_s)
+        target_x = math.sin(ny_tgt * freq + float(terrain_spec.seed)) * (amp * half_s * 0.85)
+    elif lf == "BASIN_POND":
+        cam_x = terrain_spec.size * 0.06
+        cam_y = -terrain_spec.size * 0.36
+        target_x = 0.0
+        target_y = terrain_spec.size * 0.14
+    elif lf == "CRATER_CALDERA":
+        cam_x = terrain_spec.size * 0.05
+        cam_y = -terrain_spec.size * 0.38
+        target_x = 0.0
+        target_y = terrain_spec.size * 0.12
+    else:
+        cam_x = terrain_spec.size * 0.04
+        target_x = 0.0
+        target_y = terrain_spec.size * 0.20
+
+    ground_z = terrain_spec.height_scale * 0.30
 
     hit, hit_loc, _, _, _, _ = scene.ray_cast(
         depsgraph,
@@ -478,9 +519,7 @@ def setup_hero_camera(
 
     cam_z = max(ground_z + 2.2, min_surface_z)
     cam_pos = Vector((cam_x, cam_y, cam_z))
-    target_y = terrain_spec.size * 0.18
-    target_x = math.sin(target_y * 0.032 + float(terrain_spec.seed)) * (terrain_spec.size * 0.11)
-    target_z = max(cam_z + 0.6, terrain_spec.height_scale * 0.30)
+    target_z = max(cam_z + 0.5, terrain_spec.height_scale * 0.34)
     target = Vector((target_x, target_y, target_z))
 
     cam_obj.location = cam_pos

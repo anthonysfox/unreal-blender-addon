@@ -32,19 +32,33 @@ RECOMMENDED_MODELS = (
 )
 
 BIOME_SYSTEM_PROMPT = """You are a senior 3D environment artist and lighting director for Blender 5.0.
-Given a user's environment description (and optional reference image), design a cohesive, realistic, cinematically lit procedural biome.
+Given a user's environment description (and optional reference image), design a cohesive, photorealistic, cinematically lit procedural biome faithfully matching the user's exact request.
 
 Guidelines:
-- Choose physically believable linear sRGB albedo colors (natural terrain surfaces are typically 0.04 to 0.55; snow/bright sand up to 0.85; avoid neon unless explicitly requested).
-- Match terrain noise_type to geology:
+- Select the exact macro terrain `landform_type` that matches the prompt:
+  * VALLEY_RIVER: meandering river valley or fjord flanked by forested hills/mountains
+  * BASIN_POND: tranquil pond, lake, tarn, or oasis basin surrounded by dry rolling banks & ridges
+  * CANYON_PLATEAU: steep-walled canyon, gorge, or terraced desert mesa plateau
+  * CRATER_CALDERA: circular volcanic crater rim overlooking a sunken caldera or lava pool
+  * RIDGE_PEAKS: dramatic alpine mountain passes and towering jagged ridges
+  * ROLLING_PLAINS: open meadows, rolling hills, savannas, or wind-sculpted sand dunes
+  * COAST_ISLAND: rocky island headland or coastal cliffs rising out of surrounding water
+- Select the exact Tier 4 `groundcover_style` matching the biome floor:
+  * FOREST_MOSS_FERNS, MEADOW_GRASS, AUTUMN_LEAF_LITTER, ARID_SCRUB_PEBBLES, SNOW_ICE_SHARDS, VOLCANIC_RUBBLE, or NONE.
+- Set `water_type` and `water_level_ratio` accurately:
+  * Use `water_level_ratio` between 0.15 and 0.30 for ponds, rivers, lakes, fjords, and calderas (keeps 70-85% dry habitable banks around the water).
+  * Use `water_type: "NONE"` and `water_level_ratio: 0.0` for dry deserts, arid mesas, dry alpine passes, or waterless scenes.
+- Choose physically believable linear sRGB albedo colors matching the requested biome & season:
+  * Natural ground/rock surfaces are typically 0.04 to 0.55; snow/bright sand up to 0.85.
+  * Foliage `secondary_color` MUST be vivid and faithful to the requested season/species (e.g. peak autumn crimson [0.58, 0.04, 0.02] or fiery amber [0.72, 0.24, 0.02], lush summer emerald [0.06, 0.28, 0.04], conifer deep pine [0.04, 0.14, 0.05], cherry blossom pink [0.78, 0.34, 0.44]).
+- Match terrain `noise_type` to geology:
   * RIDGED_MULTIFRACTAL: alpine mountains, jagged canyons, dramatic ridges
   * FBM: rolling hills, sand dunes, meadows, gentle coastlines
   * HYBRID_MULTIFRACTAL: volcanic calderas, rocky highlands, craggy cliffs
   * HETERO_TERRAIN: eroded valleys, mesas, badlands
 - Use terrace_steps (5-12) and terrace_strength (0.3-0.7) for canyons, mesas, basalt strata, and sedimentary cliffs; keep terrace_steps=0 for smooth alpine/dune/rolling biomes.
-- Use valley_depth (0.35-0.65) when a lake, river, canyon, or caldera should sit lower in the middle of the scene, and low/negative (-0.25..0.15) for central peaks or dunes.
-- Choose 1 to 3 complementary prop layers whose height ranges and max slopes make ecological/geological sense (e.g. trees above water_level_ratio and below snow line on gentle slopes; rocks/spires on steeper slopes).
-- Design dramatic environment lighting: prefer grazing/cross-light sun_elevation_deg (5-25 deg) for cinematic terrain relief unless noon/overcast is explicitly requested. Enable subtle valley volumetric fog and cloud gobos when atmospheric depth fits the mood.
+- Choose 1 to 3 complementary prop layers whose height ranges and max slopes make ecological/geological sense (e.g. ruins/pillars on gentle dry banks, trees above water_level_ratio and below snow line, rocks/spires on steeper slopes).
+- Match lighting & atmosphere faithfully to the user prompt (morning, noon, sunset, overcast, night/twilight, desert sun, alpine clarity, misty valley) — never force golden hour if the user asks for bright noon, moody twilight, or overcast skies. Keep volumetric fog subtle (0.004-0.014) so sky gradients remain visible.
 - Return ONLY valid JSON matching the required schema."""
 
 RELIGHT_SYSTEM_PROMPT = """You are a senior 3D lighting director and lookdev artist for Blender 5.0.
@@ -378,11 +392,12 @@ def generate_biome_spec(
         )
     else:
         user_prompt += (
-            "\nArt Direction: PHOTOREAL (grounded natural PBR albedos: evergreen foliage 0.03..0.14, "
-            "autumn/blossom foliage rich saturated natural tones like crimson [0.48, 0.04, 0.02] or amber [0.64, 0.22, 0.02] "
-            "when requested, rock/cliffs 0.05..0.18, mossy soil 0.04..0.16, snow 0.72..0.85; "
+            "\nArt Direction: PHOTOREAL (pick the exact landform_type and groundcover_style fitting the prompt; "
+            "grounded natural PBR ground albedos 0.04..0.24, rock/cliffs 0.05..0.18, snow/sand 0.65..0.85; "
+            "vivid seasonal foliage secondary_color such as autumn crimson [0.58, 0.04, 0.02], amber [0.72, 0.24, 0.02], "
+            "summer emerald [0.06, 0.28, 0.04], or conifer pine [0.04, 0.14, 0.05]; "
             "realistic forest density 0.03..0.065 with min_distance 3.5..5.5 for trees; "
-            "subtle valley mist density 0.004..0.012; realistic water_level_ratio 0.14..0.24)."
+            "subtle valley mist density 0.004..0.012; water_level_ratio 0.16..0.28 for ponds/rivers or 0.0 when dry)."
         )
     if terrain_size_hint is not None:
         user_prompt += f"\nPreferred terrain size: ~{terrain_size_hint:.0f} meters."
