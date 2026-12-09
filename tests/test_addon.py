@@ -457,9 +457,9 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertIn('canopy_normal', mat_src)
         self.assertIn('uv_map_name="bark_uv"', mat_src)
         self.assertIn('dual_scale=True', mat_src)
-        # Verify foliage hue_map To Min >= 0.48 (prevents autumn red wrapping into hot pink/magenta!)
-        self.assertIn('hue_map.inputs["To Min"].default_value = 0.490 if mode == "FOLIAGE"', mat_src)
-        self.assertIn('hue_map.inputs["To Max"].default_value = 0.545 if mode == "FOLIAGE"', mat_src)
+        # Verify red-dominant autumn foliage keeps 0.490..0.545 (no magenta wrap) while other foliage stays symmetric 0.478..0.522
+        self.assertIn('hue_lo = 0.490 if is_red_foliage else (0.478 if mode == "FOLIAGE"', mat_src)
+        self.assertIn('hue_hi = 0.545 if is_red_foliage else (0.522 if mode == "FOLIAGE"', mat_src)
 
         # Verify water ripple scales inside build_surface_plane_material are realistic world-meter scales (< 15.0)
         tree = ast.parse(mat_src, filename="material_builder.py")
@@ -540,7 +540,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertIn("if variant_kind == 2:", prop_src)
         self.assertNotIn("r_reach = rng.uniform(1.50, 2.30)", prop_src)
         self.assertIn("knee_count = rng.randint(0, 3)", prop_src)
-        self.assertIn("eff_min_dist = max(layer.min_distance, 4.8)", prop_src)
+        self.assertIn("max(layer.min_distance, min(5.2, measured_r * avg_scale * 1.15))", prop_src)
         # Verify arching multi-segment fern fronds (3 segments / 4 vertex rows) & ankle-height groundcover (< 0.65m)
         self.assertIn("def _add_arching_frond(", prop_src)
         self.assertIn("def _build_fern_rosette_mesh(", prop_src)
@@ -1031,6 +1031,97 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
             )
         self.assertEqual(shortlist["ground_textures"][0]["id"], "desert_sand_01")
         self.assertEqual(shortlist["models"][0]["id"], "red_sandstone_rock_01")
+
+    def test_deep_biome_agnostic_weathering_routing_night_hdri_and_camera(self):
+        # 1. Execute get_biome_weathering_profile() from material_builder.py via AST without bpy
+        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        mat_ast = ast.parse(mat_src, filename="material_builder.py")
+        ns: dict = {"TerrainMaterialSpec": schema.TerrainMaterialSpec, "Any": object}
+        for node in mat_ast.body:
+            if isinstance(node, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == "_VEGETATED_GROUNDCOVER_STYLES" for t in node.targets):
+                    exec(compile(ast.Module(body=[node], type_ignores=[]), "material_builder.py", "exec"), ns)
+            elif isinstance(node, ast.FunctionDef) and node.name == "get_biome_weathering_profile":
+                exec(compile(ast.Module(body=[node], type_ignores=[]), "material_builder.py", "exec"), ns)
+        get_weathering = ns["get_biome_weathering_profile"]
+
+        desert_mat = schema.TerrainMaterialSpec(
+            lowland_color=(0.56, 0.36, 0.18),
+            midland_color=(0.48, 0.28, 0.15),
+            cliff_color=(0.42, 0.22, 0.12),
+            peak_color=(0.64, 0.44, 0.24),
+        )
+        desert_w = get_weathering("ARID_SCRUB_PEBBLES", desert_mat)
+        self.assertFalse(desert_w["is_vegetated"])
+        self.assertFalse(desert_w["stone_top_accent"])
+        self.assertGreater(desert_w["ruin_accent_color"][0], desert_w["ruin_accent_color"][1], "Desert ruin weathering must be warm sand, not green moss")
+        self.assertGreaterEqual(desert_w["gully_tint"][0], desert_w["gully_tint"][1], "Desert gullies must not tint green")
+
+        snow_mat = schema.TerrainMaterialSpec(peak_color=(0.88, 0.91, 0.96), peak_roughness=0.32)
+        snow_w = get_weathering("SNOW_ICE_SHARDS", snow_mat)
+        self.assertFalse(snow_w["is_vegetated"])
+        self.assertTrue(snow_w["stone_top_accent"])
+        self.assertGreater(snow_w["ruin_accent_color"][2], 0.80, "Snow/glacier ruin weathering must be bright frost/snow")
+
+        volc_w = get_weathering("VOLCANIC_RUBBLE", schema.TerrainMaterialSpec(lowland_color=(0.05, 0.05, 0.055)))
+        self.assertFalse(volc_w["is_vegetated"])
+        self.assertFalse(volc_w["stone_top_accent"])
+
+        forest_w = get_weathering("FOREST_MOSS_FERNS", schema.TerrainMaterialSpec())
+        self.assertTrue(forest_w["is_vegetated"])
+        self.assertGreater(forest_w["ruin_accent_color"][1], forest_w["ruin_accent_color"][0])
+
+        # Verify biome-derived riverbed, glossy peak roughness preservation, and scaled horizon crest_map
+        self.assertIn("bed_dark = tuple(", mat_src)
+        self.assertIn("if spec.peak_roughness < 0.65:", mat_src)
+        self.assertIn("crest_lo = hs * max(0.95, terrain_mat_spec.peak_height_ratio * 1.85)", mat_src)
+
+        # 2. Dry-biome 3D rock routing, NONE rubble gating, and landform-matched horizon inner seam
+        prop_src = (PKG_DIR / "prop_builder.py").read_text(encoding="utf-8")
+        self.assertIn("has_liquid_water: bool = True", prop_src)
+        self.assertIn('if has_liquid_water and shore_col is not None and ("rock" in mid_low or "boulder" in mid_low):', prop_src)
+        self.assertIn('if style_key != "NONE":', prop_src)
+        terr_src = (PKG_DIR / "terrain_builder.py").read_text(encoding="utf-8")
+        self.assertIn("rim_anchor_ratios = {", terr_src)
+
+        # 3. Night HDRI mood detection in polyhaven_client (must NOT force morning/sunlit or exclude night skies!)
+        fake_hdris = {
+            "starry_desert_night": {
+                "name": "Starry Desert Night Sky",
+                "categories": ["outdoor", "night", "skies"],
+                "tags": ["night", "stars", "moon", "desert", "clear"],
+                "download_count": 30000,
+            },
+            "bright_midday_meadow": {
+                "name": "Bright Midday Meadow",
+                "categories": ["outdoor", "midday", "skies"],
+                "tags": ["midday", "noon", "sunlight", "morning"],
+                "download_count": 90000,
+            },
+        }
+        with mock.patch.object(
+            polyhaven_client,
+            "fetch_catalog",
+            side_effect=lambda asset_type, cache_root=None: fake_hdris if asset_type == "hdris" else {},
+        ):
+            night_shortlist = polyhaven_client.build_candidate_shortlist(
+                "Moonlit starry night over desert dunes and sandstone spires"
+            )
+        night_ids = [item["id"] for item in night_shortlist["hdris"]]
+        self.assertEqual(night_ids[0], "starry_desert_night")
+        self.assertNotIn("bright_midday_meadow", night_ids)
+
+        # 4. Wide/telephoto camera lens support, coastal/open-horizon vistas, and heavy storm fog/dust support
+        atmo_src = (PKG_DIR / "atmosphere_builder.py").read_text(encoding="utf-8")
+        self.assertIn("cinematic_lens = max(20.0, min(75.0, float(focal_length or 38.0)))", atmo_src)
+        self.assertIn('"Coastal Cliff Vista"', atmo_src)
+        self.assertIn('"Open Horizon Vista"', atmo_src)
+        self.assertIn("if atmo.fog_density <= 0.015:", atmo_src)
+        self.assertIn("if atmo.dust_density > 2.2:", atmo_src)
+
+        # 5. UI default prompt is no longer hardcoded to Japanese autumn pond/ruins
+        ui_src = (PKG_DIR / "ui.py").read_text(encoding="utf-8")
+        self.assertNotIn("Misty Japanese mountain valley in peak autumn", ui_src)
 
     def test_vision_critique_spec_clamping(self):
         c = schema.VisionCritiqueSpec.from_dict({
