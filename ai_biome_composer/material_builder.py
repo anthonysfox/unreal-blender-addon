@@ -67,36 +67,55 @@ def _build_box_pbr_sample(
         return None, None, None, None
 
     scale_val = 1.0 / max(0.4, float(tile_meters))
+    sample_coord_sock = pos_sock
+    if dual_scale:
+        # Subtle organic coordinate warp breaks up straight vertical/horizontal PBR box stripes on bare slopes
+        warp_noise = nodes.new("ShaderNodeTexNoise")
+        warp_noise.location = (x_base - 920, y_base - 120)
+        warp_noise.inputs["Scale"].default_value = 0.09
+        warp_noise.inputs["Detail"].default_value = 3.0
+        links.new(pos_sock, warp_noise.inputs["Vector"])
+
+        warp_mix = nodes.new("ShaderNodeMix")
+        warp_mix.data_type = "VECTOR"
+        warp_mix.location = (x_base - 720, y_base)
+        get_socket(warp_mix.inputs, "Factor", socket_type="VALUE").default_value = 0.035
+        links.new(pos_sock, get_socket(warp_mix.inputs, "A", socket_type="VECTOR"))
+        links.new(warp_noise.outputs["Color"], get_socket(warp_mix.inputs, "B", socket_type="VECTOR"))
+        sample_coord_sock = get_socket(warp_mix.outputs, "Result", socket_type="VECTOR")
+
     mapping = nodes.new("ShaderNodeMapping")
     mapping.location = (x_base - 520, y_base)
     mapping.inputs["Scale"].default_value = (scale_val, scale_val, scale_val)
-    links.new(pos_sock, mapping.inputs["Vector"])
+    links.new(sample_coord_sock, mapping.inputs["Vector"])
 
-    # Optional secondary 0.37x rotated tile scale eliminates ground repetition while preserving close-up micro-detail
+    # Secondary 0.37x rotated (~38 deg) + offset tile scale blended via smoothstepped low-freq world noise (Scale=0.045)
     mapping_b = None
     blend_fac = None
     if dual_scale:
         scale_b = scale_val * 0.37
         mapping_b = nodes.new("ShaderNodeMapping")
         mapping_b.location = (x_base - 520, y_base - 240)
+        mapping_b.inputs["Location"].default_value = (17.3, -29.1, 11.7)
+        mapping_b.inputs["Rotation"].default_value = (0.0, 0.0, 0.663)  # ~38 deg anti-stripe rotation
         mapping_b.inputs["Scale"].default_value = (scale_b, scale_b, scale_b)
-        mapping_b.inputs["Rotation"].default_value = (0.0, 0.0, 0.646)
-        links.new(pos_sock, mapping_b.inputs["Vector"])
+        links.new(sample_coord_sock, mapping_b.inputs["Vector"])
 
         tile_noise = nodes.new("ShaderNodeTexNoise")
         tile_noise.location = (x_base - 520, y_base - 480)
-        tile_noise.inputs["Scale"].default_value = 0.08
-        tile_noise.inputs["Detail"].default_value = 3.0
+        tile_noise.inputs["Scale"].default_value = 0.045
+        tile_noise.inputs["Detail"].default_value = 4.0
+        tile_noise.inputs["Roughness"].default_value = 0.55
         links.new(pos_sock, tile_noise.inputs["Vector"])
 
         tile_map = nodes.new("ShaderNodeMapRange")
         tile_map.location = (x_base - 340, y_base - 480)
         tile_map.clamp = True
         tile_map.interpolation_type = "SMOOTHSTEP"
-        tile_map.inputs["From Min"].default_value = 0.32
-        tile_map.inputs["From Max"].default_value = 0.68
+        tile_map.inputs["From Min"].default_value = 0.35
+        tile_map.inputs["From Max"].default_value = 0.65
         tile_map.inputs["To Min"].default_value = 0.0
-        tile_map.inputs["To Max"].default_value = 0.55
+        tile_map.inputs["To Max"].default_value = 1.0
         links.new(tile_noise.outputs["Fac"], tile_map.inputs["Value"])
         blend_fac = tile_map.outputs["Result"]
 
@@ -570,18 +589,48 @@ def build_terrain_material(
         links.new(albedo_sock, hsv.inputs["Color"])
         albedo_sock = hsv.outputs["Color"]
 
-    # 5. Strictly shoreline-gated wet band (ONLY when water_type == 'WATER' via biome_shoreline_mask)
+    # 5. Strictly shoreline-gated wet band + submerged riverbed silt/gravel override (ONLY when water_type == 'WATER')
     wet_mask_sock = None
     if has_liquid_water:
         wet_mask_sock = shoreline_attr.outputs["Fac"]
         wet_darken = nodes.new("ShaderNodeMix")
         wet_darken.data_type = "RGBA"
         wet_darken.blend_type = "MULTIPLY"
-        wet_darken.location = (1220, 160)
+        wet_darken.location = (1180, 160)
         links.new(wet_mask_sock, get_socket(wet_darken.inputs, "Factor", socket_type="VALUE"))
         links.new(albedo_sock, get_socket(wet_darken.inputs, "A", socket_type="RGBA"))
         get_socket(wet_darken.inputs, "B", socket_type="RGBA").default_value = (0.45, 0.43, 0.41, 1.0)
         albedo_sock = get_socket(wet_darken.outputs, "Result", socket_type="RGBA")
+
+        # Submerged riverbed silt & gravel override (0.0m down to -2.5m -> non-repeating dark organic bed, never dry tiled grass!)
+        water_dist_attr = nodes.new("ShaderNodeAttribute")
+        water_dist_attr.attribute_name = "biome_water_signed_dist"
+        water_dist_attr.location = (960, -100)
+
+        submerged_depth_map = nodes.new("ShaderNodeMapRange")
+        submerged_depth_map.location = (1160, -100)
+        submerged_depth_map.clamp = True
+        submerged_depth_map.interpolation_type = "SMOOTHSTEP"
+        submerged_depth_map.inputs["From Min"].default_value = -2.5
+        submerged_depth_map.inputs["From Max"].default_value = 0.0
+        submerged_depth_map.inputs["To Min"].default_value = 1.0
+        submerged_depth_map.inputs["To Max"].default_value = 0.0
+        links.new(water_dist_attr.outputs["Fac"], submerged_depth_map.inputs["Value"])
+
+        silt_mix = nodes.new("ShaderNodeMix")
+        silt_mix.data_type = "RGBA"
+        silt_mix.location = (1160, 420)
+        links.new(med_noise.outputs["Fac"], get_socket(silt_mix.inputs, "Factor", socket_type="VALUE"))
+        get_socket(silt_mix.inputs, "A", socket_type="RGBA").default_value = (0.036, 0.042, 0.032, 1.0)
+        get_socket(silt_mix.inputs, "B", socket_type="RGBA").default_value = (0.085, 0.078, 0.062, 1.0)
+
+        riverbed_mix = nodes.new("ShaderNodeMix")
+        riverbed_mix.data_type = "RGBA"
+        riverbed_mix.location = (1340, 220)
+        links.new(submerged_depth_map.outputs["Result"], get_socket(riverbed_mix.inputs, "Factor", socket_type="VALUE"))
+        links.new(albedo_sock, get_socket(riverbed_mix.inputs, "A", socket_type="RGBA"))
+        links.new(get_socket(silt_mix.outputs, "Result", socket_type="RGBA"), get_socket(riverbed_mix.inputs, "B", socket_type="RGBA"))
+        albedo_sock = get_socket(riverbed_mix.outputs, "Result", socket_type="RGBA")
 
     links.new(albedo_sock, bsdf.inputs["Base Color"])
 
@@ -1183,6 +1232,8 @@ def _make_prop_shader(
             bsdf.inputs["Transmission Weight"].default_value = 0.62
         if "Coat Weight" in bsdf.inputs:
             bsdf.inputs["Coat Weight"].default_value = 0.45
+        if "Dispersion" in bsdf.inputs:
+            bsdf.inputs["Dispersion"].default_value = 0.06
 
     if "Specular IOR Level" in bsdf.inputs and (specular_ior is not None or mode in {"ROCK", "RUIN", "BARK", "FOLIAGE"}):
         bsdf.inputs["Specular IOR Level"].default_value = (
@@ -1465,17 +1516,22 @@ def build_groundcover_materials(
     )
 
     if style_key == "AUTUMN_LEAF_LITTER":
-        # Inherit vivid autumn foliage tone from canopy broadleaf layer if present
-        leaf_col = (0.48, 0.14, 0.025)
+        # Inherit autumn canopy tone but mute to earthier russet/ochre (~0.65 value) so dead floor litter contrasts with sunlit trees
+        raw_leaf = (0.48, 0.14, 0.025)
         for lyr in prop_layers or []:
             if lyr.archetype == "BROADLEAF_TREE":
-                leaf_col = lyr.secondary_color
+                raw_leaf = lyr.secondary_color
                 break
+        russet = (0.24, 0.11, 0.035)
+        leaf_col = tuple(
+            max(0.02, min(0.45, (c * 0.65) * 0.68 + r * 0.32))
+            for c, r in zip(raw_leaf, russet)
+        )
         primary_mat = _make_prop_shader(
             name=f"{prefix}_AutumnLitter",
             color=leaf_col,
-            accent_color=(0.56, 0.24, 0.03),
-            roughness=0.62,
+            accent_color=(0.30, 0.14, 0.032),
+            roughness=0.72,
             mode="FOLIAGE",
             is_stylized=is_stylized,
             foliage_kind="broadleaf",
@@ -1703,17 +1759,10 @@ def build_surface_plane_material(
         links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
 
     else:
-        # Physically transmissive Cycles water:
-        # - Two-scale crisp wind ripples (macro swells + fine ripples, strength 0.055-0.068)
-        # - Light Path -> Is Shadow Ray -> Transparent BSDF bypass so sunlight illuminates riverbeds & shore rocks!
-        # - Gentle low-density Volume Absorption (paired with solidified watertight water slab, never pitch black!)
-        geom = nodes.new("ShaderNodeNewGeometry")
-        geom.location = (-740, -180)
-
         # Physically transmissive Cycles water with realistic world-meter wavelengths & directional wind stretch:
         # - Medium wind swells (Scale ~1.4) + crisp fine wind ripples (Scale ~7.2) with anisotropic XY stretch
         # - Light Path -> Is Shadow Ray -> Transparent BSDF bypass so sunlight illuminates shallow beds & submerged rocks
-        # - Gentle low-density Volume Absorption (Density ~0.16) paired with solidified watertight slab
+        # - Natural murky-depth Volume Absorption (Density ~0.26) paired with solidified watertight slab
         geom = nodes.new("ShaderNodeNewGeometry")
         geom.location = (-960, -180)
 
@@ -1786,7 +1835,7 @@ def build_surface_plane_material(
                 max(0.54, min(0.94, wc[2] * 1.9 + 0.42)),
             )
             vol_abs.inputs["Color"].default_value = rgba(abs_col)
-            vol_abs.inputs["Density"].default_value = 0.16
+            vol_abs.inputs["Density"].default_value = 0.26
             links.new(vol_abs.outputs["Volume"], out.inputs["Volume"])
         else:
             water_col = tuple(min(1.0, c * 1.45) for c in atmo.water_color)
