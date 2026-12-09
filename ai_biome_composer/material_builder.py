@@ -579,15 +579,15 @@ def build_terrain_material(
         links.new(fine_bump.outputs["Normal"], macro_bump.inputs["Normal"])
         links.new(macro_bump.outputs["Normal"], bsdf.inputs["Normal"])
 
-        # True Cycles micro-relief displacement from Poly Haven Displacement map (catches raking light on dirt/pebbles!)
+        # Micro-relief bump displacement (BUMP method keeps terrain surface synced with GN scatter so groundcover isn't buried!)
         disp_node = nodes.new("ShaderNodeDisplacement")
         disp_node.location = (1540, -680)
         disp_node.inputs["Midlevel"].default_value = 0.5
-        disp_node.inputs["Scale"].default_value = 0.14
+        disp_node.inputs["Scale"].default_value = 0.03
         links.new(get_socket(bump_gc.outputs, "Result", socket_type="VALUE"), disp_node.inputs["Height"])
         links.new(disp_node.outputs["Displacement"], out.inputs["Displacement"])
         if hasattr(mat, "displacement_method"):
-            set_enum_safe(mat, "displacement_method", ("BOTH", "BUMP"))
+            set_enum_safe(mat, "displacement_method", ("BUMP",))
     else:
         soft_bump = nodes.new("ShaderNodeBump")
         soft_bump.location = (1060, -780)
@@ -659,6 +659,8 @@ def _make_prop_shader(
     top_accent: bool = False,
     pbr_maps: dict[str, Path] | None = None,
     foliage_kind: str = "broadleaf",
+    roughness_range: tuple[float, float] | None = None,
+    specular_ior: float | None = None,
 ) -> bpy.types.Material:
     mat = bpy.data.materials.get(name) or bpy.data.materials.new(name=name)
     tree = ensure_node_tree(mat)
@@ -680,11 +682,12 @@ def _make_prop_shader(
     tex_coord = nodes.new("ShaderNodeTexCoord")
     tex_coord.location = (-980, -40)
 
-    # Real Poly Haven PBR sample for Bark / Ruin / Rock (with nor_gl normal map!)
-    pbr_col = pbr_rough = pbr_bump = pbr_nor = None
+    # Real Poly Haven BOX-projected PBR sample for Bark / Ruin / Rock.
+    # Skip tangent-space NormalMap on UV-less BOX procedural props (drive crisp Bump from Displacement + noise instead!)
+    pbr_col = pbr_rough = pbr_bump = None
     if pbr_maps and not is_stylized and mode in {"BARK", "RUIN", "ROCK"}:
         tile_m = 1.2 if mode == "BARK" else (2.0 if mode == "RUIN" else 2.6)
-        pbr_col, pbr_rough, pbr_bump, pbr_nor = _build_box_pbr_sample(
+        pbr_col, pbr_rough, pbr_bump, _ = _build_box_pbr_sample(
             nodes,
             links,
             tex_coord.outputs["Object"],
@@ -695,7 +698,7 @@ def _make_prop_shader(
             x_base=-340,
             y_base=-420,
             tint_strength=0.16,
-            use_normal_map=True,
+            use_normal_map=False,
         )
 
     mapping = nodes.new("ShaderNodeMapping")
@@ -976,19 +979,24 @@ def _make_prop_shader(
         if "Coat Weight" in bsdf.inputs:
             bsdf.inputs["Coat Weight"].default_value = 0.45
 
-    if "Specular IOR Level" in bsdf.inputs and mode in {"ROCK", "RUIN", "BARK", "FOLIAGE"}:
-        bsdf.inputs["Specular IOR Level"].default_value = 0.25 if mode != "FOLIAGE" else 0.40
+    if "Specular IOR Level" in bsdf.inputs and (specular_ior is not None or mode in {"ROCK", "RUIN", "BARK", "FOLIAGE"}):
+        bsdf.inputs["Specular IOR Level"].default_value = (
+            float(specular_ior) if specular_ior is not None else (0.25 if mode != "FOLIAGE" else 0.40)
+        )
 
-    # Roughness (botanical roughness map > real PBR roughness clamped matte on bark/rock > procedural)
+    # Roughness (botanical roughness map > explicit roughness_range / real PBR clamped matte > procedural)
+    r_lo = roughness_range[0] if roughness_range is not None else (0.72 if mode in {"BARK", "RUIN", "ROCK"} else max(0.06, roughness - 0.12))
+    r_hi = roughness_range[1] if roughness_range is not None else (0.95 if mode in {"BARK", "RUIN", "ROCK"} else min(0.96, roughness + 0.12))
+
     if foliage_rough_sock is not None:
         links.new(foliage_rough_sock, bsdf.inputs["Roughness"])
     elif pbr_rough is not None:
-        if mode in {"BARK", "RUIN", "ROCK"}:
+        if roughness_range is not None or mode in {"BARK", "RUIN", "ROCK"}:
             clamp_r = nodes.new("ShaderNodeMapRange")
             clamp_r.location = (320, -140)
             clamp_r.clamp = True
-            clamp_r.inputs["To Min"].default_value = 0.72
-            clamp_r.inputs["To Max"].default_value = 0.95
+            clamp_r.inputs["To Min"].default_value = r_lo
+            clamp_r.inputs["To Max"].default_value = r_hi
             links.new(pbr_rough, clamp_r.inputs["Value"])
             links.new(clamp_r.outputs["Result"], bsdf.inputs["Roughness"])
         else:
@@ -997,30 +1005,35 @@ def _make_prop_shader(
         rough_map = nodes.new("ShaderNodeMapRange")
         rough_map.location = (300, -140)
         rough_map.clamp = True
-        rough_map.inputs["To Min"].default_value = max(0.72 if mode in {"BARK", "RUIN", "ROCK"} else 0.06, roughness - 0.12)
-        rough_map.inputs["To Max"].default_value = min(0.96, roughness + 0.12)
+        rough_map.inputs["To Min"].default_value = r_lo
+        rough_map.inputs["To Max"].default_value = r_hi
         links.new(noise.outputs["Fac"], rough_map.inputs["Value"])
         links.new(rough_map.outputs["Result"], bsdf.inputs["Roughness"])
 
-    # Real nor_gl Normal Map chained with Displacement / Botanical Vein Bump
-    prop_nor_base = None
-    if pbr_nor is not None and not is_stylized:
-        nor_node = nodes.new("ShaderNodeNormalMap")
-        nor_node.location = (180, -480)
-        nor_node.inputs["Strength"].default_value = 0.75 if mode == "BARK" else 0.65
-        links.new(pbr_nor, nor_node.inputs["Color"])
-        prop_nor_base = nor_node.outputs["Normal"]
+    # Layered Displacement + procedural micro-noise Bump (no UV-dependent tangent NormalMap on BOX-projected props!)
+    if pbr_bump is not None and not is_stylized:
+        micro_bump = nodes.new("ShaderNodeBump")
+        micro_bump.location = (180, -440)
+        micro_bump.inputs["Strength"].default_value = 0.28
+        micro_bump.inputs["Distance"].default_value = 0.04
+        links.new(noise.outputs["Fac"], micro_bump.inputs["Height"])
 
-    bump_src = pbr_bump if pbr_bump is not None else (foliage_bump_sock if foliage_bump_sock is not None else noise.outputs["Fac"])
-    bump_strength = 0.14 if is_stylized else (0.55 if pbr_bump is not None else (0.32 if mode == "FOLIAGE" else 0.45))
-    bump = nodes.new("ShaderNodeBump")
-    bump.location = (380, -340)
-    bump.inputs["Strength"].default_value = bump_strength
-    bump.inputs["Distance"].default_value = 0.06 if mode in {"BARK", "FOLIAGE"} else 0.12
-    links.new(bump_src, bump.inputs["Height"])
-    if prop_nor_base is not None:
-        links.new(prop_nor_base, bump.inputs["Normal"])
-    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        bump = nodes.new("ShaderNodeBump")
+        bump.location = (380, -340)
+        bump.inputs["Strength"].default_value = 0.68 if mode == "BARK" else 0.60
+        bump.inputs["Distance"].default_value = 0.08 if mode == "BARK" else 0.12
+        links.new(pbr_bump, bump.inputs["Height"])
+        links.new(micro_bump.outputs["Normal"], bump.inputs["Normal"])
+        links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    else:
+        bump_src = foliage_bump_sock if foliage_bump_sock is not None else noise.outputs["Fac"]
+        bump_strength = 0.14 if is_stylized else (0.32 if mode == "FOLIAGE" else 0.50)
+        bump = nodes.new("ShaderNodeBump")
+        bump.location = (380, -340)
+        bump.inputs["Strength"].default_value = bump_strength
+        bump.inputs["Distance"].default_value = 0.06 if mode in {"BARK", "FOLIAGE"} else 0.12
+        links.new(bump_src, bump.inputs["Height"])
+        links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
 
     # Photoreal backlit Translucent + crisp Transparent cutout shader for botanical leaf cards!
     # Wire ALL ShaderNodeMixShader inputs strictly by index: inputs[0]=Fac, inputs[1]=Shader1, inputs[2]=Shader2
@@ -1059,7 +1072,7 @@ def build_shore_rock_material(
     downloaded_pbr: dict[str, dict[str, Path]] | None = None,
     prefix: str = "AI_Biome_Shore",
 ) -> bpy.types.Material:
-    """Create a dark wet granite/slate shoreline rock material (no smooth green oval tint)."""
+    """Create a dark wet granite/slate shoreline rock material via explicit roughness_range & specular_ior."""
     is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
     pbr = downloaded_pbr or {}
     cliff_c = terrain_mat_spec.cliff_color
@@ -1068,7 +1081,7 @@ def build_shore_rock_material(
         max(0.038, min(0.145, cliff_c[1] * 0.55 + 0.022)),
         max(0.042, min(0.16, cliff_c[2] * 0.58 + 0.026)),
     )
-    mat = _make_prop_shader(
+    return _make_prop_shader(
         name=f"{prefix}_WetRock",
         color=wet_granite,
         accent_color=wet_granite,
@@ -1077,17 +1090,62 @@ def build_shore_rock_material(
         is_stylized=is_stylized,
         top_accent=False,
         pbr_maps=pbr.get("cliff") if not is_stylized else None,
+        roughness_range=(0.24, 0.46) if not is_stylized else (0.45, 0.68),
+        specular_ior=0.50 if not is_stylized else 0.30,
     )
-    # Give shoreline wet granite realistic damp sheen (roughness 0.24..0.46, specular 0.50)
-    if not is_stylized and mat.node_tree:
-        for nd in mat.node_tree.nodes:
-            if nd.type == "BSDF_PRINCIPLED":
-                if "Specular IOR Level" in nd.inputs:
-                    nd.inputs["Specular IOR Level"].default_value = 0.50
-            elif nd.type == "MAP_RANGE" and abs(nd.inputs["To Min"].default_value - 0.72) < 0.02:
-                nd.inputs["To Min"].default_value = 0.24
-                nd.inputs["To Max"].default_value = 0.46
-    return mat
+
+
+def build_twig_material(
+    terrain_mat_spec: TerrainMaterialSpec,
+    style_mode: str = "PHOTOREAL",
+    downloaded_pbr: dict[str, dict[str, Path]] | None = None,
+    prefix: str = "AI_Biome_GC",
+) -> bpy.types.Material:
+    """Create a matte weathered wood/bark material for fallen twigs and woodland branches."""
+    is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
+    pbr = downloaded_pbr or {}
+    _ = terrain_mat_spec
+    return _make_prop_shader(
+        name=f"{prefix}_TwigWood",
+        color=(0.11, 0.08, 0.055),
+        accent_color=(0.06, 0.09, 0.04),
+        roughness=0.86,
+        mode="BARK",
+        is_stylized=is_stylized,
+        top_accent=False,
+        pbr_maps=pbr.get("bark") if not is_stylized else None,
+        roughness_range=(0.76, 0.94),
+        specular_ior=0.22,
+    )
+
+
+def build_dry_stone_material(
+    terrain_mat_spec: TerrainMaterialSpec,
+    style_mode: str = "PHOTOREAL",
+    downloaded_pbr: dict[str, dict[str, Path]] | None = None,
+    prefix: str = "AI_Biome_GC",
+) -> bpy.types.Material:
+    """Create a matte dry woodland stone material for trunk-collar stones and dry ground pebbles."""
+    is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
+    pbr = downloaded_pbr or {}
+    low_c = terrain_mat_spec.lowland_color
+    moss_acc = (
+        max(0.025, min(0.22, low_c[0] * 0.85 + 0.02)),
+        max(0.05, min(0.28, low_c[1] * 1.2 + 0.04)),
+        max(0.015, min(0.14, low_c[2] * 0.75 + 0.01)),
+    )
+    return _make_prop_shader(
+        name=f"{prefix}_DryWoodlandStone",
+        color=terrain_mat_spec.cliff_color,
+        accent_color=moss_acc,
+        roughness=0.86,
+        mode="ROCK",
+        is_stylized=is_stylized,
+        top_accent=True,
+        pbr_maps=pbr.get("cliff") if not is_stylized else None,
+        roughness_range=(0.76, 0.95),
+        specular_ior=0.24,
+    )
 
 
 def build_groundcover_materials(
@@ -1356,30 +1414,42 @@ def build_surface_plane_material(
         geom = nodes.new("ShaderNodeNewGeometry")
         geom.location = (-740, -180)
 
-        # Medium directional wind swells (scale 14)
-        noise.inputs["Scale"].default_value = 14.0 if not is_stylized else 4.0
+        # Physically transmissive Cycles water with realistic world-meter wavelengths & directional wind stretch:
+        # - Medium wind swells (Scale ~1.4) + crisp fine wind ripples (Scale ~7.2) with anisotropic XY stretch
+        # - Light Path -> Is Shadow Ray -> Transparent BSDF bypass so sunlight illuminates shallow beds & submerged rocks
+        # - Gentle low-density Volume Absorption (Density ~0.16) paired with solidified watertight slab
+        geom = nodes.new("ShaderNodeNewGeometry")
+        geom.location = (-960, -180)
+
+        wind_map = nodes.new("ShaderNodeMapping")
+        wind_map.location = (-720, -180)
+        wind_map.inputs["Scale"].default_value = (1.0, 2.4, 1.0)
+        links.new(geom.outputs["Position"], wind_map.inputs["Vector"])
+
+        # Medium directional wind swells (world-meter wavelength ~0.7m)
+        noise.inputs["Scale"].default_value = 1.4 if not is_stylized else 0.9
         noise.inputs["Detail"].default_value = 5.0
         noise.inputs["Roughness"].default_value = 0.50
-        links.new(geom.outputs["Position"], noise.inputs["Vector"])
+        links.new(wind_map.outputs["Vector"], noise.inputs["Vector"])
 
-        # Crisp high-frequency wind ripples (scale 76) so sunlight sparkles and tree/sky reflections break up sharply
+        # Crisp fine wind ripples (world-meter wavelength ~0.14m so reflections sparkle instead of aliasing!)
         fine_ripple = nodes.new("ShaderNodeTexNoise")
         fine_ripple.location = (-440, -260)
-        fine_ripple.inputs["Scale"].default_value = 76.0 if not is_stylized else 18.0
-        fine_ripple.inputs["Detail"].default_value = 7.0
-        fine_ripple.inputs["Roughness"].default_value = 0.58
-        links.new(geom.outputs["Position"], fine_ripple.inputs["Vector"])
+        fine_ripple.inputs["Scale"].default_value = 7.2 if not is_stylized else 3.2
+        fine_ripple.inputs["Detail"].default_value = 6.0
+        fine_ripple.inputs["Roughness"].default_value = 0.56
+        links.new(wind_map.outputs["Vector"], fine_ripple.inputs["Vector"])
 
         fine_bump = nodes.new("ShaderNodeBump")
         fine_bump.location = (-40, -260)
-        fine_bump.inputs["Strength"].default_value = 0.088 if not is_stylized else 0.036
-        fine_bump.inputs["Distance"].default_value = 0.024
+        fine_bump.inputs["Strength"].default_value = 0.065 if not is_stylized else 0.032
+        fine_bump.inputs["Distance"].default_value = 0.03
         links.new(fine_ripple.outputs["Fac"], fine_bump.inputs["Height"])
 
         swell_bump = nodes.new("ShaderNodeBump")
         swell_bump.location = (200, -180)
-        swell_bump.inputs["Strength"].default_value = 0.068 if not is_stylized else 0.042
-        swell_bump.inputs["Distance"].default_value = 0.055
+        swell_bump.inputs["Strength"].default_value = 0.055 if not is_stylized else 0.038
+        swell_bump.inputs["Distance"].default_value = 0.08
         links.new(noise.outputs["Fac"], swell_bump.inputs["Height"])
         links.new(fine_bump.outputs["Normal"], swell_bump.inputs["Normal"])
         links.new(swell_bump.outputs["Normal"], bsdf.inputs["Normal"])

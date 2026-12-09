@@ -227,9 +227,14 @@ def _draw_serrated_leaf(
                 rough_buf[g_idx] = int(r_val * af + rough_buf[g_idx] * inv)
 
 
+def _init_transparent_neutral_rgba(size: int) -> bytearray:
+    """Pre-fill transparent pixels with bright neutral RGB (225, 225, 215, 0) to prevent black bilinear edge halos."""
+    return bytearray(b"\xe1\xe1\xd7\x00" * (size * size))
+
+
 def _generate_broadleaf_sprig(size: int = 768) -> tuple[bytearray, bytearray]:
-    """Generate 768x768 serrated broadleaf twig (true 0 alpha background + paired roughness/bump)."""
-    buf = bytearray(size * size * 4)  # initialized to 0 -> guaranteed alpha=0 background
+    """Generate 768x768 serrated broadleaf twig (bright-RGB alpha=0 background + paired roughness/bump)."""
+    buf = _init_transparent_neutral_rgba(size)
     rough_buf = bytearray([140] * (size * size))
     cx = size * 0.5
 
@@ -271,7 +276,7 @@ def _generate_broadleaf_sprig(size: int = 768) -> tuple[bytearray, bytearray]:
 
 def _generate_conifer_sprig(size: int = 768) -> tuple[bytearray, bytearray]:
     """Generate 768x768 feathery pine/spruce needle branchlet with crisp needles & roughness."""
-    buf = bytearray(size * size * 4)
+    buf = _init_transparent_neutral_rgba(size)
     rough_buf = bytearray([150] * (size * size))
     cx = size * 0.5
 
@@ -316,7 +321,7 @@ def _generate_conifer_sprig(size: int = 768) -> tuple[bytearray, bytearray]:
 
 def _generate_fern_frond(size: int = 768) -> tuple[bytearray, bytearray]:
     """Generate 768x768 crisp forest fern frond with 17 pairs of pinnae & roughness map."""
-    buf = bytearray(size * size * 4)
+    buf = _init_transparent_neutral_rgba(size)
     rough_buf = bytearray([145] * (size * size))
     cx = size * 0.5
     _draw_line(buf, rough_buf, size, size, cx, size * 0.96, cx, size * 0.07, thickness=size * 0.0065, color=(188, 198, 174), rough_val=200)
@@ -340,8 +345,8 @@ def ensure_botanical_texture_pair(kind: str, cache_root: Path | None = None) -> 
     if clean not in {"broadleaf", "conifer", "fern"}:
         clean = "broadleaf"
 
-    color_path = root / "botanical" / f"{clean}_sprig_v4.png"
-    rough_path = root / "botanical" / f"{clean}_rough_v4.png"
+    color_path = root / "botanical" / f"{clean}_sprig_v5.png"
+    rough_path = root / "botanical" / f"{clean}_rough_v5.png"
 
     if (
         color_path.is_file()

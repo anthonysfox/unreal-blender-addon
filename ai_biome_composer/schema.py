@@ -34,6 +34,14 @@ GROUNDCOVER_STYLES = (
     "NONE",
 )
 
+PLACEMENT_RULES = (
+    "OPEN",
+    "SHORELINE",
+    "NEAR_PRIMARY",
+    "UNDER_CANOPY",
+    "MOIST_HOLLOWS",
+)
+
 PROP_ARCHETYPES = (
     "BOULDER",
     "ROCK_SPIRE",
@@ -212,6 +220,12 @@ class PropLayerSpec:
     name: str = "Boulders"
     archetype: str = "BOULDER"
     polyhaven_model_id: str = ""
+    scatter_order: int = 2
+    placement_rule: str = "OPEN"
+    collision_padding: float = 1.0
+    thin_view_corridor: bool = False
+    scale_with_terrain: bool = False
+    min_water_clearance: float = 0.20
     density: float = 0.035
     min_distance: float = 2.5
     min_scale: float = 0.7
@@ -235,10 +249,32 @@ class PropLayerSpec:
         max_h = _clamp(d.get("max_height_ratio"), min_h + 0.05, 1.0, max(min_h + 0.2, 0.85))
         raw_name = str(d.get("name") or f"{archetype.title()}_{idx + 1}").strip()[:40]
         raw_model_id = str(d.get("polyhaven_model_id") or "").strip()[:64]
+
+        # Backwards-compatible defaults for older .blend JSON lacking spatial/ecological scatter fields
+        if archetype in {"RUIN_PILLAR", "ROCK_SPIRE", "BOULDER", "ICE_CRYSTAL"}:
+            def_order, def_rule, def_thin, def_env, def_wclear = 1, "OPEN", False, False, 0.40
+        elif archetype in {"BROADLEAF_TREE", "CONIFER_TREE", "DEAD_TREE"}:
+            def_order, def_rule, def_thin, def_env, def_wclear = 2, "OPEN", True, True, 0.20
+        else:
+            def_order, def_rule, def_thin, def_env, def_wclear = 3, "UNDER_CANOPY", False, True, 0.18
+
+        scatter_order = _clamp_int(d.get("scatter_order"), 1, 3, def_order) if d.get("scatter_order") is not None else def_order
+        placement_rule = _choose(d.get("placement_rule"), PLACEMENT_RULES, def_rule)
+        collision_padding = _clamp(d.get("collision_padding"), 0.2, 3.0, 1.0)
+        thin_corridor = bool(d["thin_view_corridor"]) if "thin_view_corridor" in d and d["thin_view_corridor"] is not None else def_thin
+        scale_terrain = bool(d["scale_with_terrain"]) if "scale_with_terrain" in d and d["scale_with_terrain"] is not None else def_env
+        min_wclear = _clamp(d.get("min_water_clearance"), -2.0, 10.0, def_wclear) if d.get("min_water_clearance") is not None else def_wclear
+
         return cls(
             name=raw_name or f"Layer_{idx + 1}",
             archetype=archetype,
             polyhaven_model_id=raw_model_id,
+            scatter_order=scatter_order,
+            placement_rule=placement_rule,
+            collision_padding=collision_padding,
+            thin_view_corridor=thin_corridor,
+            scale_with_terrain=scale_terrain,
+            min_water_clearance=min_wclear,
             density=_clamp(d.get("density"), 0.001, 0.25, 0.035),
             min_distance=_clamp(d.get("min_distance"), 0.5, 25.0, 2.5),
             min_scale=min_scale,
@@ -524,7 +560,7 @@ def get_biome_response_schema() -> dict[str, Any]:
             },
             "props": {
                 "type": "ARRAY",
-                "description": "1 to 3 procedural scatter prop layers suited to this biome.",
+                "description": "1 to 4 procedural/scanned scatter prop layers suited to this biome.",
                 "items": {
                     "type": "OBJECT",
                     "properties": {
@@ -534,14 +570,39 @@ def get_biome_response_schema() -> dict[str, Any]:
                             "type": "STRING",
                             "description": "Exact model ID from the provided Poly Haven 3D models shortlist if a real scanned rock/fern/bush/log matches this layer; leave empty string '' for hero trees or when no shortlist model fits.",
                         },
+                        "scatter_order": {
+                            "type": "INTEGER",
+                            "description": "Ecological priority: 1=primary landmarks/ruins/boulders, 2=main canopy trees/mid-scale, 3=understory shrubs/detail.",
+                        },
+                        "placement_rule": {
+                            "type": "STRING",
+                            "enum": list(PLACEMENT_RULES),
+                            "description": "Spatial placement affinity: OPEN (dry terrain), SHORELINE (waterline band), NEAR_PRIMARY (clustered 0.8-4m around order-1 landmarks), UNDER_CANOPY (biased toward tree shade & moisture), MOIST_HOLLOWS (concave drainage gullies).",
+                        },
+                        "collision_padding": {
+                            "type": "NUMBER",
+                            "description": "Multiplier on measured prop footprint radius for downstream anti-overlap clearance (0.5-2.0; 1.0 default).",
+                        },
+                        "thin_view_corridor": {
+                            "type": "BOOLEAN",
+                            "description": "True for dense tall canopy trees so the main camera sightline stays framed instead of blocked.",
+                        },
+                        "scale_with_terrain": {
+                            "type": "BOOLEAN",
+                            "description": "True for vegetation that grows larger in fertile lowlands and stunted on high steep ridges.",
+                        },
+                        "min_water_clearance": {
+                            "type": "NUMBER",
+                            "description": "Minimum height in meters above water_level_z (0.4+ for dry landmarks/ruins, 0.2 for trees, -0.2 for shoreline rocks).",
+                        },
                         "density": {"type": "NUMBER", "description": "Scatter density 0.005-0.08."},
                         "min_distance": {"type": "NUMBER", "description": "Poisson minimum spacing in meters (1.5-10.0)."},
                         "min_scale": {"type": "NUMBER"},
                         "max_scale": {"type": "NUMBER"},
                         "min_height_ratio": {"type": "NUMBER", "description": "Min normalized elevation 0..1."},
                         "max_height_ratio": {"type": "NUMBER", "description": "Max normalized elevation 0..1."},
-                        "max_slope_deg": {"type": "NUMBER", "description": "Maximum terrain slope in degrees (15-65)."},
-                        "align_to_normal": {"type": "NUMBER", "description": "0.0 for upright trees/pillars, 0.4-0.9 for boulders/shrubs."},
+                        "max_slope_deg": {"type": "NUMBER", "description": "Maximum terrain slope in degrees (15-65; <=25 for upright ruins)."},
+                        "align_to_normal": {"type": "NUMBER", "description": "0.0-0.06 for upright pillars/trees, 0.4-0.9 for boulders/shrubs."},
                         "primary_color": _rgb_schema("Main stone/trunk/crystal albedo."),
                         "secondary_color": _rgb_schema("Foliage/moss/accent albedo."),
                         "roughness": {"type": "NUMBER"},
@@ -550,6 +611,8 @@ def get_biome_response_schema() -> dict[str, Any]:
                     "required": [
                         "name",
                         "archetype",
+                        "scatter_order",
+                        "placement_rule",
                         "density",
                         "min_distance",
                         "min_scale",

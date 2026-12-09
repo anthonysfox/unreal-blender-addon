@@ -82,6 +82,7 @@ def setup_world_sky(
 
         links.new(get_socket(tint.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])
         bg.inputs["Strength"].default_value = max(0.85, asset_cfg.hdri_strength)
+        print(f"[AI Biome Composer] World sky: HDRI ({asset_cfg.hdri_id or Path(hdri_path).name})")
     else:
         elev_t = max(0.0, min(1.0, (atmo.sun_elevation_deg - 4.0) / 40.0))
         base_sky_scale = 0.52 * (1.0 - elev_t) + 0.28 * elev_t
@@ -106,15 +107,15 @@ def setup_world_sky(
         if hasattr(sky, "altitude"):
             sky.altitude = atmo.altitude_m
         if hasattr(sky, "air_density"):
-            sky.air_density = min(2.0, max(0.6, atmo.air_density))
-        # Cap aerosol/dust density so eye-level horizon stays vivid blue/warm instead of flat grey haze!
-        capped_dust = min(1.8, max(0.35, atmo.dust_density))
+            sky.air_density = min(1.8, max(0.6, atmo.air_density))
+        # Cap aerosol/dust density <= 1.15 so eye-level horizon stays vivid blue/warm instead of flat grey haze!
+        capped_dust = min(1.15, max(0.30, atmo.dust_density * 0.65))
         if hasattr(sky, "dust_density"):
             sky.dust_density = capped_dust
         if hasattr(sky, "aerosol_density"):
             sky.aerosol_density = capped_dust
         if hasattr(sky, "ozone_density"):
-            sky.ozone_density = max(1.2, atmo.ozone_density) * (1.35 if is_stylized else 1.15)
+            sky.ozone_density = max(1.4, atmo.ozone_density) * (1.35 if is_stylized else 1.20)
 
         tint = nodes.new("ShaderNodeMix")
         tint.data_type = "RGBA"
@@ -176,8 +177,8 @@ def setup_world_sky(
         horizon_fade.location = (-120, -480)
         horizon_fade.clamp = True
         horizon_fade.interpolation_type = "SMOOTHSTEP"
-        horizon_fade.inputs["From Min"].default_value = 0.02
-        horizon_fade.inputs["From Max"].default_value = 0.20
+        horizon_fade.inputs["From Min"].default_value = 0.005
+        horizon_fade.inputs["From Max"].default_value = 0.09
         horizon_fade.inputs["To Min"].default_value = 0.0
         horizon_fade.inputs["To Max"].default_value = 1.0
         links.new(sep_sky.outputs["Z"], horizon_fade.inputs["Value"])
@@ -198,6 +199,7 @@ def setup_world_sky(
         cloud_lit = tuple(min(6.0, max(1.8, c * 4.5)) for c in atmo.sky_tint)
         get_socket(cloud_mix.inputs, "B", socket_type="RGBA").default_value = rgba(cloud_lit)
         links.new(get_socket(cloud_mix.outputs, "Result", socket_type="RGBA"), bg.inputs["Color"])
+        print("[AI Biome Composer] World sky: Physical Sky (Nishita + procedural clouds)")
 
     # Exposure & AgX view transform + look contrast
     try:
@@ -236,9 +238,12 @@ def build_fog_domain(
     obj = bpy.data.objects.new(name, mesh)
     link_object_exclusively(obj, collection)
 
-    fog_h = max(7.0, terrain_spec.height_scale * 0.68)
+    # Anchor fog domain bottom cleanly near water_z - 0.5 (never terminating underwater!)
+    water_z = (terrain_spec.height_scale * atmo.water_level_ratio) if atmo.water_type != "NONE" else 0.0
+    fog_bottom = water_z - 0.5
+    fog_h = max(10.0, terrain_spec.height_scale * 0.85)
     obj.scale = (terrain_spec.size * 1.04, terrain_spec.size * 1.04, fog_h)
-    obj.location = (0.0, 0.0, fog_h * 0.5 - 1.5)
+    obj.location = (0.0, 0.0, fog_bottom + fog_h * 0.5)
     obj.display_type = "BOUNDS"
     obj.hide_select = True
 
@@ -265,14 +270,14 @@ def build_fog_domain(
     sep.location = (-400, 120)
     links.new(tex_coord.outputs["Generated"], sep.inputs["Vector"])
 
-    # Strictly height-clamped valley mist (<= 0.0018 density) fading cleanly to 0.0 well below the upper sky!
-    effective_fog = min(0.0018, max(0.00025, atmo.fog_density * 0.18))
+    # Visible wispy valley mist hovering above water & between trunks while fading cleanly to 0.0 below upper sky!
+    effective_fog = min(0.0040, max(0.0008, atmo.fog_density * 0.35))
     height_falloff = nodes.new("ShaderNodeMapRange")
     height_falloff.location = (-160, 140)
     height_falloff.clamp = True
     height_falloff.interpolation_type = "SMOOTHSTEP"
     height_falloff.inputs["From Min"].default_value = 0.0
-    height_falloff.inputs["From Max"].default_value = max(0.14, min(0.38, atmo.fog_height_falloff * 0.44))
+    height_falloff.inputs["From Max"].default_value = max(0.38, min(0.72, atmo.fog_height_falloff * 0.85))
     height_falloff.inputs["To Min"].default_value = effective_fog
     height_falloff.inputs["To Max"].default_value = 0.0
     links.new(sep.outputs["Z"], height_falloff.inputs["Value"])
@@ -601,7 +606,8 @@ def setup_hero_camera(
 
     cam_z = max(ground_z + 2.2, min_surface_z)
     cam_pos = Vector((cam_x, cam_y, cam_z))
-    target_z = max(cam_z + 0.5, terrain_spec.height_scale * 0.34)
+    # Frame foreground shoreline/water, midground landmarks, and treeline together without forced upward tilt
+    target_z = max(min_surface_z - 0.8, terrain_spec.height_scale * 0.28)
     target = Vector((target_x, target_y, target_z))
 
     cam_obj.location = cam_pos

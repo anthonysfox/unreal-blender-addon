@@ -47,14 +47,23 @@ Before finalizing numeric values, fill `art_direction_notes` with a brief sanity
 - Water ONLY sits in natural drainage basins (`water_level_ratio` 0.16..0.28 for ponds/rivers/lakes so 72-84% of the tile remains dry habitable terrain; `water_type: "NONE"` and `water_level_ratio: 0.0` when dry).
 - Ensure hero anchors (`RUIN_PILLAR`, `ROCK_SPIRE`, `BOULDER`) use accessible dry height ranges (`min_height_ratio >= water_level_ratio + 0.06`, `max_slope_deg <= 26` for ruins) so they stand visibly on flat dry banks.
 
-2. ECOLOGICAL LAYERING & VIBRANT PALETTES:
-- Pick `groundcover_style` faithfully (`FOREST_MOSS_FERNS`, `MEADOW_GRASS`, `AUTUMN_LEAF_LITTER`, `ARID_SCRUB_PEBBLES`, `SNOW_ICE_SHARDS`, `VOLCANIC_RUBBLE`, or `NONE`) to build lush clumped canopy -> understory -> groundcover -> shoreline layering.
+2. DATA-DRIVEN ECOLOGICAL LAYERING & VIBRANT PALETTES:
+- Design 1 to 4 prop layers and explicitly set their spatial/ecological fields using real geology & botany:
+  * `scatter_order`: `1` for primary focal landmarks (ruins, monoliths, spires, hero boulders), `2` for main canopy trees/mid-scale features, `3` for understory shrubs/ferns/detail props.
+  * `placement_rule`: `"OPEN"` (open dry ground), `"SHORELINE"` (waterline band), `"NEAR_PRIMARY"` (rubble/accents clustered 0.8-4m around order-1 landmarks), `"UNDER_CANOPY"` (shade-loving understory biased under order-2 trees & moist gullies), `"MOIST_HOLLOWS"` (wet drainage depressions).
+  * `collision_padding`: `1.0` default (`1.2-1.6` for hero landmarks needing breathing room; `0.6-0.9` for tight clusters).
+  * `thin_view_corridor`: `true` on dense tall canopy trees so the camera sightline frames the scene instead of hitting a wall of trunks; `false` on low rocks/understory/focal landmarks.
+  * `scale_with_terrain`: `true` on trees/shrubs (sturdier in lowlands, stunted on high steep ridges); `false` on architectural ruins/spires.
+  * `min_water_clearance`: `0.45+` for dry landmarks/ruins, `0.20` for trees/shrubs, `-0.2` for `"SHORELINE"` rocks.
+  * Set `align_to_normal <= 0.05` on upright architectural ruins/pillars and tall trees; `0.4-0.8` on boulders/shrubs.
+- Pick `groundcover_style` faithfully (`FOREST_MOSS_FERNS`, `MEADOW_GRASS`, `AUTUMN_LEAF_LITTER`, `ARID_SCRUB_PEBBLES`, `SNOW_ICE_SHARDS`, `VOLCANIC_RUBBLE`, or `NONE`) to complete canopy -> understory -> groundcover -> shoreline layering.
 - Choose physically believable linear-sRGB ground/rock albedos (0.04..0.55; snow/bright sand up to 0.85).
 - Make foliage `secondary_color` genuinely vivid and true to the season/species (NEVER muddy dark brown):
   * Peak autumn crimson/maple: [0.62, 0.04, 0.015] or fiery amber/gold: [0.76, 0.26, 0.02]
   * Lush spring/summer broadleaf: [0.07, 0.30, 0.045]
   * Alpine conifer needles: [0.045, 0.16, 0.055]
   * Cherry blossom: [0.80, 0.36, 0.46]
+- In `art_direction_notes`, explicitly verify that every landmark, vegetation tier, groundcover layer, water body, and lighting setup makes physical and visual sense for the requested biome.
 
 3. CINEMATIC LIGHTING CONTRAST:
 - NEVER produce flat grey overcast lighting unless the user explicitly asks for overcast/storm/rain!

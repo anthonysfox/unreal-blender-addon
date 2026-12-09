@@ -136,7 +136,7 @@ def search_catalog(
         tags = [str(t).lower() for t in (meta.get("tags") or [])]
         name = str(meta.get("name") or asset_id).lower()
 
-        if exc_set and any(any(ex in c for ex in exc_set) for c in cats):
+        if exc_set and any(any(ex in tok for ex in exc_set) for tok in (cats + tags)):
             continue
         if req_set and not any(any(rc in c for rc in req_set) for c in cats):
             continue
@@ -178,13 +178,19 @@ def build_candidate_shortlist(prompt: str, cache_root: Path | None = None) -> di
     model_cat = fetch_catalog("models", cache_root=cache_root)
 
     prompt_l = (prompt or "").lower()
-    wants_overcast = any(w in prompt_l for w in ("overcast", "storm", "rain", "gloomy", "dark cloud", "thunder"))
-    hdri_query = (
-        f"{prompt} sky outdoor nature mountain overcast cloudy"
-        if wants_overcast
-        else f"{prompt} sky outdoor nature mountain sunrise sunset golden clear partly cloudy"
-    )
-    hdri_exclude = ("indoor", "studio") if wants_overcast else ("indoor", "studio", "overcast")
+    wants_overcast = any(w in prompt_l for w in ("overcast", "storm", "rain", "gloomy", "thunder"))
+    if wants_overcast:
+        hdri_query = f"{prompt} sky outdoor nature mountain overcast cloudy"
+        hdri_exclude = ("indoor", "studio")
+    else:
+        # Strip mist/fog/cloud words from HDRI query so sunlit/morning skies win over overcast/foggy domes!
+        cleaned_hdri_prompt = re.sub(
+            r"\b(mist|misty|fog|foggy|cloud|clouds|cloudy|overcast|haze|hazy|shadow|shadows)\b",
+            " ",
+            prompt_l,
+        )
+        hdri_query = f"{cleaned_hdri_prompt} sky outdoor nature mountain sunrise morning golden clear sunlit"
+        hdri_exclude = ("indoor", "studio", "overcast", "cloudy", "fog", "mist")
 
     return {
         "ground_textures": search_catalog(
