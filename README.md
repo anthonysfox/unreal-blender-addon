@@ -32,7 +32,9 @@ Every generated biome is 100% native, editable Blender data organized inside an 
   - Automatically blends lowland ground, midland slopes, steep cliff rock (from surface normal), and high-altitude peaks/snow caps (from stored `biome_height_norm`), plus micro-bump and roughness variation.
 - **Procedural Biome Props & Poisson Disk Scattering**:
   - 8 procedural BMesh prop archetypes (`BOULDER`, `ROCK_SPIRE`, `CONIFER_TREE`, `BROADLEAF_TREE`, `SHRUB`, `RUIN_PILLAR`, `DEAD_TREE`, `ICE_CRYSTAL`), 3 random mesh variations per layer, scattered via live Geometry Nodes modifiers with slope and altitude masks.
-- **Blender 5.0 Physical Sky, Volumetric Fog, Cloud Gobos & Surface Plane**:
+- **Depsgraph-Aware Auto-Framing Camera, Keepout Bubble & Top-3 Switcher**:
+  - Automatically evaluates 24–36 depsgraph candidates across **Hero Landmark (Rule of Thirds)**, **Shoreline Eye-Level**, and **Valley Overlook** using a 15-ray frustum probe, auto-focuses Depth of Field from real raycast hits, clears tall props near the lens via a live Geometry Nodes `Camera Keepout Bubble` (leaving ankle-high groundcover intact), and stores the Top 3 distinct angles for one-click **Cycle Camera** switching in the N-Panel.
+- **Blender 5.0–5.3+ Physical Sky, Volumetric Fog, Cloud Gobos & Surface Plane**:
   - Physical sky (`MULTIPLE_SCATTERING` / `NISHITA`) with sun elevation, azimuth, air/dust/ozone scattering, artistic sky tint, and AgX exposure.
   - Wireframe **Volumetric Fog Domain** with valley-hugging height falloff and wispy mist variation.
   - Shadow-only overhead **Cloud Gobo** plane for dappled environmental sunlight.
@@ -48,11 +50,11 @@ Every generated biome is 100% native, editable Blender data organized inside an 
    ```powershell
    python build_zip.py
    ```
-   This outputs `dist/ai_biome_composer-1.0.1-blender5.zip`.
+   This outputs `dist/ai_biome_composer-1.1.0-blender5.zip`.
 2. In **Blender 5.0–5.3+**:
    - Open **Edit → Preferences → Get Extensions**.
    - Click the top-right dropdown (`⌄`) and choose **Install from Disk...**.
-   - Select `dist/ai_biome_composer-1.0.1-blender5.zip`.
+   - Select `dist/ai_biome_composer-1.1.0-blender5.zip`.
 3. Enable online access (needed for Vercel AI Gateway calls):
    - Go to **Edit → Preferences → System → Network** and check **Allow Online Access**.
 4. Configure your Vercel AI Gateway API key:

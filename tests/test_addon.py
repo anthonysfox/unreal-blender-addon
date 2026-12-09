@@ -37,6 +37,7 @@ ai_client = _load_module("ai_biome_composer.ai_client", PKG_DIR / "ai_client.py"
 polyhaven_client = _load_module("ai_biome_composer.polyhaven_client", PKG_DIR / "polyhaven_client.py")
 botanical_textures = _load_module("ai_biome_composer.botanical_textures", PKG_DIR / "botanical_textures.py")
 tree_builder = _load_module("ai_biome_composer.tree_builder", PKG_DIR / "tree_builder.py")
+atmosphere_builder = _load_module("ai_biome_composer.atmosphere_builder", PKG_DIR / "atmosphere_builder.py")
 
 
 class TestManifestAndSyntax(unittest.TestCase):
@@ -770,6 +771,94 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
                         if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
                             if tgt.value.id in {"mod", "t_mod", "eco_mod", "modifier"}:
                                 self.fail(f"Direct modifier subscript write in {py_path.name} (use set_modifier_input!)")
+
+    def test_camera_keepout_depsgraph_scorer_and_cycle_camera_ui(self):
+        # 1. create_ecosystem_node_group exposes Camera Position (VECTOR) and Camera Keepout Radius (FLOAT)
+        prop_src = (PKG_DIR / "prop_builder.py").read_text(encoding="utf-8")
+        self.assertIn('add_interface_socket(ng, "Camera Position", "INPUT", "NodeSocketVector"', prop_src)
+        self.assertIn('add_interface_socket(ng, "Camera Keepout Radius", "INPUT", "NodeSocketFloat"', prop_src)
+        self.assertIn('apply_camera_keepout=(layer.scatter_order in {1, 2, 3})', prop_src)
+
+        # 2. Pure-Python candidate scorer ranks unobstructed, non-edge, cross-lit views ahead of blocked/edge/front-lit views
+        Ray = atmosphere_builder.CameraRaySample
+        terrain_size = 180.0
+
+        def _make_frustum(dists_by_row, names_by_row=None, edge_x=20.0):
+            out = []
+            for r in range(3):
+                for c in range(5):
+                    d = dists_by_row[r][c]
+                    nm = (names_by_row[r][c] if names_by_row else "AI_Biome_Terrain")
+                    if d is None:
+                        out.append(Ray(hit=False, distance=400.0, hit_x=0.0, hit_y=0.0, hit_z=0.0, hit_name="", row=r, col=c))
+                    else:
+                        out.append(Ray(hit=True, distance=d, hit_x=edge_x, hit_y=15.0, hit_z=4.0, hit_name=nm, row=r, col=c))
+            return out
+
+        good_frustum = _make_frustum(
+            [
+                [None, None, None, None, 85.0],
+                [55.0, 48.0, 42.0, 38.0, 72.0],
+                [12.0, 14.0, 18.0, 16.0, 15.0],
+            ],
+            [
+                ["", "", "", "", "AI_Biome_Terrain"],
+                ["AI_Biome_Terrain", "AI_Biome_Terrain", "AI_Biome_Surface_Plane", "AI_Biome_Surface_Plane", "AI_Biome_Terrain"],
+                ["AI_Biome_Terrain", "AI_Biome_Surface_Plane", "AI_Biome_Surface_Plane", "AI_Biome_Terrain", "AI_Biome_Terrain"],
+            ],
+        )
+        blocked_frustum = _make_frustum(
+            [
+                [None, None, 2.2, None, None],
+                [55.0, 48.0, 2.4, 38.0, 72.0],
+                [12.0, 14.0, 18.0, 16.0, 15.0],
+            ]
+        )
+        edge_frustum = _make_frustum(
+            [
+                [None, None, None, None, None],
+                [55.0, 48.0, 42.0, 38.0, 72.0],
+                [12.0, 14.0, 18.0, 16.0, 15.0],
+            ],
+            edge_x=86.0,  # > 180 * 0.42 = 75.6m outer 8% border!
+        )
+
+        # Cross-lit good view vs flat front-lit vs blocked vs edge
+        score_cross = atmosphere_builder.score_camera_candidate(
+            good_frustum, forward_xy=(0.0, 1.0), sun_dir_xy=(1.0, 0.0), terrain_size=terrain_size, has_water=True, landmark_visible=True, landmark_third_offset=0.33
+        )
+        score_front = atmosphere_builder.score_camera_candidate(
+            good_frustum, forward_xy=(0.0, 1.0), sun_dir_xy=(0.0, 1.0), terrain_size=terrain_size, has_water=True, landmark_visible=True, landmark_third_offset=0.33
+        )
+        score_blocked = atmosphere_builder.score_camera_candidate(
+            blocked_frustum, forward_xy=(0.0, 1.0), sun_dir_xy=(1.0, 0.0), terrain_size=terrain_size, has_water=True
+        )
+        score_edge = atmosphere_builder.score_camera_candidate(
+            edge_frustum, forward_xy=(0.0, 1.0), sun_dir_xy=(1.0, 0.0), terrain_size=terrain_size, has_water=True
+        )
+        self.assertGreater(score_cross, score_front, "Cross-lit view must outscore flat front-lit view")
+        self.assertGreater(score_cross, 60.0)
+        self.assertLess(score_blocked, -100000.0, "Close lens obstruction (<4m) must be hard-rejected")
+        self.assertLess(score_edge, -100000.0, "Outer 8% tile edge hit must be hard-rejected")
+
+        # Top-3 distinct selection enforces >= 14m or >= 40 deg yaw separation
+        cands = [
+            schema.CameraPresetSpec(label="Hero Landmark", location=(0.0, -30.0, 4.0), rotation_euler=(1.5, 0.0, 0.0), score=95.0),
+            schema.CameraPresetSpec(label="Too Close Duplicate", location=(3.0, -29.0, 4.0), rotation_euler=(1.5, 0.0, 0.1), score=92.0),
+            schema.CameraPresetSpec(label="Shoreline Eye-Level", location=(25.0, -18.0, 3.0), rotation_euler=(1.5, 0.0, 0.9), score=88.0),
+            schema.CameraPresetSpec(label="Valley Overlook", location=(-28.0, 22.0, 11.0), rotation_euler=(1.4, 0.0, 2.4), score=82.0),
+        ]
+        top3 = atmosphere_builder.select_top_distinct_cameras(cands, count=3, min_dist=14.0, min_yaw_deg=40.0)
+        self.assertEqual([p.label for p in top3], ["Hero Landmark", "Shoreline Eye-Level", "Valley Overlook"])
+
+        # 3. aibiome.cycle_camera is registered in OPERATOR_CLASSES and drawn in ui.py
+        op_src = (PKG_DIR / "operators.py").read_text(encoding="utf-8")
+        ui_src = (PKG_DIR / "ui.py").read_text(encoding="utf-8")
+        self.assertIn('bl_idname = "aibiome.cycle_camera"', op_src)
+        self.assertIn("AIBIOME_OT_cycle_camera,", op_src)
+        self.assertIn('ctrl_row.operator("aibiome.cycle_camera"', ui_src)
+        self.assertIn("camera_presets_json", ui_src)
+        self.assertIn("active_camera_index", ui_src)
 
     def test_vision_critique_spec_clamping(self):
         c = schema.VisionCritiqueSpec.from_dict({
