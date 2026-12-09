@@ -275,6 +275,10 @@ class PropLayerSpec:
             # Keep landmarks proportional (~3.5-5.8m) so mature 11-15m trees tower above ruins
             min_scale = _clamp(d.get("min_scale"), 0.55, 1.15, 0.80)
             max_scale = _clamp(d.get("max_scale"), min_scale, 1.25, max(min_scale * 1.2, 1.15))
+        elif archetype == "SHRUB":
+            # Woody mid-story shrubs (0.8-1.8m physical height) bridging ankle groundcover and tall canopy trees
+            min_scale = _clamp(d.get("min_scale"), 0.45, 1.35, 0.78)
+            max_scale = _clamp(d.get("max_scale"), min_scale, 1.65, max(min_scale * 1.35, 1.22))
         else:
             min_scale = _clamp(d.get("min_scale"), 0.15, 8.0, 0.7)
             max_scale = _clamp(d.get("max_scale"), min_scale, 12.0, max(min_scale * 1.6, 1.5))

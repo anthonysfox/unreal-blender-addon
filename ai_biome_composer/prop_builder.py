@@ -19,6 +19,7 @@ from .material_builder import (
     build_prop_materials,
     build_shore_rock_material,
     build_twig_material,
+    calibrate_imported_scan_materials,
 )
 from .node_utils import (
     add_interface_socket,
@@ -259,11 +260,45 @@ def _add_twig_foliage_cluster(
         )
 
 
+def _add_base_rubble_skirt(
+    bm: bmesh.types.BMesh,
+    rng: random.Random,
+    base_radius: float,
+    count_range: tuple[int, int],
+    offset: Vector,
+    is_stylized: bool = False,
+    dist_mult_range: tuple[float, float] = (0.85, 1.65),
+    size_range: tuple[float, float] = (0.20, 0.46),
+    mat_idx: int = 0,
+) -> None:
+    """Nestle fractured talus/rubble debris chunks around a landmark base so it sits solidly on sloped terrain."""
+    count = rng.randint(count_range[0], count_range[1])
+    for _ in range(count):
+        ang = rng.uniform(0.0, math.tau)
+        dist = base_radius * rng.uniform(dist_mult_range[0], dist_mult_range[1])
+        r_size = rng.uniform(size_range[0], size_range[1])
+        r_mat = (
+            Matrix.Translation((math.cos(ang) * dist, math.sin(ang) * dist, r_size * 0.24 - 0.06))
+            @ Matrix.Rotation(rng.uniform(0.0, math.tau), 4, "Z")
+            @ Matrix.Rotation(rng.uniform(-0.30, 0.30), 4, "X")
+            @ Matrix.Diagonal((r_size * 1.28, r_size * 0.92, r_size * 0.66, 1.0))
+        )
+        res_rub = bmesh.ops.create_icosphere(bm, subdivisions=1, radius=0.62, matrix=r_mat)
+        chip = 0.025 if is_stylized else 0.065
+        for v in res_rub["verts"]:
+            v.co += Vector((noise.noise(v.co * 3.0 + offset) * chip,) * 3)
+            v.co.z = max(-0.20, v.co.z)
+        for v in res_rub["verts"]:
+            for f in v.link_faces:
+                f.material_index = mat_idx
+
+
 def _build_boulder_mesh(
     name: str,
     rng: random.Random,
     is_stylized: bool = False,
     materials: tuple[bpy.types.Material, ...] | None = None,
+    add_base_rubble: bool = True,
 ) -> bpy.types.Mesh:
     bm = bmesh.new()
     bmesh.ops.create_icosphere(bm, subdivisions=2 if is_stylized else 3, radius=1.0)
@@ -292,6 +327,19 @@ def _build_boulder_mesh(
     for v in bm.verts:
         v.co.z -= min_z + 0.22
 
+    if add_base_rubble:
+        _add_base_rubble_skirt(
+            bm,
+            rng,
+            base_radius=max(sx, sy),
+            count_range=(2, 4),
+            offset=offset,
+            is_stylized=is_stylized,
+            dist_mult_range=(0.82, 1.38),
+            size_range=(0.18, 0.40),
+            mat_idx=0,
+        )
+
     return _finalize_prop_mesh(bm, name, smooth=not is_stylized, materials=materials)
 
 
@@ -300,6 +348,7 @@ def _build_rock_spire_mesh(
     rng: random.Random,
     is_stylized: bool = False,
     materials: tuple[bpy.types.Material, ...] | None = None,
+    add_base_rubble: bool = True,
 ) -> bpy.types.Mesh:
     bm = bmesh.new()
     height = rng.uniform(3.2, 6.0)
@@ -338,6 +387,19 @@ def _build_rock_spire_mesh(
         s_next = (s + 1) % sides
         bm.faces.new((ring_verts[-1][s], ring_verts[-1][s_next], top_center))
     bm.faces.new(list(reversed(ring_verts[0])))
+
+    if add_base_rubble:
+        _add_base_rubble_skirt(
+            bm,
+            rng,
+            base_radius=base_radius,
+            count_range=(3, 5),
+            offset=offset,
+            is_stylized=is_stylized,
+            dist_mult_range=(0.88, 1.55),
+            size_range=(0.24, 0.56),
+            mat_idx=0,
+        )
 
     return _finalize_prop_mesh(bm, name, smooth=not is_stylized, materials=materials)
 
@@ -712,19 +774,19 @@ def _build_shrub_mesh(
         for f in bm.faces:
             f.material_index = 1
     else:
-        # 5-7 crooked woody stems rising 0.85-1.65m with secondary forks carrying small broadleaf sprigs
+        # 5-7 crooked woody stems rising 0.90-1.75m (sunk -0.28m for slope grounding) with forked twigs & leaf sprigs
         stems = rng.randint(5, 7)
         for i in range(stems):
             ang = (math.tau * i) / stems + rng.uniform(-0.38, 0.38)
             tilt = rng.uniform(0.28, 0.78)
-            stem_len = rng.uniform(0.90, 1.65)
+            stem_len = rng.uniform(0.95, 1.75)
             s_dir = Vector((math.cos(ang) * math.sin(tilt), math.sin(ang) * math.sin(tilt), math.cos(tilt)))
             bend = Vector((math.cos(ang) * rng.uniform(0.10, 0.28), math.sin(ang) * rng.uniform(0.10, 0.28), rng.uniform(-0.08, 0.12)))
             tip, spine = _add_curved_branch(
                 bm,
-                start=Vector((rng.uniform(-0.08, 0.08), rng.uniform(-0.08, 0.08), -0.18)),
+                start=Vector((rng.uniform(-0.08, 0.08), rng.uniform(-0.08, 0.08), -0.28)),
                 direction=s_dir,
-                length=stem_len,
+                length=stem_len + 0.10,
                 r_base=rng.uniform(0.022, 0.036),
                 r_tip=0.008,
                 bend=bend,
@@ -1210,22 +1272,18 @@ def _build_ruin_pillar_mesh(
             v.co.y += n
             v.co.z = max(-0.14, v.co.z + n * 0.6)
 
-    # 3. Fallen fractured rubble chunks resting around the plinth
-    rubble_count = rng.randint(3, 5) if variant_kind == 1 else rng.randint(2, 3)
-    for _ in range(rubble_count):
-        ang = rng.uniform(0.0, math.tau)
-        dist = radius * rng.uniform(1.65, 2.75)
-        r_size = rng.uniform(0.26, 0.52)
-        r_mat = (
-            Matrix.Translation((math.cos(ang) * dist, math.sin(ang) * dist, r_size * 0.28))
-            @ Matrix.Rotation(rng.uniform(0.0, math.tau), 4, "Z")
-            @ Matrix.Rotation(rng.uniform(-0.28, 0.28), 4, "X")
-            @ Matrix.Diagonal((r_size * 1.25, r_size * 0.9, r_size * 0.68, 1.0))
-        )
-        res_rub = bmesh.ops.create_icosphere(bm, subdivisions=1, radius=0.62, matrix=r_mat)
-        for v in res_rub["verts"]:
-            v.co += Vector((noise.noise(v.co * 3.0 + offset) * 0.06,) * 3)
-            v.co.z = max(-0.14, v.co.z)
+    # 3. Fallen fractured rubble chunks resting around the plinth for natural slope grounding
+    _add_base_rubble_skirt(
+        bm,
+        rng,
+        base_radius=radius,
+        count_range=(3, 5) if variant_kind == 1 else (2, 3),
+        offset=offset,
+        is_stylized=is_stylized,
+        dist_mult_range=(1.65, 2.75),
+        size_range=(0.26, 0.52),
+        mat_idx=0,
+    )
 
     return _finalize_prop_mesh(bm, name, smooth=False, materials=materials)
 
@@ -1338,8 +1396,10 @@ def _import_polyhaven_model_into_collection(
     model_info: tuple[str, Path],
     prop_col: bpy.types.Collection,
     target_height: float = 1.6,
+    terrain_mat_spec: TerrainMaterialSpec | None = None,
+    is_wet_shore: bool = False,
 ) -> bool:
-    """Append a real Poly Haven photogrammetry 3D model (.blend preferred, .gltf fallback) grounded into slopes."""
+    """Append a real Poly Haven photogrammetry 3D model (.blend/.gltf), normalize physical scale, and ground materials."""
     fmt_key, model_path = model_info
     if not model_path.is_file():
         return False
@@ -1379,30 +1439,48 @@ def _import_polyhaven_model_into_collection(
     if not imported_meshes:
         return False
 
+    # Compute unified world-space bounding box across all imported parts so multi-part scans scale cohesively
+    all_pts: list[Vector] = []
     for obj in imported_meshes:
         try:
-            obj.location = (0.0, 0.0, 0.0)
-            bbox = [Vector(corner) for corner in obj.bound_box]
-            xs = [p.x for p in bbox]
-            ys = [p.y for p in bbox]
-            zs = [p.z for p in bbox]
-            max_dim = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs), 0.001)
-            scale_fac = target_height / max_dim
-            cx = (min(xs) + max(xs)) * 0.5
-            cy = (min(ys) + max(ys)) * 0.5
-            min_z = min(zs)
-            # Sink slightly (-0.18m) below Z=0 so scanned rocks/stumps sit solidly in embankments
-            mat_norm = (
-                Matrix.Translation((0.0, 0.0, -0.18))
-                @ Matrix.Diagonal((scale_fac, scale_fac, scale_fac, 1.0))
-                @ Matrix.Translation((-cx, -cy, -min_z))
-            )
-            obj.data.transform(mat_norm)
-            obj.scale = (1.0, 1.0, 1.0)
-            obj.rotation_euler = (0.0, 0.0, 0.0)
+            mw = obj.matrix_world
+            all_pts.extend(mw @ Vector(corner) for corner in obj.bound_box)
         except Exception:
             pass
 
+    if all_pts:
+        xs = [p.x for p in all_pts]
+        ys = [p.y for p in all_pts]
+        zs = [p.z for p in all_pts]
+        span_x = max(xs) - min(xs)
+        span_y = max(ys) - min(ys)
+        span_z = max(zs) - min(zs)
+        ref_dim = max(span_z, max(span_x, span_y) * 0.85, 0.001)
+        scale_fac = max(0.02, min(40.0, float(target_height) / ref_dim))
+        cx = (min(xs) + max(xs)) * 0.5
+        cy = (min(ys) + max(ys)) * 0.5
+        min_z = min(zs)
+        embed_z = -min(0.22, max(0.05, float(target_height) * 0.12))
+        mat_world_norm = (
+            Matrix.Translation((0.0, 0.0, embed_z))
+            @ Matrix.Diagonal((scale_fac, scale_fac, scale_fac, 1.0))
+            @ Matrix.Translation((-cx, -cy, -min_z))
+        )
+        for obj in imported_meshes:
+            try:
+                mesh_xf = mat_world_norm @ obj.matrix_world
+                obj.data.transform(mesh_xf)
+                obj.location = (0.0, 0.0, 0.0)
+                obj.scale = (1.0, 1.0, 1.0)
+                obj.rotation_euler = (0.0, 0.0, 0.0)
+            except Exception:
+                pass
+
+    calibrate_imported_scan_materials(
+        imported_meshes,
+        terrain_mat_spec=terrain_mat_spec,
+        is_wet_shore=is_wet_shore,
+    )
     return True
 
 
@@ -1433,11 +1511,13 @@ def build_prop_collection(
         and downloaded_models
         and layer.polyhaven_model_id in downloaded_models
     ):
-        target_h = 2.6 if layer.scatter_order == 1 else (5.5 if layer.scatter_order == 2 else 1.4)
+        target_h = 2.6 if layer.scatter_order == 1 else (1.35 if layer.archetype == "SHRUB" else (5.5 if layer.scatter_order == 2 else 1.25))
         if _import_polyhaven_model_into_collection(
             downloaded_models[layer.polyhaven_model_id],
             prop_col,
             target_height=target_h,
+            terrain_mat_spec=terrain_mat_spec,
+            is_wet_shore=(layer.placement_rule == "SHORELINE"),
         ):
             return prop_col
 
@@ -1853,7 +1933,13 @@ def _build_aux_ecology_collections(
                     target_col = result["gc_debris"] or shore_col
                 target_h = 0.58
             if target_col is not None:
-                _import_polyhaven_model_into_collection(model_info, target_col, target_height=target_h)
+                _import_polyhaven_model_into_collection(
+                    model_info,
+                    target_col,
+                    target_height=target_h,
+                    terrain_mat_spec=terrain_mat_spec,
+                    is_wet_shore=(target_col is shore_col),
+                )
 
     return result
 
@@ -2530,6 +2616,7 @@ def create_ecosystem_node_group(
     all_instances: list[Any] = []
     primary_pts: list[Any] = []
     canopy_pts: list[Any] = []
+    understory_pts: list[Any] = []
     obstacle_pts: list[Any] = []
     row_y = 600.0
     seed_step = 11
@@ -2553,6 +2640,8 @@ def create_ecosystem_node_group(
         )
         eff_max_slope = layer.max_slope_deg
         eff_density = max(layer.density, 0.0015) if layer.scatter_order == 1 else layer.density
+        # Support UNDER_CANOPY cleanly on both order-2 and order-3 mid-story shrubs (falling back to moisture if no canopies exist)
+        use_moisture_fallback = (rule == "MOIST_HOLLOWS") or (rule == "UNDER_CANOPY" and canopy_ref is None)
 
         inst_out, pts_out = _build_scatter_branch(
             prop_col=col,
@@ -2577,7 +2666,7 @@ def create_ecosystem_node_group(
             attract_min_dist=max(0.8, footprint_clearance),
             attract_max_dist=max(3.8, footprint_clearance * 2.6),
             moisture_or_canopy_affinity=canopy_ref if rule == "UNDER_CANOPY" else None,
-            moisture_only=(rule == "MOIST_HOLLOWS"),
+            moisture_only=use_moisture_fallback,
             apply_camera_keepout=(layer.scatter_order in {1, 2, 3}),
         )
         all_instances.append(inst_out)
@@ -2587,12 +2676,16 @@ def create_ecosystem_node_group(
         elif layer.scatter_order == 2:
             canopy_pts.append(pts_out)
             obstacle_pts.append(pts_out)
+        else:
+            understory_pts.append(pts_out)
         row_y -= 720.0
         seed_step += 53
 
     t1_combined = _join_points(primary_pts, 100, row_y + 200)
     t2_combined = _join_points(canopy_pts, 100, row_y + 150)
     t1_t2_obstacles = _join_points(obstacle_pts, 100, row_y + 100)
+    # Include order-3 mid-story shrubs/props in groundcover obstacle clearance so ankle-height plants never clash inside shrub stems
+    gc_obstacles = _join_points(obstacle_pts + understory_pts, 100, row_y + 50)
 
     # --- Positive-Affinity Anchor Dressing (clusters fallen dry rubble/stones 0.8m-3.5m around order-1 landmarks) ---
     dress_col = rubble_col or groundcover_col
@@ -2750,7 +2843,7 @@ def create_ecosystem_node_group(
             clump_to_min=0.0,
             clump_offset=(11.0, 17.0, 3.0),
             moisture_or_canopy_affinity=t2_combined,
-            avoid_points=t1_t2_obstacles,
+            avoid_points=gc_obstacles,
             avoid_radius=0.75,
         )
         all_instances.append(shade_inst)
@@ -2777,7 +2870,7 @@ def create_ecosystem_node_group(
             clump_from_max=0.62,
             clump_to_min=0.0,
             clump_offset=(47.0, -31.0, 13.0),
-            avoid_points=t1_t2_obstacles,
+            avoid_points=gc_obstacles,
             avoid_radius=0.70,
         )
         all_instances.append(grass_inst)
@@ -2804,7 +2897,7 @@ def create_ecosystem_node_group(
             clump_from_max=0.68,
             clump_to_min=0.0,
             clump_offset=(-63.0, 52.0, -19.0),
-            avoid_points=t1_t2_obstacles,
+            avoid_points=gc_obstacles,
             avoid_radius=0.75,
         )
         all_instances.append(gc_inst)
@@ -2826,7 +2919,7 @@ def create_ecosystem_node_group(
             seed_offset=seed_step,
             y_row=row_y,
             exclude_submerged=True,
-            avoid_points=t1_t2_obstacles,
+            avoid_points=gc_obstacles,
             avoid_radius=1.6,
         )
         all_instances.append(logs_inst)
