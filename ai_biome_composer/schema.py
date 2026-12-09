@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
 
@@ -981,6 +981,31 @@ def to_standard_json_schema(schema_node: Any) -> Any:
     if result.get("type") == "object" and "properties" in result:
         result.setdefault("additionalProperties", False)
     return result
+
+
+def validate_schema_parity() -> list[str]:
+    """Verify every JSON response schema property & required key matches its backing dataclass fields (prevents drift)."""
+    errors: list[str] = []
+
+    def _check_obj(label: str, schema_dict: dict[str, Any], dc_cls: type) -> None:
+        dc_fields = {f.name for f in fields(dc_cls)}
+        props = schema_dict.get("properties") or {}
+        for prop_name in props:
+            if prop_name not in dc_fields:
+                errors.append(f"{label}: schema property '{prop_name}' missing from dataclass {dc_cls.__name__}")
+        for req_name in schema_dict.get("required") or ():
+            if req_name not in props:
+                errors.append(f"{label}: required key '{req_name}' missing from schema properties")
+
+    biome_s = get_biome_response_schema()
+    _check_obj("biome", biome_s, BiomeSpec)
+    _check_obj("terrain", biome_s["properties"]["terrain"], TerrainSpec)
+    _check_obj("material", biome_s["properties"]["material"], TerrainMaterialSpec)
+    _check_obj("props[]", biome_s["properties"]["props"]["items"], PropLayerSpec)
+    _check_obj("atmosphere", biome_s["properties"]["atmosphere"], AtmosphereSpec)
+    _check_obj("assets", biome_s["properties"]["assets"], PolyHavenAssetsSpec)
+    _check_obj("vision_critique", get_vision_critique_response_schema(), VisionCritiqueSpec)
+    return errors
 
 
 # Backwards-compatible re-exports of extracted offline presets

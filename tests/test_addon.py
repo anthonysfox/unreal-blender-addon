@@ -33,11 +33,18 @@ pkg_shell.__package__ = "ai_biome_composer"
 sys.modules["ai_biome_composer"] = pkg_shell
 
 schema = _load_module("ai_biome_composer.schema", PKG_DIR / "schema.py")
+presets = _load_module("ai_biome_composer.presets", PKG_DIR / "presets.py")
+ecology_rules = _load_module("ai_biome_composer.ecology_rules", PKG_DIR / "ecology_rules.py")
 ai_client = _load_module("ai_biome_composer.ai_client", PKG_DIR / "ai_client.py")
 polyhaven_client = _load_module("ai_biome_composer.polyhaven_client", PKG_DIR / "polyhaven_client.py")
 botanical_textures = _load_module("ai_biome_composer.botanical_textures", PKG_DIR / "botanical_textures.py")
 tree_builder = _load_module("ai_biome_composer.tree_builder", PKG_DIR / "tree_builder.py")
+camera_builder = _load_module("ai_biome_composer.camera_builder", PKG_DIR / "camera_builder.py")
 atmosphere_builder = _load_module("ai_biome_composer.atmosphere_builder", PKG_DIR / "atmosphere_builder.py")
+
+
+def _read_modules(*names: str) -> str:
+    return "\n".join((PKG_DIR / n).read_text(encoding="utf-8") for n in names)
 
 
 class TestManifestAndSyntax(unittest.TestCase):
@@ -381,7 +388,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
             self.assertEqual(schema.compute_shoreline_mask_value(0.0, non_water), 0.0)
 
         # Verify dry terrain roughness clamp & two-sided shoreline math exist in source
-        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        mat_src = _read_modules("terrain_materials.py", "prop_materials.py", "pbr_sampling.py")
         self.assertIn('dry_rough_clamp.inputs["To Min"].default_value = 0.76', mat_src)
         self.assertIn('dry_rough_clamp.inputs["To Max"].default_value = 0.95', mat_src)
         terrain_src = (PKG_DIR / "terrain_builder.py").read_text(encoding="utf-8")
@@ -389,8 +396,8 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertIn('GeometryNodeAttributeStatistic', terrain_src)
 
     def test_mix_shader_explicit_index_wiring(self):
-        """Every ShaderNodeMixShader in material_builder.py & atmosphere_builder.py must wire inputs[1] and inputs[2] by index."""
-        for fname in ("material_builder.py", "atmosphere_builder.py"):
+        """Every ShaderNodeMixShader in shader modules must wire inputs[1] and inputs[2] by index."""
+        for fname in ("terrain_materials.py", "prop_materials.py", "atmosphere_builder.py"):
             source = (PKG_DIR / fname).read_text(encoding="utf-8")
             tree = ast.parse(source, filename=fname)
 
@@ -442,7 +449,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
                 )
 
     def test_cycles_water_world_meter_ripples_and_terrain_bump_displacement(self):
-        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        mat_src = _read_modules("terrain_materials.py", "prop_materials.py", "pbr_sampling.py")
         self.assertIn('ShaderNodeLightPath', mat_src)
         self.assertIn('outputs["Is Shadow Ray"]', mat_src)
         self.assertIn('ShaderNodeBsdfTransparent', mat_src)
@@ -462,9 +469,10 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertIn('hue_hi = 0.545 if is_red_foliage else (0.522 if mode == "FOLIAGE"', mat_src)
 
         # Verify water ripple scales inside build_surface_plane_material are realistic world-meter scales (< 15.0)
-        tree = ast.parse(mat_src, filename="material_builder.py")
+        terr_mat_src = (PKG_DIR / "terrain_materials.py").read_text(encoding="utf-8")
+        terr_tree = ast.parse(terr_mat_src, filename="terrain_materials.py")
         water_fn = next(
-            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_surface_plane_material"
+            n for n in terr_tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_surface_plane_material"
         )
         water_scales: list[float] = []
         for node in ast.walk(water_fn):
@@ -485,8 +493,10 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
             self.assertLess(sc, 15.0, f"Water ripple scale {sc} is too high (centimeter aliasing on world meters!)")
 
         # Verify _make_prop_shader skips tangent-space NormalMap on UV-less BOX procedural props
-        prop_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_make_prop_shader")
-        prop_fn_src = ast.get_source_segment(mat_src, prop_fn) or ""
+        prop_mat_src = (PKG_DIR / "prop_materials.py").read_text(encoding="utf-8")
+        prop_tree = ast.parse(prop_mat_src, filename="prop_materials.py")
+        prop_fn = next(n for n in prop_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_make_prop_shader")
+        prop_fn_src = ast.get_source_segment(prop_mat_src, prop_fn) or ""
         self.assertNotIn("ShaderNodeNormalMap", prop_fn_src)
         # Verify v0.9.0 crisp water wave contrast, fissured bark, broken-up ruin moss, and inset inland water slab
         self.assertIn('fine_bump.inputs["Strength"].default_value = 0.135', mat_src)
@@ -497,7 +507,8 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertIn('0.465', atmo_src)
 
     def test_tree_materials_ruin_grounding_and_data_driven_scatter(self):
-        prop_src = (PKG_DIR / "prop_builder.py").read_text(encoding="utf-8")
+        prop_src = _read_modules("prop_builder.py", "prop_meshes.py", "scan_importer.py", "ecology_rules.py")
+        mesh_src = (PKG_DIR / "prop_meshes.py").read_text(encoding="utf-8")
 
         # 1. No GeometryNodeSetMaterial, no .materials.clear(), no legacy post-hoc material wrapper
         self.assertNotIn("GeometryNodeSetMaterial", prop_src)
@@ -516,9 +527,9 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
             self.assertNotIn(forbidden, prop_src, f"Hardcoded scatter symbol '{forbidden}' must be removed")
 
         # 3. Verify _finalize_prop_mesh attaches materials BEFORE bm.to_mesh() and BEFORE setting poly.material_index
-        fin_start = prop_src.index("def _finalize_prop_mesh(")
-        fin_end = prop_src.index("def _add_curved_branch(")
-        fin_body = prop_src[fin_start:fin_end]
+        fin_start = mesh_src.index("def _finalize_prop_mesh(")
+        fin_end = mesh_src.index("def _add_curved_branch(")
+        fin_body = mesh_src[fin_start:fin_end]
         idx_append = fin_body.index("mesh.materials.append(mat)")
         idx_to_mesh = fin_body.index("bm.to_mesh(mesh)")
         idx_poly_mat = fin_body.index("poly.material_index =")
@@ -532,15 +543,15 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertIn("_measure_collection_footprint_radius", prop_src)
         self.assertIn("measured_layers.sort(key=lambda item: (item[0].scatter_order, -item[2]))", prop_src)
 
-        # 5. Verify RUIN_PILLAR plinth, 3 distinct architectural variants, slope-safe tree roots, and canopy spacing
+        # 5. Verify RUIN_PILLAR plinth, 3 distinct architectural variants, hybrid trees, and dynamic canopy spacing
         self.assertIn("((plinth_w, 0.16, 0.84), (2.10, 0.76, 0.36))", prop_src)
         self.assertIn("z_cursor = 0.94", prop_src)
         self.assertIn("if variant_kind == 0:", prop_src)
         self.assertIn("elif variant_kind == 1:", prop_src)
         self.assertIn("if variant_kind == 2:", prop_src)
         self.assertNotIn("r_reach = rng.uniform(1.50, 2.30)", prop_src)
-        self.assertIn("knee_count = rng.randint(0, 3)", prop_src)
-        self.assertIn("max(layer.min_distance, min(5.2, measured_r * avg_scale * 1.15))", prop_src)
+        self.assertIn("build_hybrid_tree_prototype(", prop_src)
+        self.assertIn("compute_layer_effective_spacing(", prop_src)
         # Verify arching multi-segment fern fronds (3 segments / 4 vertex rows) & ankle-height groundcover (< 0.65m)
         self.assertIn("def _add_arching_frond(", prop_src)
         self.assertIn("def _build_fern_rosette_mesh(", prop_src)
@@ -645,7 +656,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         ):
             self.assertIn(attr_name, terrain_src)
 
-        prop_src = (PKG_DIR / "prop_builder.py").read_text(encoding="utf-8")
+        prop_src = _read_modules("prop_builder.py", "prop_meshes.py")
         for node_name in (
             "GeometryNodeProximity",
             "GeometryNodeDeleteGeometry",
@@ -655,7 +666,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         ):
             self.assertIn(node_name, prop_src)
 
-        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        mat_src = _read_modules("terrain_materials.py", "prop_materials.py", "pbr_sampling.py")
         for token in (
             "biome_shoreline_mask",
             "ShaderNodeVolumeAbsorption",
@@ -726,7 +737,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
 
     def test_blender_53_compatibility_riverbed_and_litter_balance(self):
         # 1. Submerged riverbed silt/gravel override via biome_water_signed_dist + water absorption + crystal dispersion
-        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        mat_src = _read_modules("terrain_materials.py", "prop_materials.py", "pbr_sampling.py")
         self.assertIn('water_dist_attr.attribute_name = "biome_water_signed_dist"', mat_src)
         self.assertIn('submerged_depth_map.inputs["From Min"].default_value = -2.5', mat_src)
         self.assertIn('vol_abs.inputs["Density"].default_value = 0.26', mat_src)
@@ -879,7 +890,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
 
     def test_wispy_fog_root_flares_and_distant_horizon_vista(self):
         # 1. Wispy water-hugging fog (peak <= 0.0025, low-floor mist noise To Min <= 0.15)
-        atmo_src = (PKG_DIR / "atmosphere_builder.py").read_text(encoding="utf-8")
+        atmo_src = _read_modules("atmosphere_builder.py", "camera_builder.py")
         self.assertIn("effective_fog = min(0.0022,", atmo_src)
         self.assertIn('mist_mod.inputs["To Min"].default_value = 0.08', atmo_src)
         self.assertIn('cam_obj.data.clip_end = max(3500.0, terrain_spec.size * 22.0)', atmo_src)
@@ -892,7 +903,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
 
         # 3. Seamless Distant Horizon Vista Skirt (>= 5x hero tile) + ShaderNodeCameraData aerial perspective
         terr_src = (PKG_DIR / "terrain_builder.py").read_text(encoding="utf-8")
-        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        mat_src = _read_modules("terrain_materials.py", "prop_materials.py")
         ba_src = (PKG_DIR / "biome_assembler.py").read_text(encoding="utf-8")
         self.assertIn('def create_distant_horizon_object(', terr_src)
         self.assertIn('horizon_size = max(1200.0, float(spec.size) * 8.0)', terr_src)
@@ -905,17 +916,9 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertIn('build_distant_horizon_material(', ba_src)
 
     def test_biome_agnostic_collars_horizon_elevation_and_camera_balance(self):
-        # 1. Non-forest trunk_collar_col filtering via get_trunk_collar_asset_kinds (executed via AST without bpy)
+        # 1. Non-forest trunk_collar_col filtering via direct pure-Python ecology_rules import
         prop_src = (PKG_DIR / "prop_builder.py").read_text(encoding="utf-8")
-        prop_ast = ast.parse(prop_src, filename="prop_builder.py")
-        helper_ns: dict = {}
-        for node in prop_ast.body:
-            if isinstance(node, ast.Assign):
-                if any(isinstance(t, ast.Name) and t.id == "_VEGETATED_GROUNDCOVER_STYLES" for t in node.targets):
-                    exec(compile(ast.Module(body=[node], type_ignores=[]), "prop_builder.py", "exec"), helper_ns)
-            elif isinstance(node, ast.FunctionDef) and node.name == "get_trunk_collar_asset_kinds":
-                exec(compile(ast.Module(body=[node], type_ignores=[]), "prop_builder.py", "exec"), helper_ns)
-        get_collar_kinds = helper_ns["get_trunk_collar_asset_kinds"]
+        get_collar_kinds = ecology_rules.get_trunk_collar_asset_kinds
 
         for non_forest in ("ARID_SCRUB_PEBBLES", "SNOW_ICE_SHARDS", "VOLCANIC_RUBBLE"):
             kinds = get_collar_kinds(non_forest)
@@ -937,7 +940,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertNotIn('if layer.archetype == "CONIFER_TREE" and crown_shape == "BROADLEAF_DOME":', prop_src)
 
         # 3. Tree-less distant horizon shading skips canopy mottling and uses pure terrain palette
-        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        mat_src = (PKG_DIR / "terrain_materials.py").read_text(encoding="utf-8")
         self.assertIn("has_live_trees = bool(canopy_cols)", mat_src)
         self.assertIn("if has_live_trees:", mat_src)
         self.assertIn("get_socket(slope_base.inputs, \"A\", socket_type=\"RGBA\").default_value = rgba(terrain_mat_spec.lowland_color)", mat_src)
@@ -1033,17 +1036,8 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertEqual(shortlist["models"][0]["id"], "red_sandstone_rock_01")
 
     def test_deep_biome_agnostic_weathering_routing_night_hdri_and_camera(self):
-        # 1. Execute get_biome_weathering_profile() from material_builder.py via AST without bpy
-        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
-        mat_ast = ast.parse(mat_src, filename="material_builder.py")
-        ns: dict = {"TerrainMaterialSpec": schema.TerrainMaterialSpec, "Any": object}
-        for node in mat_ast.body:
-            if isinstance(node, ast.Assign):
-                if any(isinstance(t, ast.Name) and t.id == "_VEGETATED_GROUNDCOVER_STYLES" for t in node.targets):
-                    exec(compile(ast.Module(body=[node], type_ignores=[]), "material_builder.py", "exec"), ns)
-            elif isinstance(node, ast.FunctionDef) and node.name == "get_biome_weathering_profile":
-                exec(compile(ast.Module(body=[node], type_ignores=[]), "material_builder.py", "exec"), ns)
-        get_weathering = ns["get_biome_weathering_profile"]
+        # 1. Direct pure-Python call to ecology_rules.get_biome_weathering_profile() (no bpy or AST exec needed!)
+        get_weathering = ecology_rules.get_biome_weathering_profile
 
         desert_mat = schema.TerrainMaterialSpec(
             lowland_color=(0.56, 0.36, 0.18),
@@ -1072,6 +1066,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertGreater(forest_w["ruin_accent_color"][1], forest_w["ruin_accent_color"][0])
 
         # Verify biome-derived riverbed, glossy peak roughness preservation, and scaled horizon crest_map
+        mat_src = (PKG_DIR / "terrain_materials.py").read_text(encoding="utf-8")
         self.assertIn("bed_dark = tuple(", mat_src)
         self.assertIn("if spec.peak_roughness < 0.65:", mat_src)
         self.assertIn("crest_lo = hs * max(0.95, terrain_mat_spec.peak_height_ratio * 1.85)", mat_src)
@@ -1079,7 +1074,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         # 2. Dry-biome 3D rock routing, NONE rubble gating, and landform-matched horizon inner seam
         prop_src = (PKG_DIR / "prop_builder.py").read_text(encoding="utf-8")
         self.assertIn("has_liquid_water: bool = True", prop_src)
-        self.assertIn('if has_liquid_water and shore_col is not None and ("rock" in mid_low or "boulder" in mid_low):', prop_src)
+        self.assertIn("select_groundcover_scan_bucket(", prop_src)
         self.assertIn('if style_key != "NONE":', prop_src)
         terr_src = (PKG_DIR / "terrain_builder.py").read_text(encoding="utf-8")
         self.assertIn("rim_anchor_ratios = {", terr_src)
@@ -1112,7 +1107,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertNotIn("bright_midday_meadow", night_ids)
 
         # 4. Wide/telephoto camera lens support, coastal/open-horizon vistas, and heavy storm fog/dust support
-        atmo_src = (PKG_DIR / "atmosphere_builder.py").read_text(encoding="utf-8")
+        atmo_src = _read_modules("atmosphere_builder.py", "camera_builder.py")
         self.assertIn("cinematic_lens = max(20.0, min(75.0, float(focal_length or 38.0)))", atmo_src)
         self.assertIn('"Coastal Cliff Vista"', atmo_src)
         self.assertIn('"Open Horizon Vista"', atmo_src)
@@ -1206,8 +1201,8 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertGreaterEqual(shrub_o2.min_scale, 0.45)
         self.assertLessEqual(shrub_o2.max_scale, 1.65)
 
-        prop_src = (PKG_DIR / "prop_builder.py").read_text(encoding="utf-8")
-        mat_src = (PKG_DIR / "material_builder.py").read_text(encoding="utf-8")
+        prop_src = _read_modules("prop_builder.py", "prop_meshes.py", "scan_importer.py")
+        mat_src = _read_modules("pbr_sampling.py", "prop_materials.py")
         self.assertIn("def _add_base_rubble_skirt(", prop_src)
         self.assertGreaterEqual(prop_src.count("_add_base_rubble_skirt("), 4, "Expected rubble skirt helper used by BOULDER, ROCK_SPIRE, and RUIN_PILLAR")
         self.assertIn("gc_obstacles = _join_points(obstacle_pts + understory_pts", prop_src)
