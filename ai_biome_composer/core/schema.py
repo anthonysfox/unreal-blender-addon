@@ -175,6 +175,8 @@ class TerrainSpec:
     terrace_steps: int = 0
     terrace_strength: float = 0.0
     valley_depth: float = 0.35
+    erosion_strength: float = 0.65
+    talus_angle_deg: float = 36.0
     seed: int = 42
 
     @classmethod
@@ -196,6 +198,8 @@ class TerrainSpec:
             terrace_steps=_clamp_int(d.get("terrace_steps"), 0, 24, 0),
             terrace_strength=_clamp(d.get("terrace_strength"), 0.0, 1.0, 0.0),
             valley_depth=_clamp(d.get("valley_depth"), -0.5, 1.0, 0.35),
+            erosion_strength=_clamp(d.get("erosion_strength"), 0.0, 1.0, 0.65),
+            talus_angle_deg=_clamp(d.get("talus_angle_deg"), 22.0, 52.0, 36.0),
             seed=_clamp_int(d.get("seed"), 0, 99999, 42),
         )
 
@@ -607,6 +611,8 @@ def get_biome_response_schema() -> dict[str, Any]:
                     "terrace_steps": {"type": "INTEGER", "description": "Number of geological strata steps (0 for smooth, 5-14 for canyons/mesas/basalt)."},
                     "terrace_strength": {"type": "NUMBER", "description": "Blend weight of geological terracing (0.0-0.85)."},
                     "valley_depth": {"type": "NUMBER", "description": "Central valley/basin carving (-0.2 for central peak/island, 0.2-0.75 for valley/canyon/lake basin)."},
+                    "erosion_strength": {"type": "NUMBER", "description": "Hydraulic & thermal erosion intensity 0.0..1.0 (0.75-0.95 for carved canyons/alpine ridges, 0.50-0.70 for river valleys/calderas, 0.20-0.40 for soft meadows/dunes)."},
+                    "talus_angle_deg": {"type": "NUMBER", "description": "Thermal scree/talus repose angle in degrees 22..52 (38-46 for steep bedrock cliffs, 26-33 for loose sand dunes/scree hills)."},
                     "seed": {"type": "INTEGER", "description": "Random seed offset."},
                 },
                 "required": [

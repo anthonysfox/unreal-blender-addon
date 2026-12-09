@@ -591,6 +591,32 @@ def create_ecosystem_node_group(
     shore_attr = _named_attr("biome_shoreline_mask", "FLOAT", -680)
     moisture_attr = _named_attr("biome_moisture", "FLOAT", -820)
     corridor_attr = _named_attr("biome_view_corridor", "FLOAT", -960)
+    flow_attr = _named_attr("biome_erosion_flow", "FLOAT", -1100)
+    talus_attr = _named_attr("biome_talus", "FLOAT", -1240)
+    wear_attr = _named_attr("biome_wear", "FLOAT", -1380)
+
+    # Combined hydraulic drainage flow + local concavity moisture for gully/arroyo vegetation affinity
+    flow_moist = nodes.new("ShaderNodeMath")
+    flow_moist.operation = "MULTIPLY"
+    flow_moist.use_clamp = True
+    flow_moist.location = (-1320, -1040)
+    flow_moist.inputs[1].default_value = 0.92
+    links.new(flow_attr, flow_moist.inputs[0])
+
+    wet_gully_ms = nodes.new("ShaderNodeMath")
+    wet_gully_ms.operation = "MAXIMUM"
+    wet_gully_ms.use_clamp = True
+    wet_gully_ms.location = (-1140, -900)
+    links.new(moisture_attr, wet_gully_ms.inputs[0])
+    links.new(flow_moist.outputs["Value"], wet_gully_ms.inputs[1])
+    wet_gully_attr = wet_gully_ms.outputs["Value"]
+
+    not_scoured_rock = nodes.new("FunctionNodeCompare")
+    not_scoured_rock.data_type = "FLOAT"
+    not_scoured_rock.operation = "LESS_EQUAL"
+    not_scoured_rock.location = (-1320, -1380)
+    links.new(wear_attr, get_socket(not_scoured_rock.inputs, "A", socket_type="VALUE"))
+    get_socket(not_scoured_rock.inputs, "B", socket_type="VALUE").default_value = 0.72
 
     not_submerged = nodes.new("FunctionNodeBooleanMath")
     not_submerged.operation = "NOT"
@@ -664,6 +690,8 @@ def create_ecosystem_node_group(
         clump_from_max: float = 0.62,
         clump_to_min: float = 0.02,
         clump_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        talus_affinity: float = 0.0,
+        avoid_high_wear: bool = False,
         apply_camera_keepout: bool = False,
     ) -> tuple[Any, Any]:
         """Build one complete ecologically-aware scatter branch returning (instances_geo, placed_points_geo)."""
@@ -701,6 +729,14 @@ def create_ecosystem_node_group(
         links.new(sel_h.outputs["Boolean"], sel_cur.inputs[0])
         links.new(cmp_slope.outputs["Result"], sel_cur.inputs[1])
         sel_sock = sel_cur.outputs["Boolean"]
+
+        if avoid_high_wear:
+            sel_wear = nodes.new("FunctionNodeBooleanMath")
+            sel_wear.operation = "AND"
+            sel_wear.location = (-440, y_row + 90)
+            links.new(sel_sock, sel_wear.inputs[0])
+            links.new(not_scoured_rock.outputs["Result"], sel_wear.inputs[1])
+            sel_sock = sel_wear.outputs["Boolean"]
 
         if shoreline_only:
             cmp_shore = nodes.new("FunctionNodeCompare")
@@ -791,7 +827,33 @@ def create_ecosystem_node_group(
             clump_map.inputs["To Min"].default_value = float(clump_to_min)
             clump_map.inputs["To Max"].default_value = 1.0
             links.new(clump_noise.outputs["Fac"], clump_map.inputs["Value"])
-            links.new(clump_map.outputs["Result"], dist.inputs["Density Factor"])
+            dens_fac_sock = clump_map.outputs["Result"]
+            if talus_affinity > 0.01:
+                talus_boost = nodes.new("ShaderNodeMath")
+                talus_boost.operation = "MULTIPLY"
+                talus_boost.use_clamp = True
+                talus_boost.location = (-280, y_row + 540)
+                talus_boost.inputs[1].default_value = float(talus_affinity)
+                links.new(talus_attr, talus_boost.inputs[0])
+
+                talus_max = nodes.new("ShaderNodeMath")
+                talus_max.operation = "MAXIMUM"
+                talus_max.use_clamp = True
+                talus_max.location = (-140, y_row + 460)
+                links.new(dens_fac_sock, talus_max.inputs[0])
+                links.new(talus_boost.outputs["Value"], talus_max.inputs[1])
+                dens_fac_sock = talus_max.outputs["Value"]
+            links.new(dens_fac_sock, dist.inputs["Density Factor"])
+        elif talus_affinity > 0.01 and "Density Factor" in dist.inputs:
+            talus_only = nodes.new("ShaderNodeMapRange")
+            talus_only.location = (-280, y_row + 380)
+            talus_only.clamp = True
+            talus_only.inputs["From Min"].default_value = 0.0
+            talus_only.inputs["From Max"].default_value = 1.0
+            talus_only.inputs["To Min"].default_value = max(0.15, 1.0 - float(talus_affinity) * 0.75)
+            talus_only.inputs["To Max"].default_value = 1.0
+            links.new(talus_attr, talus_only.inputs["Value"])
+            links.new(talus_only.outputs["Result"], dist.inputs["Density Factor"])
         links.new(seed_add.outputs["Value"], dist.inputs["Seed"])
 
         # Capture terrain normal onto distributed points so filtering via DeleteGeometry preserves normals cleanly
@@ -958,7 +1020,7 @@ def create_ecosystem_node_group(
             moist_ok.data_type = "FLOAT"
             moist_ok.operation = "GREATER_THAN"
             moist_ok.location = (1020, y_row - 380)
-            links.new(moisture_attr, get_socket(moist_ok.inputs, "A", socket_type="VALUE"))
+            links.new(wet_gully_attr, get_socket(moist_ok.inputs, "A", socket_type="VALUE"))
             get_socket(moist_ok.inputs, "B", socket_type="VALUE").default_value = 0.36
 
             good_spot = nodes.new("FunctionNodeBooleanMath")
@@ -1001,14 +1063,14 @@ def create_ecosystem_node_group(
             links.new(del_dry_cond.outputs["Boolean"], del_dry.inputs["Selection"])
             pts_geo = del_dry.outputs["Geometry"]
 
-        # 7b. Moisture-hollows bias (MOIST_HOLLOWS placement rule)
+        # 7b. Moisture & hydraulic drainage gully bias (MOIST_HOLLOWS placement rule)
         if moisture_only:
             moist_req = nodes.new("FunctionNodeCompare")
             moist_req.data_type = "FLOAT"
             moist_req.operation = "LESS_THAN"
             moist_req.location = (1020, y_row - 380)
-            links.new(moisture_attr, get_socket(moist_req.inputs, "A", socket_type="VALUE"))
-            get_socket(moist_req.inputs, "B", socket_type="VALUE").default_value = 0.38
+            links.new(wet_gully_attr, get_socket(moist_req.inputs, "A", socket_type="VALUE"))
+            get_socket(moist_req.inputs, "B", socket_type="VALUE").default_value = 0.36
 
             del_moist = nodes.new("GeometryNodeDeleteGeometry")
             del_moist.domain = "POINT"
@@ -1157,8 +1219,18 @@ def create_ecosystem_node_group(
         use_outcrop_clump = layer.archetype in {"BOULDER", "ROCK_SPIRE", "SHRUB", "ICE_CRYSTAL"} and rule != "NEAR_PRIMARY"
         outcrop_clump_scale = (0.065 + 0.01 * ((seed_step // 53) % 4)) if use_outcrop_clump else None
         eff_density = min(0.35, base_dens * 1.75) if use_outcrop_clump else base_dens
-        # Support UNDER_CANOPY cleanly on both order-2 and order-3 mid-story shrubs (falling back to moisture if no canopies exist)
-        use_moisture_fallback = (rule == "MOIST_HOLLOWS") or (rule == "UNDER_CANOPY" and canopy_ref is None)
+        style_key_upper = (groundcover_style or "FOREST_MOSS_FERNS").strip().upper()
+        is_vegetated_biome = style_key_upper in VEGETATED_GROUNDCOVER_STYLES
+        layer_talus_affinity = 0.88 if layer.archetype == "BOULDER" else 0.0
+        is_soil_vegetation = layer.archetype in {"BROADLEAF_TREE", "CONIFER_TREE"} or (
+            layer.archetype == "SHRUB" and is_vegetated_biome
+        )
+        # Support UNDER_CANOPY cleanly on both order-2 and order-3 mid-story shrubs (falling back to flow+moisture if no canopies exist)
+        use_moisture_fallback = (
+            (rule == "MOIST_HOLLOWS")
+            or (rule == "UNDER_CANOPY" and canopy_ref is None)
+            or (layer.archetype == "SHRUB" and is_vegetated_biome and rule == "OPEN" and canopy_ref is None)
+        )
 
         inst_out, pts_out = _build_scatter_branch(
             prop_col=col,
@@ -1189,6 +1261,8 @@ def create_ecosystem_node_group(
             clump_from_max=0.62,
             clump_to_min=0.04,
             clump_offset=(seed_step * 3.1, -seed_step * 2.3, seed_step * 1.3),
+            talus_affinity=layer_talus_affinity,
+            avoid_high_wear=is_soil_vegetation,
             apply_camera_keepout=(layer.scatter_order in {1, 2, 3}),
         )
         all_instances.append(inst_out)
@@ -1365,6 +1439,8 @@ def create_ecosystem_node_group(
             clump_to_min=0.0,
             clump_offset=(11.0, 17.0, 3.0),
             moisture_or_canopy_affinity=t2_combined,
+            moisture_only=(t2_combined is None),
+            avoid_high_wear=True,
             avoid_points=gc_obstacles,
             avoid_radius=0.75,
         )
@@ -1372,7 +1448,7 @@ def create_ecosystem_node_group(
         row_y -= 720.0
         seed_step += 53
 
-    # Community B: Sunlit Clearings Fine Wispy Grass / Sedge Drifts
+    # Community B: Sunlit Clearings Fine Wispy Grass / Sedge Drifts (thinned off freshly scoured bare bedrock ribs!)
     if gc_grass_col is not None:
         grass_inst, _ = _build_scatter_branch(
             prop_col=gc_grass_col,
@@ -1392,6 +1468,7 @@ def create_ecosystem_node_group(
             clump_from_max=0.62,
             clump_to_min=0.0,
             clump_offset=(47.0, -31.0, 13.0),
+            avoid_high_wear=True,
             avoid_points=gc_obstacles,
             avoid_radius=0.70,
         )
@@ -1399,8 +1476,9 @@ def create_ecosystem_node_group(
         row_y -= 720.0
         seed_step += 53
 
-    # Community C: Under-Canopy Leaf Litter, Twigs & Woodland Pebbles (organic drifts letting soil, grass & ferns breathe!)
+    # Community C: Under-Canopy Leaf Litter / Arid-Volcanic-Alpine Scree Debris (boosted along talus aprons in rocky biomes!)
     if groundcover_col is not None:
+        debris_talus = 0.85 if style_key not in VEGETATED_GROUNDCOVER_STYLES else 0.0
         gc_inst, _ = _build_scatter_branch(
             prop_col=groundcover_col,
             density=1.4,
@@ -1419,6 +1497,7 @@ def create_ecosystem_node_group(
             clump_from_max=0.68,
             clump_to_min=0.0,
             clump_offset=(-63.0, 52.0, -19.0),
+            talus_affinity=debris_talus,
             avoid_points=gc_obstacles,
             avoid_radius=0.75,
         )

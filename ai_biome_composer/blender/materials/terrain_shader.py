@@ -61,6 +61,18 @@ def build_terrain_material(
     moisture_attr.attribute_name = "biome_moisture"
     moisture_attr.location = (320, 420)
 
+    flow_attr = nodes.new("ShaderNodeAttribute")
+    flow_attr.attribute_name = "biome_erosion_flow"
+    flow_attr.location = (320, 620)
+
+    talus_attr = nodes.new("ShaderNodeAttribute")
+    talus_attr.attribute_name = "biome_talus"
+    talus_attr.location = (-360, 640)
+
+    wear_attr = nodes.new("ShaderNodeAttribute")
+    wear_attr.attribute_name = "biome_wear"
+    wear_attr.location = (-560, 560)
+
     macro_noise = nodes.new("ShaderNodeTexNoise")
     macro_noise.location = (-1400, -240)
     macro_noise.inputs["Scale"].default_value = 0.04 if not is_stylized else 0.06
@@ -192,7 +204,7 @@ def build_terrain_material(
         get_socket(mix_low_mid.inputs, "B", socket_type="RGBA").default_value = rgba(spec.midland_color)
     links.new(mid_mask.outputs["Result"], get_socket(mix_low_mid.inputs, "Factor", socket_type="VALUE"))
 
-    # 2. Steep Cliff Mask & Rock Layer
+    # 2. Steep Cliff Mask + Bedrock Wear (biome_wear reveals scoured underlying rock strata on eroded ridges & ribs!)
     slope_pad = 0.14 if not is_stylized else 0.05
     cliff_mask = nodes.new("ShaderNodeMapRange")
     cliff_mask.location = (-560, 320)
@@ -203,6 +215,20 @@ def build_terrain_material(
     cliff_mask.inputs["To Min"].default_value = 1.0
     cliff_mask.inputs["To Max"].default_value = 0.0
     links.new(sep_norm.outputs["Z"], cliff_mask.inputs["Value"])
+
+    wear_boost = nodes.new("ShaderNodeMath")
+    wear_boost.operation = "MULTIPLY"
+    wear_boost.location = (-360, 520)
+    wear_boost.inputs[1].default_value = 0.54 if not is_stylized else 0.30
+    links.new(wear_attr.outputs["Fac"], wear_boost.inputs[0])
+
+    eff_cliff_mask = nodes.new("ShaderNodeMath")
+    eff_cliff_mask.operation = "ADD"
+    eff_cliff_mask.use_clamp = True
+    eff_cliff_mask.location = (-160, 320)
+    links.new(cliff_mask.outputs["Result"], eff_cliff_mask.inputs[0])
+    links.new(wear_boost.outputs["Value"], eff_cliff_mask.inputs[1])
+    cliff_fac_sock = eff_cliff_mask.outputs["Value"]
 
     if cliff_pbr_col is not None:
         # Modulate real Poly Haven cliff PBR by horizontal RIDGED_MULTIFRACTAL rock strata (0.62..1.25)
@@ -242,7 +268,7 @@ def build_terrain_material(
         get_socket(mix_ground_cliff.inputs, "A", socket_type="RGBA"),
     )
     links.new(cliff_col_sock, get_socket(mix_ground_cliff.inputs, "B", socket_type="RGBA"))
-    links.new(cliff_mask.outputs["Result"], get_socket(mix_ground_cliff.inputs, "Factor", socket_type="VALUE"))
+    links.new(cliff_fac_sock, get_socket(mix_ground_cliff.inputs, "Factor", socket_type="VALUE"))
 
     # 3. High-altitude Peak / Snow / Ridge mask
     peak_pad = 0.10 if not is_stylized else 0.04
@@ -283,7 +309,56 @@ def build_terrain_material(
 
     albedo_sock = get_socket(mix_peak.outputs, "Result", socket_type="RGBA")
 
-    # 4. Macro anti-tiling breakup + moisture gully richness + AO crevices
+    # 3b. Cliff-Base Talus & Scree Aprons (biome_talus blends loose gritty rock/sediment debris fans at cliff bases!)
+    scree_noise = nodes.new("ShaderNodeTexNoise")
+    scree_noise.location = (-1400, -1320)
+    scree_noise.inputs["Scale"].default_value = 13.5 if not is_stylized else 2.2
+    scree_noise.inputs["Detail"].default_value = 9.0 if not is_stylized else 3.0
+    scree_noise.inputs["Roughness"].default_value = 0.74 if not is_stylized else 0.45
+    links.new(geom.outputs["Position"], scree_noise.inputs["Vector"])
+
+    talus_grit = nodes.new("ShaderNodeMapRange")
+    talus_grit.location = (180, 560)
+    talus_grit.clamp = True
+    talus_grit.inputs["To Min"].default_value = 0.72
+    talus_grit.inputs["To Max"].default_value = 1.28
+    links.new(scree_noise.outputs["Fac"], talus_grit.inputs["Value"])
+
+    talus_base_mix = nodes.new("ShaderNodeMix")
+    talus_base_mix.data_type = "RGBA"
+    talus_base_mix.location = (180, 420)
+    get_socket(talus_base_mix.inputs, "Factor", socket_type="VALUE").default_value = 0.58
+    if cliff_pbr_col is not None and low_pbr_col is not None:
+        links.new(low_pbr_col, get_socket(talus_base_mix.inputs, "A", socket_type="RGBA"))
+        links.new(cliff_pbr_col, get_socket(talus_base_mix.inputs, "B", socket_type="RGBA"))
+    else:
+        get_socket(talus_base_mix.inputs, "A", socket_type="RGBA").default_value = rgba(weathering["talus_color"])
+        links.new(cliff_col_sock, get_socket(talus_base_mix.inputs, "B", socket_type="RGBA"))
+
+    talus_shaded = nodes.new("ShaderNodeMix")
+    talus_shaded.data_type = "RGBA"
+    talus_shaded.blend_type = "MULTIPLY"
+    talus_shaded.location = (380, 480)
+    get_socket(talus_shaded.inputs, "Factor", socket_type="VALUE").default_value = 0.55 if not is_stylized else 0.25
+    links.new(get_socket(talus_base_mix.outputs, "Result", socket_type="RGBA"), get_socket(talus_shaded.inputs, "A", socket_type="RGBA"))
+    links.new(talus_grit.outputs["Result"], get_socket(talus_shaded.inputs, "B", socket_type="RGBA"))
+
+    talus_strength = nodes.new("ShaderNodeMath")
+    talus_strength.operation = "MULTIPLY"
+    talus_strength.use_clamp = True
+    talus_strength.location = (380, 640)
+    talus_strength.inputs[1].default_value = 0.72 if not is_stylized else 0.42
+    links.new(talus_attr.outputs["Fac"], talus_strength.inputs[0])
+
+    mix_talus = nodes.new("ShaderNodeMix")
+    mix_talus.data_type = "RGBA"
+    mix_talus.location = (560, 280)
+    links.new(talus_strength.outputs["Value"], get_socket(mix_talus.inputs, "Factor", socket_type="VALUE"))
+    links.new(albedo_sock, get_socket(mix_talus.inputs, "A", socket_type="RGBA"))
+    links.new(get_socket(talus_shaded.outputs, "Result", socket_type="RGBA"), get_socket(mix_talus.inputs, "B", socket_type="RGBA"))
+    albedo_sock = get_socket(mix_talus.outputs, "Result", socket_type="RGBA")
+
+    # 4. Macro anti-tiling breakup + hydraulic flow & concavity gully richness + AO crevices
     if not is_stylized:
         has_real_pbr = low_pbr_col is not None or cliff_pbr_col is not None
         var_range = nodes.new("ShaderNodeMapRange")
@@ -300,20 +375,35 @@ def build_terrain_material(
         links.new(albedo_sock, get_socket(albedo_var.inputs, "A", socket_type="RGBA"))
         links.new(var_range.outputs["Result"], get_socket(albedo_var.inputs, "B", socket_type="RGBA"))
 
-        # Subtle richer darkening in concave drainage gullies (biome-matched tint — never green in desert/snow/volcanic!)
+        # Combine concavity moisture + hydraulic biome_erosion_flow inside carved drainage gullies (100% biome-matched tint!)
+        moist_gully = nodes.new("ShaderNodeMath")
+        moist_gully.operation = "MULTIPLY"
+        moist_gully.use_clamp = True
+        moist_gully.location = (520, 420)
+        moist_gully.inputs[1].default_value = 0.24
+        links.new(moisture_attr.outputs["Fac"], moist_gully.inputs[0])
+
+        flow_gully = nodes.new("ShaderNodeMath")
+        flow_gully.operation = "MULTIPLY"
+        flow_gully.use_clamp = True
+        flow_gully.location = (520, 580)
+        flow_gully.inputs[1].default_value = 0.44
+        links.new(flow_attr.outputs["Fac"], flow_gully.inputs[0])
+
+        gully_fac = nodes.new("ShaderNodeMath")
+        gully_fac.operation = "MAXIMUM"
+        gully_fac.use_clamp = True
+        gully_fac.location = (680, 480)
+        links.new(moist_gully.outputs["Value"], gully_fac.inputs[0])
+        links.new(flow_gully.outputs["Value"], gully_fac.inputs[1])
+
         gully_dark = nodes.new("ShaderNodeMix")
         gully_dark.data_type = "RGBA"
         gully_dark.blend_type = "MULTIPLY"
         gully_dark.location = (840, 340)
-        gully_fac = nodes.new("ShaderNodeMath")
-        gully_fac.operation = "MULTIPLY"
-        gully_fac.use_clamp = True
-        gully_fac.location = (600, 420)
-        gully_fac.inputs[1].default_value = 0.25
-        links.new(moisture_attr.outputs["Fac"], gully_fac.inputs[0])
         links.new(gully_fac.outputs["Value"], get_socket(gully_dark.inputs, "Factor", socket_type="VALUE"))
         links.new(get_socket(albedo_var.outputs, "Result", socket_type="RGBA"), get_socket(gully_dark.inputs, "A", socket_type="RGBA"))
-        get_socket(gully_dark.inputs, "B", socket_type="RGBA").default_value = weathering["gully_tint"]
+        get_socket(gully_dark.inputs, "B", socket_type="RGBA").default_value = weathering["flow_channel_tint"]
 
         ao = nodes.new("ShaderNodeAmbientOcclusion")
         ao.samples = 8
@@ -397,7 +487,7 @@ def build_terrain_material(
         links.new(cliff_pbr_rough, get_socket(rough_gc.inputs, "B", socket_type="VALUE"))
     else:
         get_socket(rough_gc.inputs, "B", socket_type="VALUE").default_value = spec.cliff_roughness
-    links.new(cliff_mask.outputs["Result"], get_socket(rough_gc.inputs, "Factor", socket_type="VALUE"))
+    links.new(cliff_fac_sock, get_socket(rough_gc.inputs, "Factor", socket_type="VALUE"))
 
     rough_peak = nodes.new("ShaderNodeMix")
     rough_peak.data_type = "FLOAT"
@@ -442,6 +532,15 @@ def build_terrain_material(
         links.new(get_socket(rough_peak.outputs, "Result", socket_type="VALUE"), dry_rough_clamp.inputs["Value"])
         rough_out_sock = dry_rough_clamp.outputs["Result"]
 
+    # Talus aprons stay gritty matte (0.86..0.95) so loose crushed scree never looks slick
+    talus_matte = nodes.new("ShaderNodeMix")
+    talus_matte.data_type = "FLOAT"
+    talus_matte.location = (1060, -320)
+    links.new(talus_attr.outputs["Fac"], get_socket(talus_matte.inputs, "Factor", socket_type="VALUE"))
+    links.new(rough_out_sock, get_socket(talus_matte.inputs, "A", socket_type="VALUE"))
+    get_socket(talus_matte.inputs, "B", socket_type="VALUE").default_value = 0.91
+    rough_out_sock = get_socket(talus_matte.outputs, "Result", socket_type="VALUE")
+
     if wet_mask_sock is not None:
         # Wet shoreline roughness modulated naturally between 0.12 and 0.28
         wet_rough_var = nodes.new("ShaderNodeMapRange")
@@ -478,7 +577,7 @@ def build_terrain_material(
         bump_gc = nodes.new("ShaderNodeMix")
         bump_gc.data_type = "FLOAT"
         bump_gc.location = (700, -920)
-        links.new(cliff_mask.outputs["Result"], get_socket(bump_gc.inputs, "Factor", socket_type="VALUE"))
+        links.new(cliff_fac_sock, get_socket(bump_gc.inputs, "Factor", socket_type="VALUE"))
         links.new(
             low_pbr_bump if low_pbr_bump is not None else med_noise.outputs["Fac"],
             get_socket(bump_gc.inputs, "A", socket_type="VALUE"),
@@ -499,13 +598,22 @@ def build_terrain_material(
             get_socket(bump_gc.inputs, "B", socket_type="VALUE"),
         )
 
+        # Layer granular talus gravel bump across cliff-base scree aprons + crisp flow-channel micro-relief
+        talus_bump_mix = nodes.new("ShaderNodeMix")
+        talus_bump_mix.data_type = "FLOAT"
+        talus_bump_mix.location = (880, -920)
+        links.new(talus_strength.outputs["Value"], get_socket(talus_bump_mix.inputs, "Factor", socket_type="VALUE"))
+        links.new(get_socket(bump_gc.outputs, "Result", socket_type="VALUE"), get_socket(talus_bump_mix.inputs, "A", socket_type="VALUE"))
+        links.new(scree_noise.outputs["Fac"], get_socket(talus_bump_mix.inputs, "B", socket_type="VALUE"))
+        macro_height_sock = get_socket(talus_bump_mix.outputs, "Result", socket_type="VALUE")
+
         # Blend real nor_gl normal maps when available (uses UVMap stored on terrain grid)
         base_normal_sock = None
         if low_pbr_nor is not None or cliff_pbr_nor is not None:
             nor_mix = nodes.new("ShaderNodeMix")
             nor_mix.data_type = "RGBA"
             nor_mix.location = (700, -1160)
-            links.new(cliff_mask.outputs["Result"], get_socket(nor_mix.inputs, "Factor", socket_type="VALUE"))
+            links.new(cliff_fac_sock, get_socket(nor_mix.inputs, "Factor", socket_type="VALUE"))
             if low_pbr_nor is not None:
                 links.new(low_pbr_nor, get_socket(nor_mix.inputs, "A", socket_type="RGBA"))
             else:
@@ -533,7 +641,7 @@ def build_terrain_material(
         macro_bump.location = (1260, -920)
         macro_bump.inputs["Strength"].default_value = min(0.90, max(0.76, spec.bump_strength * 1.15))
         macro_bump.inputs["Distance"].default_value = 0.24
-        links.new(get_socket(bump_gc.outputs, "Result", socket_type="VALUE"), macro_bump.inputs["Height"])
+        links.new(macro_height_sock, macro_bump.inputs["Height"])
         links.new(fine_bump.outputs["Normal"], macro_bump.inputs["Normal"])
         links.new(macro_bump.outputs["Normal"], bsdf.inputs["Normal"])
 
@@ -542,7 +650,7 @@ def build_terrain_material(
         disp_node.location = (1540, -680)
         disp_node.inputs["Midlevel"].default_value = 0.5
         disp_node.inputs["Scale"].default_value = 0.038
-        links.new(get_socket(bump_gc.outputs, "Result", socket_type="VALUE"), disp_node.inputs["Height"])
+        links.new(macro_height_sock, disp_node.inputs["Height"])
         links.new(disp_node.outputs["Displacement"], out.inputs["Displacement"])
         if hasattr(mat, "displacement_method"):
             set_enum_safe(mat, "displacement_method", ("BOTH", "BUMP"))

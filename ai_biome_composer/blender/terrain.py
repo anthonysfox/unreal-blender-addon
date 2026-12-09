@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import bpy
+import numpy as np
 
 from .node_graph import (
     add_interface_socket,
     get_socket,
     link_object_exclusively,
+    logger,
     set_enum_safe,
     set_modifier_input,
 )
+from ..core.erosion_solver import get_erosion_grid_resolution, solve_terrain_erosion
 from ..core.schema import AtmosphereSpec, TerrainSpec, get_performance_budget
 
 
@@ -269,6 +272,7 @@ def create_terrain_node_group(
         ng.is_modifier = True
 
     # Exposed live modifier sliders
+    add_interface_socket(ng, "Geometry", "INPUT", "NodeSocketGeometry")
     add_interface_socket(ng, "Geometry", "OUTPUT", "NodeSocketGeometry")
     add_interface_socket(ng, "Size", "INPUT", "NodeSocketFloat", default_value=spec.size, min_value=10.0, max_value=500.0)
     add_interface_socket(ng, "Viewport Resolution", "INPUT", "NodeSocketInt", default_value=vp_res, min_value=24, max_value=320)
@@ -279,6 +283,8 @@ def create_terrain_node_group(
     add_interface_socket(ng, "Terrace Steps", "INPUT", "NodeSocketInt", default_value=spec.terrace_steps, min_value=0, max_value=32)
     add_interface_socket(ng, "Terrace Strength", "INPUT", "NodeSocketFloat", default_value=spec.terrace_strength, min_value=0.0, max_value=1.0)
     add_interface_socket(ng, "Valley Depth", "INPUT", "NodeSocketFloat", default_value=spec.valley_depth, min_value=-0.8, max_value=1.0)
+    add_interface_socket(ng, "Erosion Mix", "INPUT", "NodeSocketFloat", default_value=1.0, min_value=0.0, max_value=2.0)
+    add_interface_socket(ng, "Bake Base Grid", "INPUT", "NodeSocketBool", default_value=False)
     add_interface_socket(ng, "Water Level Z", "INPUT", "NodeSocketFloat", default_value=water_level_z, min_value=-200.0, max_value=200.0)
     add_interface_socket(ng, "Has Surface Plane", "INPUT", "NodeSocketBool", default_value=has_surface)
     add_interface_socket(ng, "Has Liquid Water", "INPUT", "NodeSocketBool", default_value=has_liquid_water)
@@ -292,7 +298,7 @@ def create_terrain_node_group(
     group_in.location = (-1800, 0)
 
     group_out = nodes.new("NodeGroupOutput")
-    group_out.location = (2700, 260)
+    group_out.location = (3100, 260)
 
     # 1. Viewport vs Render Resolution LOD switch
     is_vp = nodes.new("GeometryNodeIsViewport")
@@ -306,7 +312,30 @@ def create_terrain_node_group(
     links.new(group_in.outputs["Viewport Resolution"], get_socket(res_switch.inputs, "True", socket_type="INT"))
     res_out = get_socket(res_switch.outputs, "Output", socket_type="INT")
 
-    # 2. Base Grid + store UVMap attribute for tangent-space normal maps
+    # 2. Base Grid: use baked unit-XY erosion mesh (scaled live by Size) when populated, else fallback MeshGrid
+    dom_in = nodes.new("GeometryNodeAttributeDomainSize")
+    set_enum_safe(dom_in, "component", ("MESH",))
+    dom_in.location = (-1560, 660)
+    links.new(group_in.outputs["Geometry"], dom_in.inputs["Geometry"])
+
+    has_base_mesh = nodes.new("FunctionNodeCompare")
+    has_base_mesh.data_type = "INT"
+    has_base_mesh.operation = "GREATER_THAN"
+    has_base_mesh.location = (-1360, 660)
+    links.new(get_socket(dom_in.outputs, "Point Count", socket_type="INT"), get_socket(has_base_mesh.inputs, "A", socket_type="INT"))
+    get_socket(has_base_mesh.inputs, "B", socket_type="INT").default_value = 0
+
+    size_scale_vec = nodes.new("ShaderNodeCombineXYZ")
+    size_scale_vec.location = (-1360, 520)
+    links.new(group_in.outputs["Size"], size_scale_vec.inputs["X"])
+    links.new(group_in.outputs["Size"], size_scale_vec.inputs["Y"])
+    size_scale_vec.inputs["Z"].default_value = 1.0
+
+    scale_base = nodes.new("GeometryNodeTransform")
+    scale_base.location = (-1140, 540)
+    links.new(group_in.outputs["Geometry"], scale_base.inputs["Geometry"])
+    links.new(size_scale_vec.outputs["Vector"], scale_base.inputs["Scale"])
+
     grid = nodes.new("GeometryNodeMeshGrid")
     grid.location = (-1120, 320)
     links.new(group_in.outputs["Size"], grid.inputs["Size X"])
@@ -314,16 +343,24 @@ def create_terrain_node_group(
     links.new(res_out, grid.inputs["Vertices X"])
     links.new(res_out, grid.inputs["Vertices Y"])
 
-    geom_stream = grid.outputs["Mesh"]
+    fallback_grid = grid.outputs["Mesh"]
     if "UV Map" in grid.outputs:
         store_uv = nodes.new("GeometryNodeStoreNamedAttribute")
         set_enum_safe(store_uv, "data_type", ("FLOAT2", "FLOAT_VECTOR"))
         store_uv.domain = "CORNER"
-        store_uv.location = (-860, 320)
+        store_uv.location = (-920, 320)
         store_uv.inputs["Name"].default_value = "UVMap"
-        links.new(geom_stream, store_uv.inputs["Geometry"])
+        links.new(fallback_grid, store_uv.inputs["Geometry"])
         links.new(grid.outputs["UV Map"], get_socket(store_uv.inputs, "Value", socket_type="VECTOR"))
-        geom_stream = store_uv.outputs["Geometry"]
+        fallback_grid = store_uv.outputs["Geometry"]
+
+    base_geo_sw = nodes.new("GeometryNodeSwitch")
+    base_geo_sw.input_type = "GEOMETRY"
+    base_geo_sw.location = (-720, 420)
+    links.new(has_base_mesh.outputs["Result"], base_geo_sw.inputs["Switch"])
+    links.new(fallback_grid, get_socket(base_geo_sw.inputs, "False", socket_type="GEOMETRY"))
+    links.new(scale_base.outputs["Geometry"], get_socket(base_geo_sw.inputs, "True", socket_type="GEOMETRY"))
+    geom_stream = get_socket(base_geo_sw.outputs, "Output", socket_type="GEOMETRY")
 
     # 3. Seeded XY coordinates + normalized [-1..1] coordinates (nx, ny)
     pos = nodes.new("GeometryNodeInputPosition")
@@ -605,29 +642,75 @@ def create_terrain_node_group(
     links.new(get_socket(crisp_blend.outputs, "Result", socket_type="VALUE"), final_norm_h.inputs[0])
     links.new(micro_scaled.outputs["Value"], final_norm_h.inputs[1])
 
-    # 8. Scale to exact [0 .. Height Scale] and displace Z
+    # 8. Scale to exact [0 .. Height Scale], layer baked hydraulic/thermal erosion delta, and displace Z
     world_z = nodes.new("ShaderNodeMath")
     world_z.operation = "MULTIPLY"
     world_z.location = (2380, -440)
     links.new(final_norm_h.outputs["Value"], world_z.inputs[0])
     links.new(group_in.outputs["Height Scale"], world_z.inputs[1])
 
+    erode_delta_attr = nodes.new("GeometryNodeInputNamedAttribute")
+    erode_delta_attr.data_type = "FLOAT"
+    erode_delta_attr.location = (2200, -240)
+    erode_delta_attr.inputs["Name"].default_value = "_erosion_delta_norm"
+
+    erode_scaled = nodes.new("ShaderNodeMath")
+    erode_scaled.operation = "MULTIPLY"
+    erode_scaled.location = (2380, -240)
+    links.new(get_socket(erode_delta_attr.outputs, "Attribute", socket_type="VALUE"), erode_scaled.inputs[0])
+    links.new(group_in.outputs["Height Scale"], erode_scaled.inputs[1])
+
+    erode_mixed = nodes.new("ShaderNodeMath")
+    erode_mixed.operation = "MULTIPLY"
+    erode_mixed.location = (2520, -240)
+    links.new(erode_scaled.outputs["Value"], erode_mixed.inputs[0])
+    links.new(group_in.outputs["Erosion Mix"], erode_mixed.inputs[1])
+
+    erode_bake_sw = nodes.new("GeometryNodeSwitch")
+    erode_bake_sw.input_type = "FLOAT"
+    erode_bake_sw.location = (2660, -240)
+    links.new(group_in.outputs["Bake Base Grid"], erode_bake_sw.inputs["Switch"])
+    links.new(erode_mixed.outputs["Value"], get_socket(erode_bake_sw.inputs, "False", socket_type="VALUE"))
+    get_socket(erode_bake_sw.inputs, "True", socket_type="VALUE").default_value = 0.0
+
+    displaced_z = nodes.new("ShaderNodeMath")
+    displaced_z.operation = "ADD"
+    displaced_z.location = (2800, -340)
+    links.new(world_z.outputs["Value"], displaced_z.inputs[0])
+    links.new(get_socket(erode_bake_sw.outputs, "Output", socket_type="VALUE"), displaced_z.inputs[1])
+
     offset_vec = nodes.new("ShaderNodeCombineXYZ")
-    offset_vec.location = (2540, -340)
-    links.new(world_z.outputs["Value"], offset_vec.inputs["Z"])
+    offset_vec.location = (2940, -340)
+    links.new(displaced_z.outputs["Value"], offset_vec.inputs["Z"])
 
     set_pos = nodes.new("GeometryNodeSetPosition")
     set_pos.location = (40, 260)
     links.new(geom_stream, set_pos.inputs["Geometry"])
     links.new(offset_vec.outputs["Vector"], set_pos.inputs["Offset"])
 
-    # 8b. Live LOD Subdivision (eliminates 1m polygon stair-step ledges!) + fine 0.35-1.2m rolling soil/rock micro-undulation
+    # 8b. Live LOD Subdivision: base erosion mesh is already 128/192/256, so 0 viewport / 1 render keeps 60fps + 4x crisp render!
+    vp_sub_mesh = 0
+    rn_sub_mesh = 1
+    sub_vp_sw = nodes.new("GeometryNodeSwitch")
+    sub_vp_sw.input_type = "INT"
+    sub_vp_sw.location = (-120, 560)
+    links.new(has_base_mesh.outputs["Result"], sub_vp_sw.inputs["Switch"])
+    get_socket(sub_vp_sw.inputs, "False", socket_type="INT").default_value = vp_subdiv
+    get_socket(sub_vp_sw.inputs, "True", socket_type="INT").default_value = vp_sub_mesh
+
+    sub_rn_sw = nodes.new("GeometryNodeSwitch")
+    sub_rn_sw.input_type = "INT"
+    sub_rn_sw.location = (-120, 700)
+    links.new(has_base_mesh.outputs["Result"], sub_rn_sw.inputs["Switch"])
+    get_socket(sub_rn_sw.inputs, "False", socket_type="INT").default_value = render_subdiv
+    get_socket(sub_rn_sw.inputs, "True", socket_type="INT").default_value = rn_sub_mesh
+
     subdiv_sw = nodes.new("GeometryNodeSwitch")
     subdiv_sw.input_type = "INT"
     subdiv_sw.location = (40, 520)
     links.new(is_vp.outputs["Is Viewport"], subdiv_sw.inputs["Switch"])
-    get_socket(subdiv_sw.inputs, "False", socket_type="INT").default_value = render_subdiv
-    get_socket(subdiv_sw.inputs, "True", socket_type="INT").default_value = vp_subdiv
+    links.new(get_socket(sub_rn_sw.outputs, "Output", socket_type="INT"), get_socket(subdiv_sw.inputs, "False", socket_type="INT"))
+    links.new(get_socket(sub_vp_sw.outputs, "Output", socket_type="INT"), get_socket(subdiv_sw.inputs, "True", socket_type="INT"))
 
     subdiv_mesh = nodes.new("GeometryNodeSubdivideMesh")
     subdiv_mesh.location = (220, 260)
@@ -815,7 +898,7 @@ def create_terrain_node_group(
 
     cur_geo = _store_point_attr(cur_geo, "biome_shoreline_mask", "FLOAT", shore_mask_out, 1660)
 
-    # 9e. biome_moisture via local terrain concavity (BlurAttribute(Position.Z) - Position.Z) + shoreline boost!
+    # 9e. biome_moisture via local terrain concavity (BlurAttribute(Position.Z) - Position.Z) + shoreline + erosion flow!
     blur_z = nodes.new("GeometryNodeBlurAttribute")
     blur_z.data_type = "FLOAT"
     blur_z.location = (1320, 620)
@@ -840,31 +923,191 @@ def create_terrain_node_group(
     moisture_map.inputs["To Max"].default_value = 1.0
     links.new(concavity.outputs["Value"], moisture_map.inputs["Value"])
 
+    read_flow = nodes.new("GeometryNodeInputNamedAttribute")
+    read_flow.data_type = "FLOAT"
+    read_flow.location = (1700, 820)
+    read_flow.inputs["Name"].default_value = "biome_erosion_flow"
+    flow_sock = get_socket(read_flow.outputs, "Attribute", socket_type="VALUE")
+
+    read_talus = nodes.new("GeometryNodeInputNamedAttribute")
+    read_talus.data_type = "FLOAT"
+    read_talus.location = (1700, 960)
+    read_talus.inputs["Name"].default_value = "biome_talus"
+    talus_sock = get_socket(read_talus.outputs, "Attribute", socket_type="VALUE")
+
+    read_wear = nodes.new("GeometryNodeInputNamedAttribute")
+    read_wear.data_type = "FLOAT"
+    read_wear.location = (1700, 1100)
+    read_wear.inputs["Name"].default_value = "biome_wear"
+    wear_sock = get_socket(read_wear.outputs, "Attribute", socket_type="VALUE")
+
+    flow_moist_boost = nodes.new("ShaderNodeMath")
+    flow_moist_boost.operation = "MULTIPLY"
+    flow_moist_boost.use_clamp = True
+    flow_moist_boost.location = (1880, 780)
+    flow_moist_boost.inputs[1].default_value = 0.85
+    links.new(flow_sock, flow_moist_boost.inputs[0])
+
+    moisture_shore = nodes.new("ShaderNodeMath")
+    moisture_shore.operation = "MAXIMUM"
+    moisture_shore.use_clamp = True
+    moisture_shore.location = (1880, 620)
+    links.new(moisture_map.outputs["Result"], moisture_shore.inputs[0])
+    links.new(shore_mask_out, moisture_shore.inputs[1])
+
     moisture_final = nodes.new("ShaderNodeMath")
     moisture_final.operation = "MAXIMUM"
     moisture_final.use_clamp = True
-    moisture_final.location = (1880, 620)
-    links.new(moisture_map.outputs["Result"], moisture_final.inputs[0])
-    links.new(shore_mask_out, moisture_final.inputs[1])
+    moisture_final.location = (2040, 680)
+    links.new(moisture_shore.outputs["Value"], moisture_final.inputs[0])
+    links.new(flow_moist_boost.outputs["Value"], moisture_final.inputs[1])
 
     cur_geo = _store_point_attr(cur_geo, "biome_moisture", "FLOAT", moisture_final.outputs["Value"], 1880)
+    cur_geo = _store_point_attr(cur_geo, "biome_erosion_flow", "FLOAT", flow_sock, 2040)
+    cur_geo = _store_point_attr(cur_geo, "biome_talus", "FLOAT", talus_sock, 2200)
+    cur_geo = _store_point_attr(cur_geo, "biome_wear", "FLOAT", wear_sock, 2360)
 
     # 9f. biome_view_corridor
-    cur_geo = _store_point_attr(cur_geo, "biome_view_corridor", "FLOAT", corridor_sock, 2080)
+    cur_geo = _store_point_attr(cur_geo, "biome_view_corridor", "FLOAT", corridor_sock, 2520)
 
-    # 10. Smooth shading + terrain material
+    # 10. Smooth shading + terrain material (or raw N*N base grid during 1-frame pre-erosion readback)
     smooth = nodes.new("GeometryNodeSetShadeSmooth")
-    smooth.location = (2320, 260)
+    smooth.location = (2700, 260)
     smooth.inputs["Shade Smooth"].default_value = True
     links.new(cur_geo, smooth.inputs["Geometry"])
 
     set_mat = nodes.new("GeometryNodeSetMaterial")
-    set_mat.location = (2500, 260)
+    set_mat.location = (2840, 260)
     links.new(smooth.outputs["Geometry"], set_mat.inputs["Geometry"])
     links.new(group_in.outputs["Terrain Material"], set_mat.inputs["Material"])
 
-    links.new(set_mat.outputs["Geometry"], group_out.inputs["Geometry"])
+    bake_out_sw = nodes.new("GeometryNodeSwitch")
+    bake_out_sw.input_type = "GEOMETRY"
+    bake_out_sw.location = (2980, 260)
+    links.new(group_in.outputs["Bake Base Grid"], bake_out_sw.inputs["Switch"])
+    links.new(set_mat.outputs["Geometry"], get_socket(bake_out_sw.inputs, "False", socket_type="GEOMETRY"))
+    links.new(set_pos.outputs["Geometry"], get_socket(bake_out_sw.inputs, "True", socket_type="GEOMETRY"))
+
+    links.new(get_socket(bake_out_sw.outputs, "Output", socket_type="GEOMETRY"), group_out.inputs["Geometry"])
     return ng
+
+
+def _populate_erosion_base_grid(mesh: bpy.types.Mesh, grid_res: int) -> None:
+    """Populate a unit [-0.5..+0.5] N*N quad grid with UVMap and zeroed geological erosion point attributes."""
+    n = max(16, int(grid_res))
+    n_verts = n * n
+    n_quads = (n - 1) * (n - 1)
+
+    lin = np.linspace(-0.5, 0.5, n, dtype=np.float32)
+    gx, gy = np.meshgrid(lin, lin, indexing="xy")
+    coords = np.zeros((n_verts, 3), dtype=np.float32)
+    coords[:, 0] = gx.ravel()
+    coords[:, 1] = gy.ravel()
+
+    r_idx = np.arange(n - 1, dtype=np.int32)[:, None]
+    c_idx = np.arange(n - 1, dtype=np.int32)[None, :]
+    v00 = (r_idx * n + c_idx).ravel()
+    v10 = v00 + 1
+    v11 = v00 + n + 1
+    v01 = v00 + n
+    loops = np.stack((v00, v10, v11, v01), axis=1).ravel().astype(np.int32)
+
+    mesh.clear_geometry()
+    mesh.vertices.add(n_verts)
+    mesh.loops.add(n_quads * 4)
+    mesh.polygons.add(n_quads)
+
+    mesh.vertices.foreach_set("co", coords.ravel())
+    mesh.loops.foreach_set("vertex_index", loops)
+    mesh.polygons.foreach_set("loop_start", np.arange(0, n_quads * 4, 4, dtype=np.int32))
+    mesh.polygons.foreach_set("loop_total", np.full(n_quads, 4, dtype=np.int32))
+    mesh.update()
+
+    # Store clean 0..1 UVMap on CORNER domain for tangent-space normal maps
+    uv_layer = mesh.uv_layers.get("UVMap") or mesh.uv_layers.new(name="UVMap")
+    uvs = (coords[loops, :2] + 0.5).astype(np.float32)
+    uv_layer.data.foreach_set("uv", uvs.ravel())
+
+    zeros = np.zeros(n_verts, dtype=np.float32)
+    for attr_name in ("_erosion_delta_norm", "biome_erosion_flow", "biome_talus", "biome_wear"):
+        attr = mesh.attributes.get(attr_name)
+        if attr is None:
+            attr = mesh.attributes.new(name=attr_name, type="FLOAT", domain="POINT")
+        attr.data.foreach_set("value", zeros)
+
+
+def bake_terrain_erosion(
+    terrain_obj: bpy.types.Object,
+    spec: TerrainSpec,
+    performance_tier: str = "BALANCED",
+) -> bool:
+    """Evaluate macro GN heightfield, solve NumPy hydraulic + thermal erosion, and bake delta + masks onto mesh."""
+    mesh = getattr(terrain_obj, "data", None)
+    mod = terrain_obj.modifiers.get("AI_Terrain")
+    if mesh is None or mod is None:
+        return False
+
+    grid_res = get_erosion_grid_resolution(performance_tier)
+    n_verts = grid_res * grid_res
+    if len(mesh.vertices) != n_verts:
+        _populate_erosion_base_grid(mesh, grid_res)
+
+    strength = float(getattr(spec, "erosion_strength", 0.65))
+    zeros = np.zeros(n_verts, dtype=np.float32)
+    if strength <= 0.01:
+        for attr_name in ("_erosion_delta_norm", "biome_erosion_flow", "biome_talus", "biome_wear"):
+            attr = mesh.attributes.get(attr_name) or mesh.attributes.new(name=attr_name, type="FLOAT", domain="POINT")
+            attr.data.foreach_set("value", zeros)
+        mesh.update()
+        terrain_obj.update_tag()
+        return False
+
+    # Temporarily bypass ecosystem scatter & subdivision to sample exact N*N macro heightfield in ~2ms
+    eco_mod = terrain_obj.modifiers.get("AI_Biome_Ecosystem")
+    saved_eco_vp = bool(eco_mod.show_viewport) if eco_mod is not None else False
+    if eco_mod is not None:
+        eco_mod.show_viewport = False
+
+    set_modifier_input(mod, "Bake Base Grid", True)
+    try:
+        bpy.context.view_layer.update()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        eval_obj = terrain_obj.evaluated_get(depsgraph)
+        eval_mesh = eval_obj.to_mesh()
+        try:
+            if len(eval_mesh.vertices) != n_verts:
+                logger.warning(
+                    "Skipping erosion bake: evaluated vertex count %d != expected %d",
+                    len(eval_mesh.vertices),
+                    n_verts,
+                )
+                return False
+            raw_co = np.empty(n_verts * 3, dtype=np.float32)
+            eval_mesh.vertices.foreach_get("co", raw_co)
+            h0 = raw_co[2::3].reshape((grid_res, grid_res)).copy()
+        finally:
+            eval_obj.to_mesh_clear()
+    finally:
+        set_modifier_input(mod, "Bake Base Grid", False)
+        if eco_mod is not None:
+            eco_mod.show_viewport = saved_eco_vp
+
+    res = solve_terrain_erosion(h0, spec, performance_tier=performance_tier)
+    safe_hs = max(0.5, float(spec.height_scale))
+    delta_norm = ((res.heightmap - h0) / safe_hs).ravel().astype(np.float32)
+
+    for attr_name, arr in (
+        ("_erosion_delta_norm", delta_norm),
+        ("biome_erosion_flow", res.flow_mask.ravel()),
+        ("biome_talus", res.talus_mask.ravel()),
+        ("biome_wear", res.wear_mask.ravel()),
+    ):
+        attr = mesh.attributes.get(attr_name) or mesh.attributes.new(name=attr_name, type="FLOAT", domain="POINT")
+        attr.data.foreach_set("value", arr)
+
+    mesh.update()
+    terrain_obj.update_tag()
+    return True
 
 
 def create_terrain_object(
@@ -892,6 +1135,7 @@ def create_terrain_object(
         bpy.data.objects.remove(existing, do_unlink=True)
 
     mesh = bpy.data.meshes.new(f"{name}_Mesh")
+    _populate_erosion_base_grid(mesh, get_erosion_grid_resolution(performance_tier))
     mesh.materials.append(material)
     obj = bpy.data.objects.new(name, mesh)
     link_object_exclusively(obj, collection)
@@ -915,11 +1159,15 @@ def create_terrain_object(
     set_modifier_input(mod, "Terrace Steps", spec.terrace_steps)
     set_modifier_input(mod, "Terrace Strength", spec.terrace_strength)
     set_modifier_input(mod, "Valley Depth", spec.valley_depth)
+    set_modifier_input(mod, "Erosion Mix", 1.0)
+    set_modifier_input(mod, "Bake Base Grid", False)
     set_modifier_input(mod, "Water Level Z", water_level_z)
     set_modifier_input(mod, "Has Surface Plane", has_surface)
     set_modifier_input(mod, "Has Liquid Water", has_liquid_water)
     set_modifier_input(mod, "Seed", float(spec.seed))
     set_modifier_input(mod, "Terrain Material", material)
+
+    bake_terrain_erosion(obj, spec, performance_tier=performance_tier)
 
     return obj
 

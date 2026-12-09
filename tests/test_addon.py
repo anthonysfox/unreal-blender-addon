@@ -46,6 +46,7 @@ polyhaven_client = _load_module("ai_biome_composer.core.polyhaven_client", CORE_
 botanical_textures = _load_module("ai_biome_composer.core.botanical_textures", CORE_DIR / "botanical_textures.py")
 tree_skeleton = _load_module("ai_biome_composer.core.tree_skeleton", CORE_DIR / "tree_skeleton.py")
 camera_scoring = _load_module("ai_biome_composer.core.camera_scoring", CORE_DIR / "camera_scoring.py")
+erosion_solver = _load_module("ai_biome_composer.core.erosion_solver", CORE_DIR / "erosion_solver.py")
 
 
 def _read_modules(*names: str) -> str:
@@ -249,6 +250,7 @@ class TestZipPackaging(unittest.TestCase):
         self.assertIn("ai_biome_composer/core/polyhaven_client.py", names)
         self.assertIn("ai_biome_composer/core/botanical_textures.py", names)
         self.assertIn("ai_biome_composer/core/asset_loader.py", names)
+        self.assertIn("ai_biome_composer/core/erosion_solver.py", names)
         self.assertIn("ai_biome_composer/blender/node_graph.py", names)
         self.assertIn("ai_biome_composer/blender/assembler.py", names)
         self.assertIn("ai_biome_composer/blender/materials/terrain_shader.py", names)
@@ -1217,7 +1219,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         self.assertIn("def _add_base_rubble_skirt(", prop_src)
         self.assertGreaterEqual(prop_src.count("_add_base_rubble_skirt("), 4, "Expected rubble skirt helper used by BOULDER, ROCK_SPIRE, and RUIN_PILLAR")
         self.assertIn("gc_obstacles = _join_points(obstacle_pts + understory_pts", prop_src)
-        self.assertIn("use_moisture_fallback = (rule == \"MOIST_HOLLOWS\") or (rule == \"UNDER_CANOPY\" and canopy_ref is None)", prop_src)
+        self.assertIn('(rule == "UNDER_CANOPY" and canopy_ref is None)', prop_src)
         self.assertIn("calibrate_imported_scan_materials(", prop_src)
         self.assertIn("def calibrate_imported_scan_materials(", mat_src)
         self.assertIn("AI_Scan_RoughClamp", mat_src)
@@ -1420,6 +1422,104 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
             wall_flat_score + 45.0,
             "Sweeping canyon corridor vista must strongly outscore flat foreground staring into a close wall",
         )
+
+    def test_numpy_hydraulic_thermal_erosion_solver_schema_and_shader_scatter_wiring(self):
+        import time
+
+        import numpy as np
+
+        # 1. TerrainSpec backward-compatible defaults, clamping, and round-trip serialization
+        default_ts = schema.TerrainSpec.from_dict({})
+        self.assertAlmostEqual(default_ts.erosion_strength, 0.65)
+        self.assertAlmostEqual(default_ts.talus_angle_deg, 36.0)
+
+        custom_biome = schema.BiomeSpec.from_dict(
+            {
+                "terrain": {
+                    "landform_type": "CANYON_PLATEAU",
+                    "erosion_strength": 0.88,
+                    "talus_angle_deg": 41.5,
+                }
+            }
+        )
+        restored_biome = schema.BiomeSpec.from_dict(json.loads(json.dumps(custom_biome.to_dict())))
+        self.assertAlmostEqual(restored_biome.terrain.erosion_strength, 0.88)
+        self.assertAlmostEqual(restored_biome.terrain.talus_angle_deg, 41.5)
+
+        clamped_ts = schema.TerrainSpec.from_dict({"erosion_strength": 4.2, "talus_angle_deg": 5.0})
+        self.assertEqual(clamped_ts.erosion_strength, 1.0)
+        self.assertEqual(clamped_ts.talus_angle_deg, 22.0)
+
+        # 2. Pure-NumPy hydraulic + thermal erosion solver determinism, relief carving, [0..1] finite masks, and speed
+        res_n = 128
+        yy, xx = np.meshgrid(
+            np.linspace(-1.0, 1.0, res_n, dtype=np.float32),
+            np.linspace(-1.0, 1.0, res_n, dtype=np.float32),
+            indexing="ij",
+        )
+        # Steep canyon/ridge synthetic heightfield (0..32m) exceeding talus angle on cliff walls
+        synth_h = (
+            16.0
+            + 12.0 * np.tanh((np.abs(xx) - 0.25) * 9.0)
+            + 3.5 * np.sin(xx * 5.0) * np.cos(yy * 4.5)
+        ).astype(np.float32)
+
+        erode_spec = schema.TerrainSpec(
+            size=180.0,
+            height_scale=32.0,
+            landform_type="CANYON_PLATEAU",
+            erosion_strength=0.85,
+            talus_angle_deg=36.0,
+            seed=77,
+        )
+
+        t0 = time.perf_counter()
+        res_a = erosion_solver.solve_terrain_erosion(synth_h, erode_spec, performance_tier="FAST")
+        elapsed = time.perf_counter() - t0
+        res_b = erosion_solver.solve_terrain_erosion(synth_h, erode_spec, performance_tier="FAST")
+
+        self.assertLess(elapsed, 2.5, f"128x128 FAST erosion solve took too long ({elapsed:.2f}s)")
+        np.testing.assert_allclose(res_a.heightmap, res_b.heightmap, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(res_a.flow_mask, res_b.flow_mask, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(res_a.talus_mask, res_b.talus_mask, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(res_a.wear_mask, res_b.wear_mask, rtol=1e-5, atol=1e-5)
+
+        # Modifies interior relief while pinning outermost perimeter ring cleanly to h0
+        diff_abs = np.abs(res_a.heightmap - synth_h)
+        self.assertGreater(float(np.max(diff_abs)), 0.15, "Erosion solver must meaningfully carve/deposit terrain relief")
+        self.assertLess(float(np.max(diff_abs[0, :])), 1e-5, "Outer perimeter must stay pinned for horizon stitching")
+        self.assertLess(float(np.max(diff_abs[:, 0])), 1e-5, "Outer perimeter must stay pinned for horizon stitching")
+
+        for mask_name, mask_arr in (
+            ("flow_mask", res_a.flow_mask),
+            ("talus_mask", res_a.talus_mask),
+            ("wear_mask", res_a.wear_mask),
+        ):
+            self.assertEqual(mask_arr.shape, (res_n, res_n))
+            self.assertTrue(bool(np.all(np.isfinite(mask_arr))), f"{mask_name} contains non-finite values")
+            self.assertGreaterEqual(float(np.min(mask_arr)), 0.0, f"{mask_name} min < 0.0")
+            self.assertLessEqual(float(np.max(mask_arr)), 1.0, f"{mask_name} max > 1.0")
+            self.assertGreater(float(np.max(mask_arr)), 0.5, f"{mask_name} failed to accumulate meaningful signal")
+
+        # Zero erosion_strength bypasses cleanly
+        off_spec = schema.TerrainSpec(erosion_strength=0.0)
+        res_off = erosion_solver.solve_terrain_erosion(synth_h, off_spec, performance_tier="FAST")
+        np.testing.assert_array_equal(res_off.heightmap, synth_h)
+        self.assertEqual(float(np.max(res_off.flow_mask)), 0.0)
+
+        # 3. Verify terrain GN, terrain shader, and ecosystem scatter wire biome_erosion_flow, biome_talus, and biome_wear
+        terr_gn_src = (PKG_DIR / "blender/terrain.py").read_text(encoding="utf-8")
+        terr_sh_src = (PKG_DIR / "blender/materials/terrain_shader.py").read_text(encoding="utf-8")
+        eco_gn_src = (PKG_DIR / "blender/props/ecosystem_gn.py").read_text(encoding="utf-8")
+
+        for attr_name in ("biome_erosion_flow", "biome_talus", "biome_wear"):
+            self.assertIn(attr_name, terr_gn_src, f"{attr_name} missing from blender/terrain.py")
+            self.assertIn(attr_name, terr_sh_src, f"{attr_name} missing from blender/materials/terrain_shader.py")
+            self.assertIn(attr_name, eco_gn_src, f"{attr_name} missing from blender/props/ecosystem_gn.py")
+
+        self.assertIn("def bake_terrain_erosion(", terr_gn_src)
+        self.assertIn("talus_affinity=", eco_gn_src)
+        self.assertIn("avoid_high_wear=", eco_gn_src)
 
     def test_vision_critique_spec_clamping(self):
         c = schema.VisionCritiqueSpec.from_dict({

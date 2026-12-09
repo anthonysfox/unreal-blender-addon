@@ -33,7 +33,9 @@ def get_biome_weathering_profile(
     mat_spec = terrain_mat_spec or TerrainMaterialSpec()
     low_c = mat_spec.lowland_color
     mid_c = mat_spec.midland_color
+    cliff_c = mat_spec.cliff_color
     peak_c = mat_spec.peak_color
+    talus_base = tuple(max(0.02, min(0.88, cf * 0.62 + md * 0.38)) for cf, md in zip(cliff_c, mid_c))
 
     if style_key in VEGETATED_GROUNDCOVER_STYLES:
         stone_moss = (
@@ -44,6 +46,8 @@ def get_biome_weathering_profile(
         return {
             "is_vegetated": True,
             "gully_tint": (0.68, 0.74, 0.62, 1.0),
+            "flow_channel_tint": (0.62, 0.70, 0.56, 1.0),
+            "talus_color": talus_base,
             "ruin_accent_color": (0.035, 0.062, 0.022),
             "ruin_accent_strength": 0.68,
             "bark_base_color": (0.032, 0.058, 0.022),
@@ -57,6 +61,8 @@ def get_biome_weathering_profile(
         return {
             "is_vegetated": False,
             "gully_tint": (0.80, 0.84, 0.88, 1.0),
+            "flow_channel_tint": (0.74, 0.80, 0.86, 1.0),
+            "talus_color": tuple(min(0.90, t * 0.78 + p * 0.22) for t, p in zip(talus_base, peak_c)),
             "ruin_accent_color": frost,
             "ruin_accent_strength": 0.62,
             "bark_base_color": frost,
@@ -70,6 +76,8 @@ def get_biome_weathering_profile(
         return {
             "is_vegetated": False,
             "gully_tint": (0.76, 0.74, 0.72, 1.0),
+            "flow_channel_tint": (0.70, 0.66, 0.62, 1.0),
+            "talus_color": tuple(max(0.04, min(0.82, t * 0.72 + l * 0.28)) for t, l in zip(talus_base, low_c)),
             "ruin_accent_color": sand_dust,
             "ruin_accent_strength": 0.46,
             "bark_base_color": tuple(max(0.04, c * 0.68) for c in low_c),
@@ -83,6 +91,8 @@ def get_biome_weathering_profile(
         return {
             "is_vegetated": False,
             "gully_tint": (0.72, 0.72, 0.73, 1.0),
+            "flow_channel_tint": (0.68, 0.68, 0.70, 1.0),
+            "talus_color": tuple(max(0.02, t * 0.85) for t in talus_base),
             "ruin_accent_color": ash,
             "ruin_accent_strength": 0.45,
             "bark_base_color": ash,
@@ -95,6 +105,8 @@ def get_biome_weathering_profile(
     return {
         "is_vegetated": False,
         "gully_tint": (0.76, 0.76, 0.76, 1.0),
+        "flow_channel_tint": (0.72, 0.72, 0.72, 1.0),
+        "talus_color": talus_base,
         "ruin_accent_color": dust,
         "ruin_accent_strength": 0.30,
         "bark_base_color": tuple(max(0.03, c * 0.65) for c in mid_c),

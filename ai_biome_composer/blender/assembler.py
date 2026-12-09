@@ -29,7 +29,7 @@ from .node_graph import (
 from ..core.polyhaven_client import get_cache_root
 from .props import attach_prop_layers
 from ..core.schema import AtmosphereSpec, BiomeSpec, VisionCritiqueSpec
-from .terrain import create_distant_horizon_object, create_terrain_object
+from .terrain import bake_terrain_erosion, create_distant_horizon_object, create_terrain_object
 
 BIOME_COLLECTION_NAME = "AI_Biome"
 TERRAIN_OBJECT_NAME = "AI_Biome_Terrain"
@@ -427,10 +427,6 @@ def randomize_active_biome_seeds(scene: bpy.types.Scene, new_seed: int) -> bool:
         if h_mod is not None:
             set_modifier_input(h_mod, "Seed", float(new_seed))
 
-    if updated:
-        terrain_obj.update_tag()
-        bpy.context.view_layer.update()
-
     props = getattr(scene, "ai_biome", None)
     if props is not None and props.last_spec_json:
         try:
@@ -440,8 +436,14 @@ def randomize_active_biome_seeds(scene: bpy.types.Scene, new_seed: int) -> bool:
             for idx, layer in enumerate(spec.props):
                 layer.seed = new_seed + (idx + 1) * 53
             props.last_spec_json = json.dumps(spec.to_dict(), indent=2)
+            tier = str(getattr(props, "performance_tier", "BALANCED") or "BALANCED")
+            bake_terrain_erosion(terrain_obj, spec.terrain, performance_tier=tier)
         except Exception as exc:
             logger.debug("Could not update seed in last_spec_json: %s", exc)
+
+    if updated:
+        terrain_obj.update_tag()
+        bpy.context.view_layer.update()
 
     return updated
 

@@ -75,6 +75,8 @@ def run_integration_suite() -> None:
             try:
                 _assert(len(eval_mesh.vertices) > 1000, f"{preset_id}: evaluated terrain has too few vertices ({len(eval_mesh.vertices)})")
                 _assert(len(eval_mesh.polygons) > 1000, f"{preset_id}: evaluated terrain has too few faces ({len(eval_mesh.polygons)})")
+                for er_attr in ("biome_erosion_flow", "biome_talus", "biome_wear"):
+                    _assert(er_attr in eval_mesh.attributes, f"{preset_id}: missing evaluated attribute {er_attr}")
             finally:
                 eval_terrain.to_mesh_clear()
 

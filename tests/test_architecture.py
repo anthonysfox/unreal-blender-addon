@@ -120,6 +120,7 @@ class TestArchitectureAndBoundaries(unittest.TestCase):
             "core/asset_loader.py",
             "core/botanical_textures.py",
             "core/ecology_rules.py",
+            "core/erosion_solver.py",
             "core/tree_skeleton.py",
             "core/camera_scoring.py",
             "blender/__init__.py",
