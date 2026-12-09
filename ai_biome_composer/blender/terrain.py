@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import bpy
 
-from .node_utils import (
+from .node_graph import (
     add_interface_socket,
     get_socket,
     link_object_exclusively,
     set_enum_safe,
     set_modifier_input,
 )
-from .schema import AtmosphereSpec, TerrainSpec, get_performance_budget
+from ..core.schema import AtmosphereSpec, TerrainSpec, get_performance_budget
 
 
 def _build_landform_shaping(

@@ -8,9 +8,9 @@ from typing import Any
 import bpy
 from mathutils import Matrix, Vector
 
-from .material_builder import calibrate_imported_scan_materials
-from .node_utils import link_object_exclusively, logger
-from .schema import TerrainMaterialSpec
+from ..materials.scan_calibration import calibrate_imported_scan_materials
+from ..node_graph import link_object_exclusively, logger
+from ...core.schema import TerrainMaterialSpec
 
 
 def import_polyhaven_model_into_collection(

@@ -10,14 +10,14 @@ from typing import Any
 import bpy
 from mathutils import Matrix
 
-from .ecology_rules import (
+from ...core.ecology_rules import (
     VEGETATED_GROUNDCOVER_STYLES,
     _VEGETATED_GROUNDCOVER_STYLES,
     compute_layer_effective_spacing,
     get_trunk_collar_asset_kinds,
     select_groundcover_scan_bucket,
 )
-from .material_builder import (
+from ..materials import (
     build_dry_stone_material,
     build_grass_material,
     build_groundcover_materials,
@@ -26,7 +26,7 @@ from .material_builder import (
     build_shore_rock_material,
     build_twig_material,
 )
-from .node_utils import (
+from ..node_graph import (
     NodeGraph,
     add_interface_socket,
     get_or_create_collection,
@@ -35,7 +35,7 @@ from .node_utils import (
     set_enum_safe,
     set_modifier_input,
 )
-from .prop_meshes import (
+from .meshes import (
     _MESH_BUILDERS,
     _add_arching_frond,
     _add_base_rubble_skirt,
@@ -57,8 +57,8 @@ from .scan_importer import (
     import_polyhaven_model_into_collection as _import_polyhaven_model_into_collection,
     measure_collection_footprint_radius as _measure_collection_footprint_radius,
 )
-from .schema import AtmosphereSpec, PropLayerSpec, TerrainMaterialSpec, get_performance_budget
-from .tree_builder import build_hybrid_tree_prototype
+from ...core.schema import AtmosphereSpec, PropLayerSpec, TerrainMaterialSpec, get_performance_budget
+from .tree_skin_gn import build_hybrid_tree_prototype
 
 
 def build_prop_collection(

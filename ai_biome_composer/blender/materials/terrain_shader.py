@@ -6,10 +6,10 @@ from pathlib import Path
 
 import bpy
 
-from .ecology_rules import get_biome_weathering_profile
-from .node_utils import ensure_node_tree, get_socket, rgba, set_enum_safe
+from ...core.ecology_rules import get_biome_weathering_profile
+from ..node_graph import ensure_node_tree, get_socket, rgba, set_enum_safe
 from .pbr_sampling import _build_box_pbr_sample
-from .schema import AtmosphereSpec, PolyHavenAssetsSpec, PropLayerSpec, TerrainMaterialSpec
+from ...core.schema import AtmosphereSpec, PolyHavenAssetsSpec, PropLayerSpec, TerrainMaterialSpec
 
 
 def build_terrain_material(

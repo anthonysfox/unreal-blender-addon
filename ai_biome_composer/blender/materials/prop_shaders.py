@@ -6,11 +6,11 @@ from pathlib import Path
 
 import bpy
 
-from .botanical_textures import ensure_botanical_texture_pair
-from .ecology_rules import get_biome_weathering_profile
-from .node_utils import ensure_node_tree, get_socket, rgba, set_enum_safe
+from ...core.botanical_textures import ensure_botanical_texture_pair
+from ...core.ecology_rules import get_biome_weathering_profile
+from ..node_graph import ensure_node_tree, get_socket, rgba, set_enum_safe
 from .pbr_sampling import _build_box_pbr_sample, _build_uv_pbr_sample, _load_image_cached
-from .schema import PropLayerSpec, TerrainMaterialSpec
+from ...core.schema import PropLayerSpec, TerrainMaterialSpec
 
 
 def build_prop_materials(

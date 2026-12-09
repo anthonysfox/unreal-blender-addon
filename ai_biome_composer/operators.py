@@ -10,7 +10,7 @@ from typing import Any
 import bpy
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
-from .ai_client import (
+from .core.ai_client import (
     AIClientError,
     DEFAULT_VERCEL_BASE_URL,
     DEFAULT_VERCEL_MODEL,
@@ -19,9 +19,9 @@ from .ai_client import (
     generate_biome_spec,
     test_connection,
 )
-from .asset_loader import DownloadedAssetBundle, download_biome_assets
-from .atmosphere_builder import apply_camera_preset
-from .biome_assembler import (
+from .core.asset_loader import DownloadedAssetBundle, download_biome_assets
+from .blender.camera import apply_camera_preset
+from .blender.assembler import (
     apply_atmosphere_only,
     apply_vision_critique,
     build_biome_in_scene,
@@ -30,9 +30,9 @@ from .biome_assembler import (
     render_preview_for_critique,
     sync_camera_keepout,
 )
-from .node_utils import logger
-from .polyhaven_client import build_candidate_shortlist
-from .schema import AtmosphereSpec, BiomeSpec, CameraPresetSpec, VisionCritiqueSpec, get_builtin_preset
+from .blender.node_graph import logger
+from .core.polyhaven_client import build_candidate_shortlist
+from .core.schema import AtmosphereSpec, BiomeSpec, CameraPresetSpec, VisionCritiqueSpec, get_builtin_preset
 
 
 def _get_addon_prefs(context: bpy.types.Context):

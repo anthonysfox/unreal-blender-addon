@@ -6,7 +6,7 @@ import textwrap
 
 import bpy
 
-from .ai_client import DEFAULT_VERCEL_BASE_URL, DEFAULT_VERCEL_MODEL, RECOMMENDED_MODELS
+from .core.ai_client import DEFAULT_VERCEL_BASE_URL, DEFAULT_VERCEL_MODEL, RECOMMENDED_MODELS
 
 
 class AIBiomePreferences(bpy.types.AddonPreferences):

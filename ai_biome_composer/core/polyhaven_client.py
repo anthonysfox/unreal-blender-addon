@@ -33,7 +33,8 @@ def get_cache_root() -> Path:
         import bpy
 
         if hasattr(bpy.utils, "extension_path_user") and __package__:
-            return Path(bpy.utils.extension_path_user(__package__, path="cache", create=True))
+            root_pkg = __package__.rsplit(".core", 1)[0] if __package__.endswith(".core") else __package__
+            return Path(bpy.utils.extension_path_user(root_pkg, path="cache", create=True))
     except Exception:
         pass
     try:

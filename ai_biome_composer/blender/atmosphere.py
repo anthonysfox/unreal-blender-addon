@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .schema import (
+from ..core.schema import (
     AtmosphereSpec,
     CameraPresetSpec,
     PolyHavenAssetsSpec,
@@ -31,8 +31,8 @@ except ImportError:  # Allows pure-Python camera scorer unit testing outside Ble
     _HAS_BLENDER = False
 
 if _HAS_BLENDER:
-    from .material_builder import build_surface_plane_material
-    from .node_utils import (
+    from .materials import build_surface_plane_material
+    from .node_graph import (
         ensure_node_tree,
         get_socket,
         link_object_exclusively,
@@ -605,7 +605,7 @@ def apply_scene_optimizations(scene: bpy.types.Scene, performance_tier: str = "B
 
 
 # Backwards-compatible re-exports of extracted camera scoring & depsgraph framing module
-from .camera_builder import (  # noqa: E402, F401
+from .camera import (  # noqa: E402, F401
     CameraRaySample,
     apply_camera_preset,
     score_camera_candidate,

@@ -23,13 +23,13 @@ os.environ["AI_BIOME_CACHE_DIR"] = _TMP_CACHE.name
 import bpy  # noqa: E402
 
 import ai_biome_composer  # noqa: E402
-from ai_biome_composer.biome_assembler import (  # noqa: E402
+from ai_biome_composer.blender.assembler import (  # noqa: E402
     _log_gn_modifier_warnings,
     build_biome_in_scene,
     clear_active_biome,
     randomize_active_biome_seeds,
 )
-from ai_biome_composer.presets import BUILTIN_PRESETS, get_builtin_preset  # noqa: E402
+from ai_biome_composer.core.presets import BUILTIN_PRESETS, get_builtin_preset  # noqa: E402
 
 
 def _assert(cond: bool, msg: str) -> None:

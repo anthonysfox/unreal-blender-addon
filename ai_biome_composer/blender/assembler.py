@@ -8,8 +8,8 @@ from pathlib import Path
 
 import bpy
 
-from .asset_loader import DownloadedAssetBundle
-from .atmosphere_builder import (
+from ..core.asset_loader import DownloadedAssetBundle
+from .atmosphere import (
     apply_scene_optimizations,
     build_cloud_gobo,
     build_fog_domain,
@@ -18,18 +18,18 @@ from .atmosphere_builder import (
     setup_hero_camera,
     setup_world_sky,
 )
-from .material_builder import build_distant_horizon_material, build_terrain_material
-from .node_utils import (
+from .materials import build_distant_horizon_material, build_terrain_material
+from .node_graph import (
     clear_collection_objects,
     get_or_create_collection,
     logger,
     set_modifier_input,
     sweep_orphaned_biome_datablocks,
 )
-from .polyhaven_client import get_cache_root
-from .prop_builder import attach_prop_layers
-from .schema import AtmosphereSpec, BiomeSpec, VisionCritiqueSpec
-from .terrain_builder import create_distant_horizon_object, create_terrain_object
+from ..core.polyhaven_client import get_cache_root
+from .props import attach_prop_layers
+from ..core.schema import AtmosphereSpec, BiomeSpec, VisionCritiqueSpec
+from .terrain import create_distant_horizon_object, create_terrain_object
 
 BIOME_COLLECTION_NAME = "AI_Biome"
 TERRAIN_OBJECT_NAME = "AI_Biome_Terrain"
