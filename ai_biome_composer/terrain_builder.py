@@ -965,11 +965,20 @@ def create_distant_horizon_node_group(
     wave_mod.inputs[2].default_value = 0.82
     links.new(wave_sin.outputs["Value"], wave_mod.inputs[0])
 
-    # Inner skirt anchor height matches hero tile outer perimeter rim cleanly (tucked slightly below rim at seam)
+    # Inner skirt anchor height matches each landform's perimeter cleanly (avoids basin-only seam assumptions!)
+    rim_anchor_ratios = {
+        "BASIN_POND": 0.52,
+        "VALLEY_RIVER": 0.52,
+        "RIDGE_PEAKS": 0.50,
+        "CANYON_PLATEAU": 0.48,
+        "CRATER_CALDERA": 0.38,
+        "ROLLING_PLAINS": 0.34,
+        "COAST_ISLAND": 0.02,
+    }
     rim_anchor = nodes.new("ShaderNodeMath")
     rim_anchor.operation = "MULTIPLY"
     rim_anchor.location = (180, 80)
-    rim_anchor.inputs[1].default_value = 0.52 if lf != "COAST_ISLAND" else 0.02
+    rim_anchor.inputs[1].default_value = rim_anchor_ratios.get(lf, 0.45)
     links.new(group_in.outputs["Height Scale"], rim_anchor.inputs[0])
 
     foot_h = nodes.new("ShaderNodeMath")

@@ -1503,6 +1503,7 @@ def _build_aux_ecology_collections(
     downloaded_pbr: dict[str, dict[str, Path]] | None = None,
     downloaded_models: dict[str, tuple[str, Path]] | None = None,
     groundcover_model_ids: list[str] | None = None,
+    has_liquid_water: bool = True,
     prefix: str = "AI_Biome",
 ) -> dict[str, bpy.types.Collection | None]:
     """Create multi-species shoreline, collar, and 3-patch ecological groundcover collections + Poly Haven 3D scans."""
@@ -1548,52 +1549,61 @@ def _build_aux_ecology_collections(
         prefix=f"{prefix}_GC",
     )
 
-    # 1. Angular craggy wet shoreline rocks (boulder, fractured cobble, gravel cluster)
-    shore_col = get_or_create_collection(f"{prefix}_Shoreline_Rocks", parent=parent_collection)
-    shore_col.hide_viewport = True
-    shore_col.hide_render = True
-    for v_idx in range(3):
-        rng = random.Random(8100 + v_idx * 47)
-        mesh = _build_shore_rock_mesh(
-            f"{prefix}_ShoreRock_{v_idx + 1}",
-            rng,
-            is_stylized=is_stylized,
-            variant=v_idx,
-            materials=(shore_rock_mat,),
-        )
-        link_object_exclusively(bpy.data.objects.new(mesh.name, mesh), shore_col)
+    # 1. Angular craggy wet shoreline rocks + waterline gravel (only built when liquid water is active)
+    shore_col: bpy.types.Collection | None = None
+    shore_gravel_col: bpy.types.Collection | None = None
+    if has_liquid_water:
+        shore_col = get_or_create_collection(f"{prefix}_Shoreline_Rocks", parent=parent_collection)
+        shore_col.hide_viewport = True
+        shore_col.hide_render = True
+        for v_idx in range(3):
+            rng = random.Random(8100 + v_idx * 47)
+            mesh = _build_shore_rock_mesh(
+                f"{prefix}_ShoreRock_{v_idx + 1}",
+                rng,
+                is_stylized=is_stylized,
+                variant=v_idx,
+                materials=(shore_rock_mat,),
+            )
+            link_object_exclusively(bpy.data.objects.new(mesh.name, mesh), shore_col)
 
-    # 1b. Fine angular waterline gravel/cobble breakup
-    shore_gravel_col = get_or_create_collection(f"{prefix}_Shoreline_Gravel", parent=parent_collection)
-    shore_gravel_col.hide_viewport = True
-    shore_gravel_col.hide_render = True
-    for v_idx in range(2):
-        rng_g = random.Random(8250 + v_idx * 53)
-        gr_mesh = _build_shore_rock_mesh(
-            f"{prefix}_ShoreGravel_{v_idx + 1}",
-            rng_g,
-            is_stylized=is_stylized,
-            variant=2,
-            materials=(shore_rock_mat,),
-        )
-        gr_mesh.transform(Matrix.Diagonal((0.48, 0.48, 0.40, 1.0)))
-        link_object_exclusively(bpy.data.objects.new(gr_mesh.name, gr_mesh), shore_gravel_col)
+        shore_gravel_col = get_or_create_collection(f"{prefix}_Shoreline_Gravel", parent=parent_collection)
+        shore_gravel_col.hide_viewport = True
+        shore_gravel_col.hide_render = True
+        for v_idx in range(2):
+            rng_g = random.Random(8250 + v_idx * 53)
+            gr_mesh = _build_shore_rock_mesh(
+                f"{prefix}_ShoreGravel_{v_idx + 1}",
+                rng_g,
+                is_stylized=is_stylized,
+                variant=2,
+                materials=(shore_rock_mat,),
+            )
+            gr_mesh.transform(Matrix.Diagonal((0.48, 0.48, 0.40, 1.0)))
+            link_object_exclusively(bpy.data.objects.new(gr_mesh.name, gr_mesh), shore_gravel_col)
 
-    # 2. Anchor rubble / dry woodland stones (clusters around order-1 landmarks & hero boulders)
-    rubble_col = get_or_create_collection(f"{prefix}_Anchor_Rubble", parent=parent_collection)
-    rubble_col.hide_viewport = True
-    rubble_col.hide_render = True
-    for v_idx in range(2):
-        rng_r = random.Random(8400 + v_idx * 59)
-        r_mesh = _build_shore_rock_mesh(
-            f"{prefix}_AnchorRubble_{v_idx + 1}",
-            rng_r,
-            is_stylized=is_stylized,
-            variant=1 + (v_idx % 2),
-            materials=(dry_stone_mat,),
+    # 2. Biome-matched anchor rubble (clusters around order-1 landmarks; skipped when groundcover_style == 'NONE')
+    rubble_col: bpy.types.Collection | None = None
+    if style_key != "NONE":
+        rubble_col = get_or_create_collection(f"{prefix}_Anchor_Rubble", parent=parent_collection)
+        rubble_col.hide_viewport = True
+        rubble_col.hide_render = True
+        rubble_mat = (
+            primary_gc_mat
+            if style_key in {"ARID_SCRUB_PEBBLES", "VOLCANIC_RUBBLE"}
+            else (secondary_gc_mat if style_key == "SNOW_ICE_SHARDS" else dry_stone_mat)
         )
-        r_mesh.transform(Matrix.Diagonal((0.68, 0.68, 0.68, 1.0)))
-        link_object_exclusively(bpy.data.objects.new(r_mesh.name, r_mesh), rubble_col)
+        for v_idx in range(2):
+            rng_r = random.Random(8400 + v_idx * 59)
+            r_mesh = _build_shore_rock_mesh(
+                f"{prefix}_AnchorRubble_{v_idx + 1}",
+                rng_r,
+                is_stylized=is_stylized,
+                variant=1 + (v_idx % 2),
+                materials=(rubble_mat,),
+            )
+            r_mesh.transform(Matrix.Diagonal((0.68, 0.68, 0.68, 1.0)))
+            link_object_exclusively(bpy.data.objects.new(r_mesh.name, r_mesh), rubble_col)
 
     # 3. Optional Shoreline Bank Reeds/Sedges (wispy grass blades + arching ferns on moist vegetated banks)
     bank_reeds_col: bpy.types.Collection | None = None
@@ -1823,6 +1833,7 @@ def _build_aux_ecology_collections(
         result["gc_debris"] = gc_debris_col
 
     # 5. Blend up to 3 curated Poly Haven 3D photogrammetry scans directly into groundcover / shoreline collections!
+    #    In dry biomes (has_liquid_water=False), rock/boulder scans route into gc_debris instead of being silently dropped!
     if not is_stylized and downloaded_models and groundcover_model_ids:
         for mid in groundcover_model_ids[:3]:
             model_info = downloaded_models.get(mid)
@@ -1836,7 +1847,10 @@ def _build_aux_ecology_collections(
                 target_col = result["gc_logs"] or result["gc_debris"]
                 target_h = 0.72
             else:
-                target_col = shore_col if "rock" in mid_low or "boulder" in mid_low else (result["gc_debris"] or shore_col)
+                if has_liquid_water and shore_col is not None and ("rock" in mid_low or "boulder" in mid_low):
+                    target_col = shore_col
+                else:
+                    target_col = result["gc_debris"] or shore_col
                 target_h = 0.58
             if target_col is not None:
                 _import_polyhaven_model_into_collection(model_info, target_col, target_height=target_h)
@@ -1904,6 +1918,7 @@ def create_ecosystem_node_group(
     gc_grass_col: bpy.types.Collection | None = None,
     gc_logs_col: bpy.types.Collection | None = None,
     performance_tier: str = "BALANCED",
+    groundcover_style: str = "FOREST_MOSS_FERNS",
     base_seed: int = 42,
     group_name: str = "AI_Biome_Ecosystem_GN",
 ) -> bpy.types.NodeTree:
@@ -2530,11 +2545,14 @@ def create_ecosystem_node_group(
 
         is_shore_rule = rule == "SHORELINE"
         w_clear = None if is_shore_rule else (layer.min_water_clearance if layer.min_water_clearance > 0.0 else None)
-        # Prevent shoulder-to-shoulder trunk crowding on mature 10.5-15.5m canopy layers (scatter_order == 2)
-        eff_min_dist = max(layer.min_distance, 4.8) if layer.scatter_order == 2 else layer.min_distance
-        # Guarantee practical bank placement for order-1 hero landmarks on hilly basins (reliable 3-6 anchors)
-        eff_max_slope = max(layer.max_slope_deg, 30.0) if layer.scatter_order == 1 else layer.max_slope_deg
-        eff_density = max(layer.density, 0.004) if (layer.scatter_order == 1 and eff_min_dist >= 10.0) else layer.density
+        # Dynamic size-based spacing for large order-2 canopies (measured_r >= 1.8m) without overriding compact non-tree layers!
+        eff_min_dist = (
+            max(layer.min_distance, min(5.2, measured_r * avg_scale * 1.15))
+            if (layer.scatter_order == 2 and measured_r >= 1.8)
+            else layer.min_distance
+        )
+        eff_max_slope = layer.max_slope_deg
+        eff_density = max(layer.density, 0.0015) if layer.scatter_order == 1 else layer.density
 
         inst_out, pts_out = _build_scatter_branch(
             prop_col=col,
@@ -2600,12 +2618,14 @@ def create_ecosystem_node_group(
         row_y -= 720.0
         seed_step += 53
 
-    # --- Shoreline Ecology (clustered dark wet granite boulders + boulder-anchored gravel bars + tall bank reeds!) ---
+    # --- Shoreline Ecology (biome-scaled shoreline rocks/gravel + vegetated bank reeds when liquid water is active) ---
+    style_key = (groundcover_style or "FOREST_MOSS_FERNS").strip().upper()
+    shore_rock_dens = 0.26 if style_key in {"ARID_SCRUB_PEBBLES", "NONE"} else 0.68
     shore_pts_out = None
     if atmosphere.water_type == "WATER" and shore_col is not None:
         shore_inst, shore_pts_out = _build_scatter_branch(
             prop_col=shore_col,
-            density=0.68,
+            density=shore_rock_dens,
             min_dist=0.52,
             min_scale=0.45,
             max_scale=2.35,
@@ -2867,6 +2887,7 @@ def attach_prop_layers(
         downloaded_pbr=downloaded_pbr,
         downloaded_models=downloaded_models,
         groundcover_model_ids=groundcover_model_ids,
+        has_liquid_water=(atmo.water_type == "WATER"),
         prefix=prefix,
     )
 
@@ -2883,6 +2904,7 @@ def attach_prop_layers(
         gc_grass_col=aux["gc_grass"],
         gc_logs_col=aux["gc_logs"],
         performance_tier=performance_tier,
+        groundcover_style=groundcover_style,
         base_seed=base_seed,
         group_name=f"{prefix}_Ecosystem_GN",
     )
