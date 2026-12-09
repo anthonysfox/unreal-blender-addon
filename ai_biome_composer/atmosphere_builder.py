@@ -414,7 +414,9 @@ def build_water_plane(
         return None
 
     water_z = terrain_spec.height_scale * atmo.water_level_ratio
-    half_xy = terrain_spec.size * 0.495
+    # Keep inland water slabs inset strictly inside the raised outer terrain rim so flat outer edges never peek out
+    lf = (terrain_spec.landform_type or "VALLEY_RIVER").strip().upper()
+    half_xy = terrain_spec.size * (0.495 if lf == "COAST_ISLAND" else 0.465)
 
     bm = bmesh.new()
     if atmo.water_type == "WATER":

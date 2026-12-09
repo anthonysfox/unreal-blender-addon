@@ -78,8 +78,9 @@ def _add_curved_branch(
     mat_idx: int = 0,
     flare_base: float = 1.0,
     root_flutes: int = 0,
+    flute_phase: float = 0.0,
 ) -> tuple[Vector, list[Vector]]:
-    """Create a smooth organic S-curve wood trunk/limb with exponential root buttress flare."""
+    """Create a smooth organic S-curve wood trunk/limb with asymmetric noise-perturbed root flare."""
     dir_n = direction.normalized()
     up_ref = Vector((0.0, 0.0, 1.0)) if abs(dir_n.z) < 0.92 else Vector((1.0, 0.0, 0.0))
     u_axis = dir_n.cross(up_ref).normalized()
@@ -96,13 +97,19 @@ def _add_curved_branch(
         spine_pts.append(center)
         # Organic tapering + exponential root buttress flare near base
         base_rad = r_base * ((1.0 - t) ** 0.85) + r_tip * t
-        flare_mult = 1.0 + (flare_base - 1.0) * math.exp(-t * 7.5)
+        flare_mult = 1.0 + (flare_base - 1.0) * math.exp(-t * 6.5)
         ring = []
         for s in range(sides):
             ang = (math.tau * s) / sides
             flute = 1.0
-            if root_flutes > 0 and t < 0.25:
-                flute = 1.0 + 0.22 * math.exp(-t * 8.0) * (0.5 + 0.5 * math.sin(ang * root_flutes))
+            if root_flutes > 0 and t < 0.30:
+                asym = (
+                    0.50
+                    + 0.32 * math.sin(ang * root_flutes + flute_phase)
+                    + 0.18 * math.cos(ang * (root_flutes + 1) - flute_phase * 1.7)
+                )
+                n_jit = noise.noise(Vector((math.cos(ang) * 1.6 + flute_phase, math.sin(ang) * 1.6, t * 4.0)))
+                flute = 1.0 + (0.28 * asym + 0.12 * n_jit) * math.exp(-t * 6.8)
             rad = max(0.012, base_rad * flare_mult * flute)
             p = center + (u_axis * math.cos(ang) + v_axis * math.sin(ang)) * rad
             ring.append(bm.verts.new(p))
@@ -461,56 +468,56 @@ def _build_broadleaf_tree_mesh(
     is_stylized: bool = False,
     materials: tuple[bpy.types.Material, ...] | None = None,
 ) -> bpy.types.Mesh:
-    """Hero Photoreal broadleaf tree: central-leader S-curve trunk -> staggered limbs/twigs -> compact 3D leaf sprigs."""
+    """Hero Photoreal broadleaf tree: diverse S-curve fluted trunk -> slope-safe root knees -> multi-leaf twigs."""
     bm = bmesh.new()
     uv_layer = _get_leaf_uv_layer(bm)
-    # Continuous central leader extending through the upper crown (prevents hollow symmetrical V-forks!)
-    trunk_h = rng.uniform(5.2, 6.8) if not is_stylized else rng.uniform(3.4, 4.8)
-    trunk_r = rng.uniform(0.24, 0.35)
-    trunk_bend = Vector((rng.uniform(-0.46, 0.46), rng.uniform(-0.46, 0.46), 0.0))
-    trunk_s = Vector((rng.uniform(-0.28, 0.28), rng.uniform(-0.28, 0.28), 0.0))
+    # Wide per-variant diversity in height, lean, S-curve, trunk flare, and first-branch height
+    trunk_h = rng.uniform(4.4, 7.6) if not is_stylized else rng.uniform(3.4, 5.2)
+    trunk_r = rng.uniform(0.22, 0.36)
+    trunk_bend = Vector((rng.uniform(-0.68, 0.68), rng.uniform(-0.68, 0.68), 0.0))
+    trunk_s = Vector((rng.uniform(-0.40, 0.40), rng.uniform(-0.40, 0.40), 0.0))
 
-    # Trunk sunk -0.32m below Z=0 with organic S-curve & fluted buttress roots
+    # Deep slope-safe trunk embed (-0.55m below Z=0) with irregular randomized fluted base flare (1.32..1.58)
     trunk_top, trunk_spine = _add_curved_branch(
         bm,
-        start=Vector((0.0, 0.0, -0.32)),
+        start=Vector((0.0, 0.0, -0.55)),
         direction=Vector((0.0, 0.0, 1.0)),
-        length=trunk_h + 0.32,
+        length=trunk_h + 0.55,
         r_base=trunk_r,
-        r_tip=0.026 if not is_stylized else trunk_r * 0.36,
+        r_tip=0.024 if not is_stylized else trunk_r * 0.36,
         bend=trunk_bend,
         s_curve=trunk_s,
-        segments=10 if not is_stylized else 7,
-        sides=9,
+        segments=11 if not is_stylized else 7,
+        sides=10,
         mat_idx=0,
-        flare_base=1.88,
-        root_flutes=5,
+        flare_base=rng.uniform(1.32, 1.58),
+        root_flutes=rng.randint(3, 6),
+        flute_phase=rng.uniform(0.0, math.tau),
     )
 
-    # Add 4-5 prominent spreading surface buttress roots reaching 1.5m-2.3m outward across the ground
-    # (emerge visibly outside the flared trunk around Z=0.28..0.42m, arch across Z=0.05m, dip gently to -0.22m!)
-    root_count = rng.randint(4, 5)
-    root_phase = rng.uniform(0.0, math.tau)
-    for r_idx in range(root_count):
-        r_ang = root_phase + (math.tau * r_idx) / root_count + rng.uniform(-0.26, 0.26)
-        r_start_z = rng.uniform(0.28, 0.42)
-        r_reach = rng.uniform(1.50, 2.30)
-        ca, sa = math.cos(r_ang), math.sin(r_ang)
-        r_start = Vector((ca * trunk_r * 0.72, sa * trunk_r * 0.72, r_start_z))
-        r_dir = Vector((ca * 0.96, sa * 0.96, -0.14)).normalized()
+    # 0 to 3 short, crooked, steeply-plunging root knees tight against the trunk flare (never floating over slopes!)
+    knee_count = rng.randint(0, 3)
+    knee_phase = rng.uniform(0.0, math.tau)
+    for k_idx in range(knee_count):
+        k_ang = knee_phase + (math.tau * k_idx) / max(1, knee_count) + rng.uniform(-0.65, 0.65)
+        k_start_z = rng.uniform(0.18, 0.44)
+        k_len = rng.uniform(0.40, 0.75)
+        ca, sa = math.cos(k_ang), math.sin(k_ang)
+        k_start = Vector((ca * trunk_r * 0.62, sa * trunk_r * 0.62, k_start_z))
+        # Plunge sharply downward tight against trunk into Z = -0.55m
+        k_dir = Vector((ca * 0.52, sa * 0.52, -0.85)).normalized()
         _add_curved_branch(
             bm,
-            start=r_start,
-            direction=r_dir,
-            length=r_reach,
-            r_base=trunk_r * rng.uniform(0.42, 0.56),
-            r_tip=trunk_r * 0.11,
-            bend=Vector((ca * 0.18, sa * 0.18, -0.34)),
-            s_curve=Vector((-sa * rng.uniform(-0.14, 0.14), ca * rng.uniform(-0.14, 0.14), 0.08)),
-            segments=6,
-            sides=6,
+            start=k_start,
+            direction=k_dir,
+            length=k_len,
+            r_base=trunk_r * rng.uniform(0.32, 0.48),
+            r_tip=trunk_r * 0.12,
+            bend=Vector((ca * 0.08, sa * 0.08, -0.35)),
+            s_curve=Vector((-sa * rng.uniform(-0.08, 0.08), ca * rng.uniform(-0.08, 0.08), 0.0)),
+            segments=4,
+            sides=5,
             mat_idx=0,
-            flare_base=1.22,
         )
 
     offset = Vector((rng.uniform(-40, 40), rng.uniform(-40, 40), rng.uniform(-40, 40)))
@@ -543,16 +550,18 @@ def _build_broadleaf_tree_mesh(
         golden_angle = 2.399963229728653  # phyllotaxis spiral avoids symmetrical forks
         terminal_twigs: list[tuple[Vector, Vector, float]] = []
 
+        first_branch_t = rng.uniform(0.28, 0.48)
+        crown_width_var = rng.uniform(0.86, 1.24)
         for i in range(primary_count):
             frac = i / max(1, primary_count - 1)
-            start_t = 0.38 + frac * 0.48 + rng.uniform(-0.03, 0.03)
-            start_t = max(0.35, min(0.90, start_t))
+            start_t = first_branch_t + frac * (0.88 - first_branch_t) + rng.uniform(-0.03, 0.03)
+            start_t = max(0.26, min(0.90, start_t))
             spine_idx = min(len(trunk_spine) - 1, max(2, int(start_t * (len(trunk_spine) - 1))))
             limb_start = trunk_spine[spine_idx]
 
             ang = base_phase + i * golden_angle + rng.uniform(-0.32, 0.32)
             # Lower limbs reach wider; upper limbs tighten gracefully into a rounded crown dome
-            crown_profile = 1.15 - 0.58 * frac
+            crown_profile = (1.15 - 0.58 * frac) * crown_width_var
             limb_len = rng.uniform(2.0, 2.95) * crown_profile
             elev = rng.uniform(0.18, 0.55) + 0.32 * frac
             l_dir = Vector((math.cos(ang) * math.cos(elev), math.sin(ang) * math.cos(elev), math.sin(elev)))
@@ -639,7 +648,7 @@ def _build_broadleaf_tree_mesh(
             terminal_twigs.append((ap_tip, ap_dir, rng.uniform(0.45, 0.68)))
         terminal_twigs.append((trunk_top, Vector((0.0, 0.0, 1.0)), 0.52))
 
-        # Populate compact (55-65% smaller!) crossed 2-quad botanical sprig clusters at terminal twigs
+        # Populate balanced sprig cards (0.34-0.46m) — each v6 card carries 36 realistic small serrated leaves!
         for tip_pos, tip_dir, spread in terminal_twigs:
             _add_twig_foliage_cluster(
                 bm,
@@ -648,8 +657,8 @@ def _build_broadleaf_tree_mesh(
                 rng=rng,
                 pair_count=rng.randint(6, 8),
                 spread_radius=spread,
-                sprig_len=rng.uniform(0.30, 0.44),
-                sprig_width=rng.uniform(0.26, 0.40),
+                sprig_len=rng.uniform(0.34, 0.46),
+                sprig_width=rng.uniform(0.30, 0.42),
                 mat_idx=1,
                 uv_layer=uv_layer,
             )
@@ -874,13 +883,20 @@ def _build_ruin_pillar_mesh(
     is_stylized: bool = False,
     materials: tuple[bpy.types.Material, ...] | None = None,
 ) -> bpy.types.Mesh:
-    """Weathered ancient stacked stone ruin pillar standing cleanly above Z=0 with a shallow -0.26m foundation skirt."""
+    """Three distinct architectural ruin variants: tall broken column, crumbled half-column, or stub + fallen drum."""
     bm = bmesh.new()
     radius = rng.uniform(0.46, 0.64)
     offset = Vector((rng.uniform(-20, 20), rng.uniform(-20, 20), rng.uniform(-20, 20)))
 
-    # 1. Stepped mossy stone plinth: base sits cleanly above Z=0 with shallow -0.26m embed skirt (never buried!)
-    for w_mult, z_pos, h_tier in ((2.65, 0.16, 0.84), (2.10, 0.76, 0.36)):
+    # Pick genuinely distinct architectural variant deterministically across Var1/Var2/Var3/Var4
+    if name and name[-1].isdigit():
+        variant_kind = (int(name[-1]) - 1) % 3
+    else:
+        variant_kind = rng.randint(0, 2)
+
+    # 1. Stepped stone plinth sitting cleanly above Z=0 with shallow -0.26m foundation skirt
+    plinth_w = 2.80 if variant_kind == 1 else 2.65
+    for w_mult, z_pos, h_tier in ((plinth_w, 0.16, 0.84), (2.10, 0.76, 0.36)):
         res_base = bmesh.ops.create_cube(
             bm,
             size=1.0,
@@ -890,24 +906,36 @@ def _build_ruin_pillar_mesh(
             bmesh.ops.subdivide_edges(bm, edges=list({e for v in res_base["verts"] for e in v.link_edges}), cuts=2, use_grid_fill=True)
             for v in bm.verts:
                 if abs(v.co.z - z_pos) <= h_tier * 0.55:
-                    n = noise.noise(v.co * 1.9 + offset) * 0.045
+                    n = noise.noise(v.co * 1.9 + offset) * 0.055
                     v.co.x += n
                     v.co.y += n
                     v.co.z += n * 0.35
 
-    # 2. Stacked weathered masonry courses rising upright from Z=0.94m to ~4.5m..5.8m
-    courses = rng.randint(4, 6)
+    # 2. Architectural variant courses:
+    #    0 = taller weathered broken column (3.8-5.5m)
+    #    1 = short heavily crumbled half-column/plinth (1.6-2.6m)
+    #    2 = broken stub (1.9-2.8m) + fallen horizontal cylindrical masonry drum resting beside plinth!
+    if variant_kind == 0:
+        courses = rng.randint(5, 6)
+        course_h_range = (0.62, 0.82)
+    elif variant_kind == 1:
+        courses = rng.randint(1, 2)
+        course_h_range = (0.58, 0.78)
+    else:
+        courses = rng.randint(2, 3)
+        course_h_range = (0.55, 0.72)
+
     z_cursor = 0.94
     sides = 8 if is_stylized else 12
-    tilt_x = rng.uniform(-0.48, 0.48)
-    tilt_y = rng.uniform(-0.48, 0.48)
+    tilt_x = rng.uniform(-0.55, 0.55)
+    tilt_y = rng.uniform(-0.55, 0.55)
 
     for c in range(courses):
-        course_h = rng.uniform(0.64, 0.92)
+        course_h = rng.uniform(*course_h_range)
         c_rad = radius * (1.0 - c * 0.025) * rng.uniform(0.95, 1.04)
-        shift_x = rng.uniform(-0.04, 0.04)
-        shift_y = rng.uniform(-0.04, 0.04)
-        rot_z = rng.uniform(-0.18, 0.18)
+        shift_x = rng.uniform(-0.045, 0.045)
+        shift_y = rng.uniform(-0.045, 0.045)
+        rot_z = rng.uniform(-0.22, 0.22)
 
         mat = Matrix.Translation((shift_x, shift_y, z_cursor + course_h * 0.5)) @ Matrix.Rotation(rot_z, 4, "Z")
         res_drum = bmesh.ops.create_cone(
@@ -920,21 +948,52 @@ def _build_ruin_pillar_mesh(
             depth=course_h * 0.94,
             matrix=mat,
         )
-        chip = 0.025 if is_stylized else 0.068
+        chip = 0.03 if is_stylized else 0.085
         is_top_course = c == courses - 1
         for v in res_drum["verts"]:
-            n = noise.noise(v.co * 2.1 + offset) * chip
+            n = noise.noise(v.co * 2.3 + offset) * chip
             v.co.x += n
             v.co.y += n
-            if is_top_course and v.co.z > z_cursor + course_h * 0.45:
-                v.co.z += v.co.x * tilt_x + v.co.y * tilt_y + n * 2.4
+            if is_top_course and v.co.z > z_cursor + course_h * 0.42:
+                # Jagged fractured break instead of identical clean flat candle-cut
+                fracture = abs(noise.noise(v.co * 3.4 + offset)) * 0.28
+                v.co.z += v.co.x * tilt_x + v.co.y * tilt_y + n * 2.5 - fracture
         z_cursor += course_h
 
-    # 3. Fallen rubble chunks resting solidly on Z=0 around the plinth (never protruding below terrain)
-    for _ in range(rng.randint(2, 3)):
+    # Variant 2 special: fallen horizontal cylindrical masonry drum resting on the ground beside the plinth!
+    if variant_kind == 2:
+        fall_ang = rng.uniform(0.0, math.tau)
+        fall_dist = radius * rng.uniform(2.3, 3.2)
+        drum_len = rng.uniform(1.15, 1.75)
+        drum_rad = radius * rng.uniform(0.86, 0.96)
+        fall_pos = Vector((math.cos(fall_ang) * fall_dist, math.sin(fall_ang) * fall_dist, drum_rad * 0.72))
+        fall_mat = (
+            Matrix.Translation(fall_pos)
+            @ Matrix.Rotation(fall_ang + rng.uniform(0.4, 1.3), 4, "Z")
+            @ Matrix.Rotation(math.pi * 0.5 + rng.uniform(-0.12, 0.12), 4, "X")
+        )
+        res_fallen = bmesh.ops.create_cone(
+            bm,
+            cap_ends=True,
+            cap_tris=False,
+            segments=sides,
+            radius1=drum_rad,
+            radius2=drum_rad * 0.95,
+            depth=drum_len,
+            matrix=fall_mat,
+        )
+        for v in res_fallen["verts"]:
+            n = noise.noise(v.co * 2.4 + offset) * (0.025 if is_stylized else 0.075)
+            v.co.x += n
+            v.co.y += n
+            v.co.z = max(-0.14, v.co.z + n * 0.6)
+
+    # 3. Fallen fractured rubble chunks resting around the plinth
+    rubble_count = rng.randint(3, 5) if variant_kind == 1 else rng.randint(2, 3)
+    for _ in range(rubble_count):
         ang = rng.uniform(0.0, math.tau)
-        dist = radius * rng.uniform(1.65, 2.65)
-        r_size = rng.uniform(0.26, 0.48)
+        dist = radius * rng.uniform(1.65, 2.75)
+        r_size = rng.uniform(0.26, 0.52)
         r_mat = (
             Matrix.Translation((math.cos(ang) * dist, math.sin(ang) * dist, r_size * 0.28))
             @ Matrix.Rotation(rng.uniform(0.0, math.tau), 4, "Z")
@@ -2048,11 +2107,13 @@ def create_ecosystem_node_group(
 
         is_shore_rule = rule == "SHORELINE"
         w_clear = None if is_shore_rule else (layer.min_water_clearance if layer.min_water_clearance > 0.0 else None)
+        # Prevent shoulder-to-shoulder trunk cloning on canopy layers (scatter_order == 2)
+        eff_min_dist = max(layer.min_distance, 4.2) if layer.scatter_order == 2 else layer.min_distance
 
         inst_out, pts_out = _build_scatter_branch(
             prop_col=col,
             density=layer.density,
-            min_dist=layer.min_distance,
+            min_dist=eff_min_dist,
             min_scale=layer.min_scale,
             max_scale=layer.max_scale,
             min_h=layer.min_height_ratio,

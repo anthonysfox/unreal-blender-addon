@@ -683,10 +683,10 @@ def _make_prop_shader(
     tex_coord.location = (-980, -40)
 
     # Real Poly Haven BOX-projected PBR sample for Bark / Ruin / Rock.
-    # Skip tangent-space NormalMap on UV-less BOX procedural props (drive crisp Bump from Displacement + noise instead!)
+    # Tight 0.72m tiling on BARK so trunks show crisp fine wood grain instead of stretched smooth clay!
     pbr_col = pbr_rough = pbr_bump = None
     if pbr_maps and not is_stylized and mode in {"BARK", "RUIN", "ROCK"}:
-        tile_m = 1.2 if mode == "BARK" else (2.0 if mode == "RUIN" else 2.6)
+        tile_m = 0.72 if mode == "BARK" else (1.8 if mode == "RUIN" else 2.6)
         pbr_col, pbr_rough, pbr_bump, _ = _build_box_pbr_sample(
             nodes,
             links,
@@ -697,20 +697,27 @@ def _make_prop_shader(
             fallback_roughness=roughness,
             x_base=-340,
             y_base=-420,
-            tint_strength=0.16,
+            tint_strength=0.20,
             use_normal_map=False,
         )
 
     mapping = nodes.new("ShaderNodeMapping")
     mapping.location = (-720, -40)
-    mapping.inputs["Scale"].default_value = (4.5, 4.5, 0.75) if mode == "BARK" else (2.0, 2.0, 2.0)
+    mapping.inputs["Scale"].default_value = (8.5, 8.5, 1.1) if mode == "BARK" else (2.4, 2.4, 2.4)
     links.new(tex_coord.outputs["Object"], mapping.inputs["Vector"])
 
     noise = nodes.new("ShaderNodeTexNoise")
     noise.location = (-480, -80)
-    noise.inputs["Scale"].default_value = 3.2 if not is_stylized else 1.8
-    noise.inputs["Detail"].default_value = 8.0 if not is_stylized else 3.0
-    noise.inputs["Roughness"].default_value = 0.68 if not is_stylized else 0.42
+    if mode == "BARK" and not is_stylized:
+        set_enum_safe(noise, "noise_type", ("RIDGED_MULTIFRACTAL", "FBM"))
+        noise.inputs["Scale"].default_value = 3.8
+        noise.inputs["Detail"].default_value = 10.0
+        noise.inputs["Roughness"].default_value = 0.74
+        noise.inputs["Distortion"].default_value = 0.28
+    else:
+        noise.inputs["Scale"].default_value = 3.2 if not is_stylized else 1.8
+        noise.inputs["Detail"].default_value = 8.0 if not is_stylized else 3.0
+        noise.inputs["Roughness"].default_value = 0.68 if not is_stylized else 0.42
     links.new(mapping.outputs["Vector"], noise.inputs["Vector"])
 
     mix_col = nodes.new("ShaderNodeMix")
@@ -815,7 +822,7 @@ def _make_prop_shader(
             bsdf.inputs["Subsurface Scale"].default_value = 0.08
 
     elif mode == "BARK":
-        # Real bark PBR + moss & ground-moisture darkening near trunk base (Object.Z 0..1.5m)
+        # Rich dark weathered wood bark with vertical fissure darkening + damp mossy base (no pale smooth clay!)
         sep_obj = nodes.new("ShaderNodeSeparateXYZ")
         sep_obj.location = (-480, 140)
         links.new(tex_coord.outputs["Object"], sep_obj.inputs["Vector"])
@@ -824,8 +831,8 @@ def _make_prop_shader(
         base_moss.location = (-260, 140)
         base_moss.clamp = True
         base_moss.inputs["From Min"].default_value = -0.1
-        base_moss.inputs["From Max"].default_value = 1.45
-        base_moss.inputs["To Min"].default_value = 0.78
+        base_moss.inputs["From Max"].default_value = 1.35
+        base_moss.inputs["To Min"].default_value = 0.72
         base_moss.inputs["To Max"].default_value = 0.0
         links.new(sep_obj.outputs["Z"], base_moss.inputs["Value"])
 
@@ -836,12 +843,31 @@ def _make_prop_shader(
         links.new(base_moss.outputs["Result"], moss_broken.inputs[0])
         links.new(noise.outputs["Fac"], moss_broken.inputs[1])
 
+        # Deepen bark color into rich weathered wood & darken deep fissures via ridged bark noise
+        fissure_shade = nodes.new("ShaderNodeMapRange")
+        fissure_shade.location = (-260, -20)
+        fissure_shade.clamp = True
+        fissure_shade.inputs["From Min"].default_value = 0.18
+        fissure_shade.inputs["From Max"].default_value = 0.85
+        fissure_shade.inputs["To Min"].default_value = 0.36
+        fissure_shade.inputs["To Max"].default_value = 0.82
+        links.new(noise.outputs["Fac"], fissure_shade.inputs["Value"])
+
+        bark_dark = nodes.new("ShaderNodeMix")
+        bark_dark.data_type = "RGBA"
+        bark_dark.blend_type = "MULTIPLY"
+        bark_dark.location = (-100, -20)
+        get_socket(bark_dark.inputs, "Factor", socket_type="VALUE").default_value = 0.85 if not is_stylized else 0.45
         if pbr_col is not None:
-            links.new(pbr_col, get_socket(mix_col.inputs, "A", socket_type="RGBA"))
+            links.new(pbr_col, get_socket(bark_dark.inputs, "A", socket_type="RGBA"))
         else:
-            get_socket(mix_col.inputs, "A", socket_type="RGBA").default_value = rgba(color)
-        # Damp mossy dark trunk base color
-        get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = (0.04, 0.075, 0.03, 1.0)
+            dark_wood = tuple(min(0.14, max(0.025, c * 0.65)) for c in color)
+            get_socket(bark_dark.inputs, "A", socket_type="RGBA").default_value = rgba(dark_wood)
+        links.new(fissure_shade.outputs["Result"], get_socket(bark_dark.inputs, "B", socket_type="RGBA"))
+
+        links.new(get_socket(bark_dark.outputs, "Result", socket_type="RGBA"), get_socket(mix_col.inputs, "A", socket_type="RGBA"))
+        # Dark damp olive-moss trunk base color
+        get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = (0.032, 0.058, 0.022, 1.0)
         links.new(moss_broken.outputs["Value"], get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
 
     elif mode == "RUIN":
@@ -855,20 +881,40 @@ def _make_prop_shader(
         sep_obj.location = (-480, 100)
         links.new(tex_coord.outputs["Object"], sep_obj.inputs["Vector"])
 
+        # High-frequency rocky crevice noise breaks up top moss so pillars never look like green-capped candles!
+        crevice_noise = nodes.new("ShaderNodeTexNoise")
+        crevice_noise.location = (-480, -200)
+        crevice_noise.inputs["Scale"].default_value = 8.5
+        crevice_noise.inputs["Detail"].default_value = 9.0
+        crevice_noise.inputs["Roughness"].default_value = 0.75
+        links.new(tex_coord.outputs["Object"], crevice_noise.inputs["Vector"])
+
+        crevice_mask = nodes.new("ShaderNodeMapRange")
+        crevice_mask.location = (-260, -200)
+        crevice_mask.clamp = True
+        crevice_mask.interpolation_type = "SMOOTHSTEP"
+        crevice_mask.inputs["From Min"].default_value = 0.42
+        crevice_mask.inputs["From Max"].default_value = 0.72
+        crevice_mask.inputs["To Min"].default_value = 0.0
+        crevice_mask.inputs["To Max"].default_value = 0.68
+        links.new(crevice_noise.outputs["Fac"], crevice_mask.inputs["Value"])
+
         base_moss = nodes.new("ShaderNodeMapRange")
         base_moss.location = (-260, 100)
         base_moss.clamp = True
         base_moss.inputs["From Min"].default_value = 0.15
-        base_moss.inputs["From Max"].default_value = 1.85
-        base_moss.inputs["To Min"].default_value = 0.85
+        base_moss.inputs["From Max"].default_value = 1.65
+        base_moss.inputs["To Min"].default_value = 0.72
         base_moss.inputs["To Max"].default_value = 0.0
         links.new(sep_obj.outputs["Z"], base_moss.inputs["Value"])
 
         top_moss = nodes.new("ShaderNodeMapRange")
         top_moss.location = (-260, 280)
         top_moss.clamp = True
-        top_moss.inputs["From Min"].default_value = 0.65
-        top_moss.inputs["From Max"].default_value = 0.92
+        top_moss.inputs["From Min"].default_value = 0.74
+        top_moss.inputs["From Max"].default_value = 0.96
+        top_moss.inputs["To Min"].default_value = 0.0
+        top_moss.inputs["To Max"].default_value = 0.58
         links.new(sep_n.outputs["Z"], top_moss.inputs["Value"])
 
         moss_max = nodes.new("ShaderNodeMath")
@@ -883,14 +929,15 @@ def _make_prop_shader(
         moss_broken.use_clamp = True
         moss_broken.location = (-80, 20)
         links.new(moss_max.outputs["Value"], moss_broken.inputs[0])
-        links.new(noise.outputs["Fac"], moss_broken.inputs[1])
+        links.new(crevice_mask.outputs["Result"], moss_broken.inputs[1])
 
         if pbr_col is not None:
             links.new(pbr_col, get_socket(mix_col.inputs, "A", socket_type="RGBA"))
         else:
             stone_weathered = tuple(max(0.03, c * 0.72) for c in color)
             get_socket(mix_col.inputs, "A", socket_type="RGBA").default_value = rgba(stone_weathered)
-        moss_col = (0.04, 0.11, 0.03) if (accent_color[1] < 0.08) else accent_color
+        # Muted dark olive-moss tone (never bright neon-green painted caps)
+        moss_col = (0.035, 0.062, 0.022)
         get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = rgba(moss_col)
         links.new(moss_broken.outputs["Value"], get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
 
@@ -1010,28 +1057,28 @@ def _make_prop_shader(
         links.new(noise.outputs["Fac"], rough_map.inputs["Value"])
         links.new(rough_map.outputs["Result"], bsdf.inputs["Roughness"])
 
-    # Layered Displacement + procedural micro-noise Bump (no UV-dependent tangent NormalMap on BOX-projected props!)
+    # Layered Displacement + procedural micro-noise Bump (deep vertical bark fissures on BARK!)
     if pbr_bump is not None and not is_stylized:
         micro_bump = nodes.new("ShaderNodeBump")
         micro_bump.location = (180, -440)
-        micro_bump.inputs["Strength"].default_value = 0.28
-        micro_bump.inputs["Distance"].default_value = 0.04
+        micro_bump.inputs["Strength"].default_value = 0.56 if mode == "BARK" else 0.30
+        micro_bump.inputs["Distance"].default_value = 0.06 if mode == "BARK" else 0.04
         links.new(noise.outputs["Fac"], micro_bump.inputs["Height"])
 
         bump = nodes.new("ShaderNodeBump")
         bump.location = (380, -340)
-        bump.inputs["Strength"].default_value = 0.68 if mode == "BARK" else 0.60
-        bump.inputs["Distance"].default_value = 0.08 if mode == "BARK" else 0.12
+        bump.inputs["Strength"].default_value = 0.86 if mode == "BARK" else 0.64
+        bump.inputs["Distance"].default_value = 0.09 if mode == "BARK" else 0.12
         links.new(pbr_bump, bump.inputs["Height"])
         links.new(micro_bump.outputs["Normal"], bump.inputs["Normal"])
         links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
     else:
         bump_src = foliage_bump_sock if foliage_bump_sock is not None else noise.outputs["Fac"]
-        bump_strength = 0.14 if is_stylized else (0.32 if mode == "FOLIAGE" else 0.50)
+        bump_strength = 0.14 if is_stylized else (0.82 if mode == "BARK" else (0.32 if mode == "FOLIAGE" else 0.54))
         bump = nodes.new("ShaderNodeBump")
         bump.location = (380, -340)
         bump.inputs["Strength"].default_value = bump_strength
-        bump.inputs["Distance"].default_value = 0.06 if mode in {"BARK", "FOLIAGE"} else 0.12
+        bump.inputs["Distance"].default_value = 0.08 if mode == "BARK" else (0.06 if mode == "FOLIAGE" else 0.12)
         links.new(bump_src, bump.inputs["Height"])
         links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
 
@@ -1442,14 +1489,14 @@ def build_surface_plane_material(
 
         fine_bump = nodes.new("ShaderNodeBump")
         fine_bump.location = (-40, -260)
-        fine_bump.inputs["Strength"].default_value = 0.065 if not is_stylized else 0.032
-        fine_bump.inputs["Distance"].default_value = 0.03
+        fine_bump.inputs["Strength"].default_value = 0.135 if not is_stylized else 0.045
+        fine_bump.inputs["Distance"].default_value = 0.035
         links.new(fine_ripple.outputs["Fac"], fine_bump.inputs["Height"])
 
         swell_bump = nodes.new("ShaderNodeBump")
         swell_bump.location = (200, -180)
-        swell_bump.inputs["Strength"].default_value = 0.055 if not is_stylized else 0.038
-        swell_bump.inputs["Distance"].default_value = 0.08
+        swell_bump.inputs["Strength"].default_value = 0.105 if not is_stylized else 0.052
+        swell_bump.inputs["Distance"].default_value = 0.09
         links.new(noise.outputs["Fac"], swell_bump.inputs["Height"])
         links.new(fine_bump.outputs["Normal"], swell_bump.inputs["Normal"])
         links.new(swell_bump.outputs["Normal"], bsdf.inputs["Normal"])

@@ -233,29 +233,67 @@ def _init_transparent_neutral_rgba(size: int) -> bytearray:
 
 
 def _generate_broadleaf_sprig(size: int = 768) -> tuple[bytearray, bytearray]:
-    """Generate 768x768 serrated broadleaf twig (bright-RGB alpha=0 background + paired roughness/bump)."""
+    """Generate 768x768 multi-forked woody twiglet with 36 realistically small serrated leaves (v6)."""
     buf = _init_transparent_neutral_rgba(size)
     rough_buf = bytearray([140] * (size * size))
     cx = size * 0.5
 
-    # Neutral-warm woody central twig + short lateral petioles (avoids dark muddy patches at UV center)
-    _draw_line(buf, rough_buf, size, size, cx, size * 0.96, cx, size * 0.16, thickness=size * 0.0075, color=(158, 140, 122), rough_val=225)
+    # Delicate central stem + 5 staggered fine lateral shoots (neutral warm wood tone)
+    stem_col = (162, 144, 124)
+    _draw_line(buf, rough_buf, size, size, cx, size * 0.96, cx - size * 0.02, size * 0.52, thickness=size * 0.0055, color=stem_col, rough_val=225)
+    _draw_line(buf, rough_buf, size, size, cx - size * 0.02, size * 0.52, cx + size * 0.01, size * 0.13, thickness=size * 0.0040, color=stem_col, rough_val=225)
 
-    # 11 overlapping serrated leaves with bright neutral luminance & subtle per-leaf warmth variation
-    leaves = [
-        # (x_frac, y_frac, angle_rad, len_frac, wid_frac, tone, tint_shift)
-        (0.50, 0.87, -math.pi * 0.82, 0.28, 0.20, 0.92, (1.03, 0.99, 0.95)),
-        (0.50, 0.85, -math.pi * 0.18, 0.29, 0.21, 0.95, (0.98, 1.02, 0.97)),
-        (0.50, 0.72, -math.pi * 0.77, 0.35, 0.25, 0.98, (1.04, 1.00, 0.94)),
-        (0.50, 0.70, -math.pi * 0.23, 0.35, 0.24, 0.95, (0.98, 1.01, 0.98)),
-        (0.50, 0.56, -math.pi * 0.74, 0.36, 0.25, 1.00, (1.03, 1.00, 0.95)),
-        (0.50, 0.54, -math.pi * 0.26, 0.35, 0.24, 0.96, (1.00, 1.02, 0.97)),
-        (0.50, 0.40, -math.pi * 0.69, 0.32, 0.22, 1.02, (1.04, 0.99, 0.94)),
-        (0.50, 0.39, -math.pi * 0.31, 0.31, 0.22, 0.99, (0.99, 1.02, 0.96)),
-        (0.50, 0.28, -math.pi * 0.60, 0.26, 0.19, 1.03, (1.03, 1.01, 0.95)),
-        (0.50, 0.27, -math.pi * 0.40, 0.26, 0.19, 1.01, (1.00, 1.02, 0.97)),
-        (0.50, 0.22, -math.pi * 0.50, 0.24, 0.18, 1.05, (1.04, 1.00, 0.95)),
+    shoots = [
+        # (x0, y0, x1, y1, thickness_frac)
+        (0.495, 0.82, 0.19, 0.66, 0.0038),
+        (0.495, 0.78, 0.81, 0.61, 0.0038),
+        (0.485, 0.60, 0.16, 0.41, 0.0034),
+        (0.490, 0.54, 0.84, 0.37, 0.0034),
+        (0.495, 0.36, 0.25, 0.20, 0.0028),
+        (0.502, 0.33, 0.74, 0.18, 0.0028),
     ]
+    for x0f, y0f, x1f, y1f, th in shoots:
+        _draw_line(buf, rough_buf, size, size, size * x0f, size * y0f, size * x1f, size * y1f, thickness=size * th, color=stem_col, rough_val=225)
+
+    # 36 realistically small serrated/maple leaves (len_frac 0.10..0.148, wid_frac 0.072..0.105)
+    # clustered organically along all 6 lateral shoots + upper central twig
+    leaves: list[tuple[float, float, float, float, float, float, tuple[float, float, float]]] = []
+    tints = (
+        (1.04, 0.99, 0.94),
+        (0.98, 1.02, 0.96),
+        (1.03, 1.01, 0.95),
+        (0.99, 1.01, 0.98),
+        (1.05, 0.98, 0.93),
+    )
+
+    for s_idx, (x0f, y0f, x1f, y1f, _) in enumerate(shoots):
+        s_ang = math.atan2(y1f - y0f, x1f - x0f)
+        # 2 staggered pairs + 1 terminal leaf per lateral shoot = 5 leaves * 6 shoots = 30 leaves
+        for k, frac in enumerate((0.36, 0.68)):
+            bx = x0f + (x1f - x0f) * frac
+            by = y0f + (y1f - y0f) * frac
+            for side in (-1.0, 1.0):
+                ang = s_ang + side * (0.62 + 0.12 * math.sin((s_idx + 1) * (k + 2)))
+                lf = 0.115 + 0.025 * (1.0 - frac * 0.4) + 0.008 * math.cos(s_idx * 2.1 + k)
+                wf = lf * (0.72 + 0.06 * math.sin(s_idx + k + side))
+                tone = 0.90 + 0.10 * frac + 0.03 * side
+                tint = tints[(s_idx * 3 + k + (0 if side < 0 else 1)) % len(tints)]
+                leaves.append((bx, by, ang, lf, wf, tone, tint))
+        # Terminal leaf at shoot tip
+        tip_lf = 0.118 + 0.015 * math.sin(s_idx * 1.7)
+        leaves.append((x1f, y1f, s_ang, tip_lf, tip_lf * 0.74, 1.02, tints[s_idx % len(tints)]))
+
+    # 6 small leaves crowning the upper central leader twig (total = 36 leaves!)
+    crown_leaves = [
+        (0.49, 0.46, -math.pi * 0.72, 0.125, 0.090, 0.94, tints[0]),
+        (0.50, 0.43, -math.pi * 0.28, 0.128, 0.092, 0.96, tints[1]),
+        (0.50, 0.27, -math.pi * 0.68, 0.120, 0.086, 0.99, tints[2]),
+        (0.51, 0.24, -math.pi * 0.32, 0.118, 0.085, 1.00, tints[3]),
+        (0.505, 0.17, -math.pi * 0.58, 0.108, 0.078, 1.03, tints[4]),
+        (0.51, 0.14, -math.pi * 0.46, 0.112, 0.082, 1.04, tints[0]),
+    ]
+    leaves.extend(crown_leaves)
+
     for xf, yf, ang, lf, wf, tone, tint in leaves:
         _draw_serrated_leaf(
             buf,
@@ -345,8 +383,8 @@ def ensure_botanical_texture_pair(kind: str, cache_root: Path | None = None) -> 
     if clean not in {"broadleaf", "conifer", "fern"}:
         clean = "broadleaf"
 
-    color_path = root / "botanical" / f"{clean}_sprig_v5.png"
-    rough_path = root / "botanical" / f"{clean}_rough_v5.png"
+    color_path = root / "botanical" / f"{clean}_sprig_v6.png"
+    rough_path = root / "botanical" / f"{clean}_rough_v6.png"
 
     if (
         color_path.is_file()

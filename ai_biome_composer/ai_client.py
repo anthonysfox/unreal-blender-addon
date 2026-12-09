@@ -46,6 +46,8 @@ Before finalizing numeric values, fill `art_direction_notes` with a brief sanity
 - Match `noise_type` & strata: RIDGED_MULTIFRACTAL (alpine/canyons), FBM (hills/dunes/meadows), HYBRID_MULTIFRACTAL (volcanic/craggy cliffs), HETERO_TERRAIN (eroded valleys/badlands). Use `terrace_steps` (5-12) & `terrace_strength` (0.3-0.7) for sedimentary canyons/basalt; 0 for smooth alpine/dunes.
 - Water ONLY sits in natural drainage basins (`water_level_ratio` 0.16..0.28 for ponds/rivers/lakes so 72-84% of the tile remains dry habitable terrain; `water_type: "NONE"` and `water_level_ratio: 0.0` when dry).
 - Ensure hero anchors (`RUIN_PILLAR`, `ROCK_SPIRE`, `BOULDER`) use accessible dry height ranges (`min_height_ratio >= water_level_ratio + 0.06`, `max_slope_deg <= 26` for ruins) so they stand visibly on flat dry banks.
+- Keep architectural hero ruins (`RUIN_PILLAR`) genuinely SPARSE and dramatic (`density` 0.002..0.005, `min_distance` 11.0..18.0m) so 2-4 focal ruins anchor the composition instead of a repeating crowd of pillars.
+- Keep canopy tree layers (`BROADLEAF_TREE`, `CONIFER_TREE`, `DEAD_TREE`) naturally spaced (`density` 0.025..0.050, `min_distance` 4.2..6.0m, `collision_padding` 1.25..1.50) so trunks breathe organically instead of packing shoulder-to-shoulder.
 
 2. DATA-DRIVEN ECOLOGICAL LAYERING & VIBRANT PALETTES:
 - Design 1 to 4 prop layers and explicitly set their spatial/ecological fields using real geology & botany:
@@ -405,7 +407,8 @@ def generate_biome_spec(
             "grounded natural PBR ground albedos 0.04..0.24, rock/cliffs 0.05..0.18, snow/sand 0.65..0.85; "
             "vivid seasonal foliage secondary_color such as autumn crimson [0.58, 0.04, 0.02], amber [0.72, 0.24, 0.02], "
             "summer emerald [0.06, 0.28, 0.04], or conifer pine [0.04, 0.14, 0.05]; "
-            "realistic forest density 0.03..0.065 with min_distance 3.5..5.5 for trees; "
+            "realistic forest density 0.025..0.050 with min_distance 4.2..6.0m and collision_padding 1.25..1.5 for trees; "
+            "sparse focal ruins (RUIN_PILLAR density 0.002..0.005, min_distance 11..18m so only 2-4 hero ruins frame the scene); "
             "subtle valley mist density 0.004..0.012; water_level_ratio 0.16..0.28 for ponds/rivers or 0.0 when dry)."
         )
     if terrain_size_hint is not None:

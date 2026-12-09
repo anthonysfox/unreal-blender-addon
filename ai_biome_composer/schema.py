@@ -78,7 +78,7 @@ PERFORMANCE_BUDGETS: dict[str, dict[str, Any]] = {
         "viewport_subdivisions": 144,
         "render_subdivisions": 256,
         "viewport_density_factor": 0.70,
-        "prop_variants": 3,
+        "prop_variants": 4,
         "cycles_samples": 128,
         "adaptive_threshold": 0.015,
         "max_bounces": 8,
@@ -92,7 +92,7 @@ PERFORMANCE_BUDGETS: dict[str, dict[str, Any]] = {
         "viewport_subdivisions": 180,
         "render_subdivisions": 320,
         "viewport_density_factor": 0.90,
-        "prop_variants": 4,
+        "prop_variants": 5,
         "cycles_samples": 256,
         "adaptive_threshold": 0.008,
         "max_bounces": 10,
@@ -252,15 +252,15 @@ class PropLayerSpec:
 
         # Backwards-compatible defaults for older .blend JSON lacking spatial/ecological scatter fields
         if archetype in {"RUIN_PILLAR", "ROCK_SPIRE", "BOULDER", "ICE_CRYSTAL"}:
-            def_order, def_rule, def_thin, def_env, def_wclear = 1, "OPEN", False, False, 0.40
+            def_order, def_rule, def_pad, def_thin, def_env, def_wclear = 1, "OPEN", 1.15, False, False, 0.40
         elif archetype in {"BROADLEAF_TREE", "CONIFER_TREE", "DEAD_TREE"}:
-            def_order, def_rule, def_thin, def_env, def_wclear = 2, "OPEN", True, True, 0.20
+            def_order, def_rule, def_pad, def_thin, def_env, def_wclear = 2, "OPEN", 1.35, True, True, 0.20
         else:
-            def_order, def_rule, def_thin, def_env, def_wclear = 3, "UNDER_CANOPY", False, True, 0.18
+            def_order, def_rule, def_pad, def_thin, def_env, def_wclear = 3, "UNDER_CANOPY", 0.9, False, True, 0.18
 
         scatter_order = _clamp_int(d.get("scatter_order"), 1, 3, def_order) if d.get("scatter_order") is not None else def_order
         placement_rule = _choose(d.get("placement_rule"), PLACEMENT_RULES, def_rule)
-        collision_padding = _clamp(d.get("collision_padding"), 0.2, 3.0, 1.0)
+        collision_padding = _clamp(d.get("collision_padding"), 0.2, 3.0, def_pad) if d.get("collision_padding") is not None else def_pad
         thin_corridor = bool(d["thin_view_corridor"]) if "thin_view_corridor" in d and d["thin_view_corridor"] is not None else def_thin
         scale_terrain = bool(d["scale_with_terrain"]) if "scale_with_terrain" in d and d["scale_with_terrain"] is not None else def_env
         min_wclear = _clamp(d.get("min_water_clearance"), -2.0, 10.0, def_wclear) if d.get("min_water_clearance") is not None else def_wclear
@@ -1173,6 +1173,8 @@ def evaluate_landform_raw_height(
     lf = (landform_type or "VALLEY_RIVER").strip().upper()
     vd = max(0.0, min(1.0, float(valley_depth)))
     n_centered = float(noise_val) - 0.45
+    edge_dist = max(abs(nx), abs(ny))
+    edge_rim = _smoothstep(0.74, 0.96, edge_dist)
 
     if lf == "BASIN_POND":
         px = nx * 1.05
@@ -1180,8 +1182,8 @@ def evaluate_landform_raw_height(
         pond_r = math.hypot(px, py)
         basin = _smoothstep(0.76, 0.12, pond_r)
         rim = _smoothstep(0.62, 1.22, pond_r)
-        base = 0.34 + 0.44 * rim - (0.34 + 0.16 * vd) * basin
-        return base + n_centered * (0.36 * (1.0 - 0.50 * basin))
+        base = 0.34 + 0.44 * rim + 0.28 * edge_rim - (0.34 + 0.16 * vd) * basin
+        return base + n_centered * (0.34 * (1.0 - 0.50 * basin))
 
     if lf == "CANYON_PLATEAU":
         cx = 0.20 * math.sin(ny * 2.2 + float(seed))
@@ -1215,13 +1217,14 @@ def evaluate_landform_raw_height(
         base = 0.04 + 0.66 * island
         return base + n_centered * (0.40 * (0.35 + 0.65 * island))
 
-    # Default: VALLEY_RIVER (meandering channel ~16-24% width + broad rolling banks + enclosing ridges)
+    # Default: VALLEY_RIVER (meandering channel ~16-24% width + broad rolling banks + sealed enclosing perimeter rim)
     cx = 0.22 * math.sin(ny * 2.4 + float(seed))
     d = abs(nx - cx)
-    chan = _smoothstep(0.34, 0.0, d)
+    end_taper = _smoothstep(0.96, 0.72, abs(ny))
+    chan = _smoothstep(0.34, 0.0, d) * end_taper
     wall = _smoothstep(0.24, 1.05, d)
-    base = 0.34 + 0.42 * wall - (0.34 + 0.16 * vd) * chan
-    return base + n_centered * (0.40 * (1.0 - 0.55 * chan))
+    base = 0.34 + 0.42 * wall + 0.30 * edge_rim - (0.34 + 0.16 * vd) * chan
+    return base + n_centered * (0.36 * (1.0 - 0.55 * chan))
 
 
 def compute_shoreline_mask_value(

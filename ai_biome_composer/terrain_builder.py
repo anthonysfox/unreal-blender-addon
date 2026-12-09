@@ -79,8 +79,11 @@ def _build_landform_shaping(
         r2 = _math("ADD", _math("MULTIPLY", px, px, loc=(140, -1240)), _math("MULTIPLY", py, py, loc=(140, -1380)), loc=(300, -1300))
         return _math("SQRT", r2, loc=(460, -1300))
 
-    # Central corridor sightline fallback: abs(nx) mapped 0.08..0.46 -> 1..0
+    # Central corridor sightline fallback & outer perimeter rim distance
     abs_nx = _math("ABSOLUTE", nx_sock, loc=(120, -1580))
+    abs_ny = _math("ABSOLUTE", ny_sock, loc=(120, -1720))
+    edge_dist = _math("MAXIMUM", abs_nx, abs_ny, loc=(280, -1660))
+    edge_rim = _smooth_map(edge_dist, 0.74, 0.96, 0.0, 1.0, (440, -1660))
 
     if lf == "BASIN_POND":
         pond_r = _radial(sx=1.05, sy=0.92, oy=-0.08)
@@ -88,9 +91,10 @@ def _build_landform_shaping(
         rim = _smooth_map(pond_r, 0.62, 1.22, 0.0, 1.0, (640, -1420))
         carve_coeff = _madd(vd_pos, 0.16, 0.34, loc=(640, -1060))
         carve_term = _math("MULTIPLY", carve_coeff, basin, loc=(820, -1160))
-        base = _math("SUBTRACT", _madd(rim, 0.44, 0.34, loc=(820, -1360)), carve_term, loc=(980, -1240))
-        noise_amp = _math("MULTIPLY", _madd(basin, -0.50, 1.0, loc=(820, -960)), 0.36, loc=(980, -960))
-        raw_h = _madd(n_centered, noise_amp, base, loc=(1140, -960))
+        rim_lift = _madd(edge_rim, 0.28, _madd(rim, 0.44, 0.34, loc=(820, -1360)), loc=(920, -1420))
+        base = _math("SUBTRACT", rim_lift, carve_term, loc=(1060, -1240))
+        noise_amp = _math("MULTIPLY", _madd(basin, -0.50, 1.0, loc=(820, -960)), 0.34, loc=(980, -960))
+        raw_h = _madd(n_centered, noise_amp, base, loc=(1180, -960))
         corridor = _smooth_map(abs_nx, 0.06, 0.42, 1.0, 0.0, (680, -1620))
         return raw_h, corridor
 
@@ -146,18 +150,21 @@ def _build_landform_shaping(
         corridor = _smooth_map(abs_nx, 0.06, 0.38, 1.0, 0.0, (680, -1560))
         return raw_h, corridor
 
-    # Default: VALLEY_RIVER (meandering channel ~16-24% width + broad rolling habitable banks + enclosing ridges)
+    # Default: VALLEY_RIVER (meandering channel ~16-24% width + broad rolling habitable banks + sealed enclosing perimeter rim)
     y_phase = _madd(ny_sock, 2.4, seed_sock, loc=(-160, -1240))
     cx = _math("MULTIPLY", _math("SINE", y_phase, loc=(20, -1240)), 0.22, loc=(180, -1240))
     d = _math("ABSOLUTE", _math("SUBTRACT", nx_sock, cx, loc=(340, -1240)), loc=(500, -1240))
-    chan = _smooth_map(d, 0.0, 0.34, 1.0, 0.0, (660, -1220))
+    chan_raw = _smooth_map(d, 0.0, 0.34, 1.0, 0.0, (660, -1220))
+    end_taper = _smooth_map(abs_ny, 0.72, 0.96, 1.0, 0.0, (660, -1520))
+    chan = _math("MULTIPLY", chan_raw, end_taper, loc=(800, -1240))
     wall = _smooth_map(d, 0.24, 1.05, 0.0, 1.0, (660, -1400))
     carve_coeff = _madd(vd_pos, 0.16, 0.34, loc=(660, -1040))
-    carve_term = _math("MULTIPLY", carve_coeff, chan, loc=(840, -1140))
-    base = _math("SUBTRACT", _madd(wall, 0.42, 0.34, loc=(840, -1360)), carve_term, loc=(1000, -1220))
-    noise_amp = _math("MULTIPLY", _madd(chan, -0.55, 1.0, loc=(840, -940)), 0.40, loc=(1000, -940))
-    raw_h = _madd(n_centered, noise_amp, base, loc=(1160, -960))
-    corridor = _smooth_map(d, 0.08, 0.44, 1.0, 0.0, (680, -1580))
+    carve_term = _math("MULTIPLY", carve_coeff, chan, loc=(940, -1140))
+    wall_rim = _madd(edge_rim, 0.30, _madd(wall, 0.42, 0.34, loc=(840, -1360)), loc=(960, -1420))
+    base = _math("SUBTRACT", wall_rim, carve_term, loc=(1100, -1220))
+    noise_amp = _math("MULTIPLY", _madd(chan, -0.55, 1.0, loc=(940, -940)), 0.36, loc=(1100, -940))
+    raw_h = _madd(n_centered, noise_amp, base, loc=(1240, -960))
+    corridor = _smooth_map(d, 0.08, 0.44, 1.0, 0.0, (680, -1680))
     return raw_h, corridor
 
 
