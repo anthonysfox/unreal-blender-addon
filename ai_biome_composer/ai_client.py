@@ -49,6 +49,7 @@ Before finalizing numeric values, fill `art_direction_notes` with a brief sanity
 - Ensure hero anchors (`RUIN_PILLAR`, `ROCK_SPIRE`, `BOULDER`) use accessible dry height ranges (`min_height_ratio >= water_level_ratio + 0.06`, `max_slope_deg <= 26` for ruins) so they stand visibly on flat dry banks.
 - Keep architectural hero ruins (`RUIN_PILLAR`) genuinely SPARSE and proportional (`density` 0.002..0.005, `min_distance` 12.0..20.0m, `min_scale` 0.75..0.90, `max_scale` 1.05..1.20) so 2-4 ancient 3.5-5.8m ruins nestle beneath towering 11-15m canopy trees.
 - Keep canopy tree layers (`BROADLEAF_TREE`, `CONIFER_TREE`, `DEAD_TREE`) naturally spaced (`density` 0.022..0.045, `min_distance` 4.8..7.0m, `collision_padding` 1.25..1.50, `min_scale` 0.55..0.72, `max_scale` 1.08..1.25 — prototypes are already real-world 10.5-15.5m mature heights!) and explicitly select the matching `crown_shape` (`BROADLEAF_DOME`, `JAPANESE_MAPLE`, `CONIFER_SPIRE`, `WEEPING`, `GNARLED_ANCIENT`, or `DEAD_SNAG`) for the prompt's tree species.
+- For forested valleys, ponds, and hills, set canopy tree `max_height_ratio` high (`0.90..0.98`) so trees organically crest the tops of surrounding ridges instead of stopping in a straight line halfway up a naked slope, and keep `peak_height_ratio` high (`0.86..0.96`) with natural forested/rocky `peak_color` unless snow or desert sand peaks are explicitly requested.
 
 2. DATA-DRIVEN ECOLOGICAL LAYERING & VIBRANT PALETTES:
 - Design 1 to 4 prop layers and explicitly set their spatial/ecological fields using real geology & botany:
@@ -424,6 +425,7 @@ def generate_biome_spec(
             "realistic forest density 0.022..0.045 with min_distance 4.8..7.0m, min_scale 0.55..0.72, max_scale 1.08..1.25, "
             "and species-accurate crown_shape (e.g. JAPANESE_MAPLE, BROADLEAF_DOME, CONIFER_SPIRE, WEEPING, GNARLED_ANCIENT, DEAD_SNAG); "
             "monumental terrain size 160..220m, height_scale 24..42m, ground_tile_meters 2.5..4.5m; "
+            "high tree max_height_ratio 0.90..0.98 and peak_height_ratio 0.86..0.96 (no bald pale ridge berms unless snow/sand requested); "
             "sparse proportional ruins (RUIN_PILLAR density 0.002..0.005, min_distance 12..20m, max_scale <= 1.20); "
             "subtle valley mist density 0.004..0.012; water_level_ratio 0.16..0.28 for ponds/rivers or 0.0 when dry)."
         )

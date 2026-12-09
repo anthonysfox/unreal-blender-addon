@@ -18,12 +18,12 @@ from .atmosphere_builder import (
     setup_hero_camera,
     setup_world_sky,
 )
-from .material_builder import build_terrain_material
+from .material_builder import build_distant_horizon_material, build_terrain_material
 from .node_utils import clear_collection_objects, get_or_create_collection, set_modifier_input
 from .polyhaven_client import get_cache_root
 from .prop_builder import attach_prop_layers
 from .schema import AtmosphereSpec, BiomeSpec, VisionCritiqueSpec
-from .terrain_builder import create_terrain_object
+from .terrain_builder import create_distant_horizon_object, create_terrain_object
 
 BIOME_COLLECTION_NAME = "AI_Biome"
 TERRAIN_OBJECT_NAME = "AI_Biome_Terrain"
@@ -60,7 +60,7 @@ def sync_camera_keepout(
 def _log_gn_modifier_warnings(collection: bpy.types.Collection) -> list[str]:
     """Inspect Blender 5.2+/5.3 node_warnings on generated Geometry Nodes modifiers for instant console diagnostics."""
     logged: list[str] = []
-    target_names = {"AI_Terrain", "AI_Biome_Ecosystem", "AI_Tree_Skin"}
+    target_names = {"AI_Terrain", "AI_Biome_Ecosystem", "AI_Tree_Skin", "AI_Distant_Horizon"}
 
     def _walk(col: bpy.types.Collection) -> None:
         for obj in getattr(col, "objects", ()):
@@ -119,6 +119,22 @@ def build_biome_in_scene(
         atmosphere=spec.atmosphere,
         performance_tier=performance_tier,
         name=TERRAIN_OBJECT_NAME,
+    )
+
+    # 1b. Seamless Distant Horizon Vista Skirt (7x-9x hero tile layered mountain backdrop with aerial perspective!)
+    horizon_mat = build_distant_horizon_material(
+        spec.material,
+        terrain_size=spec.terrain.size,
+        atmosphere=spec.atmosphere,
+        prop_layers=spec.props,
+        style_mode=active_style,
+        name="AI_Biome_Distant_Horizon_Mat",
+    )
+    create_distant_horizon_object(
+        spec=spec.terrain,
+        material=horizon_mat,
+        collection=col,
+        name="AI_Biome_Distant_Horizon",
     )
 
     # 2. Unified 4-tier cascading ecological Geometry Nodes ecosystem (Anchors -> Canopy -> Understory/Shore -> Groundcover)
@@ -223,6 +239,14 @@ def apply_atmosphere_only(
         assets=spec.assets,
         downloaded_pbr=bundle.pbr,
         name="AI_Biome_Terrain_Mat",
+    )
+    build_distant_horizon_material(
+        spec.material,
+        terrain_size=spec.terrain.size,
+        atmosphere=atmo,
+        prop_layers=spec.props,
+        style_mode=active_style,
+        name="AI_Biome_Distant_Horizon_Mat",
     )
 
     # Sync water level & shoreline gating live on AI_Terrain Geometry Nodes modifier
@@ -382,6 +406,12 @@ def randomize_active_biome_seeds(scene: bpy.types.Scene, new_seed: int) -> bool:
         elif mod.name == "AI_Biome_Ecosystem" or mod.name.startswith("AI_Scatter_"):
             if set_modifier_input(mod, "Seed", int(new_seed + idx * 53)):
                 updated = True
+
+    horizon_obj = bpy.data.objects.get("AI_Biome_Distant_Horizon")
+    if horizon_obj is not None:
+        h_mod = horizon_obj.modifiers.get("AI_Distant_Horizon")
+        if h_mod is not None:
+            set_modifier_input(h_mod, "Seed", float(new_seed))
 
     if updated:
         terrain_obj.update_tag()

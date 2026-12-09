@@ -791,3 +791,278 @@ def create_terrain_object(
     set_modifier_input(mod, "Terrain Material", material)
 
     return obj
+
+
+def create_distant_horizon_node_group(
+    spec: TerrainSpec,
+    material: bpy.types.Material,
+    group_name: str = "AI_Biome_Distant_Horizon_GN",
+) -> bpy.types.NodeTree:
+    """Build a lightweight 96x96 non-destructive outer horizon vista ring (7x-9x hero tile) with layered mountain ranges."""
+    existing = bpy.data.node_groups.get(group_name)
+    if existing is not None:
+        bpy.data.node_groups.remove(existing)
+
+    ng = bpy.data.node_groups.new(name=group_name, type="GeometryNodeTree")
+    if hasattr(ng, "is_modifier"):
+        ng.is_modifier = True
+
+    horizon_size = max(1200.0, float(spec.size) * 8.0)
+    lf = (spec.landform_type or "VALLEY_RIVER").strip().upper()
+    if lf in {"VALLEY_RIVER", "BASIN_POND", "RIDGE_PEAKS", "CRATER_CALDERA"}:
+        ridge_amp = max(48.0, float(spec.height_scale) * 4.6)
+        foothill_amp = max(24.0, float(spec.height_scale) * 2.1)
+        horizon_noise_type = spec.noise_type if spec.noise_type in {"RIDGED_MULTIFRACTAL", "HYBRID_MULTIFRACTAL"} else "RIDGED_MULTIFRACTAL"
+    elif lf == "CANYON_PLATEAU":
+        ridge_amp = max(32.0, float(spec.height_scale) * 2.5)
+        foothill_amp = max(16.0, float(spec.height_scale) * 1.3)
+        horizon_noise_type = "HYBRID_MULTIFRACTAL"
+    elif lf == "COAST_ISLAND":
+        ridge_amp = max(10.0, float(spec.height_scale) * 0.65)
+        foothill_amp = max(4.0, float(spec.height_scale) * 0.30)
+        horizon_noise_type = "FBM"
+    else:
+        # ROLLING_PLAINS
+        ridge_amp = max(18.0, float(spec.height_scale) * 1.45)
+        foothill_amp = max(10.0, float(spec.height_scale) * 0.85)
+        horizon_noise_type = "FBM"
+
+    add_interface_socket(ng, "Geometry", "OUTPUT", "NodeSocketGeometry")
+    add_interface_socket(ng, "Hero Size", "INPUT", "NodeSocketFloat", default_value=float(spec.size), min_value=20.0, max_value=500.0)
+    add_interface_socket(ng, "Horizon Size", "INPUT", "NodeSocketFloat", default_value=horizon_size, min_value=400.0, max_value=4000.0)
+    add_interface_socket(ng, "Height Scale", "INPUT", "NodeSocketFloat", default_value=float(spec.height_scale), min_value=1.0, max_value=120.0)
+    add_interface_socket(ng, "Seed", "INPUT", "NodeSocketFloat", default_value=float(spec.seed), min_value=0.0, max_value=100000.0)
+    add_interface_socket(ng, "Horizon Material", "INPUT", "NodeSocketMaterial", default_value=material)
+
+    nodes = ng.nodes
+    links = ng.links
+
+    group_in = nodes.new("NodeGroupInput")
+    group_in.location = (-1600, 0)
+
+    group_out = nodes.new("NodeGroupOutput")
+    group_out.location = (1800, 0)
+
+    # 1. Lightweight 96x96 outer vista grid
+    grid = nodes.new("GeometryNodeMeshGrid")
+    grid.location = (-1320, 260)
+    grid.inputs["Vertices X"].default_value = 96
+    grid.inputs["Vertices Y"].default_value = 96
+    links.new(group_in.outputs["Horizon Size"], grid.inputs["Size X"])
+    links.new(group_in.outputs["Horizon Size"], grid.inputs["Size Y"])
+
+    pos = nodes.new("GeometryNodeInputPosition")
+    pos.location = (-1320, -140)
+    sep = nodes.new("ShaderNodeSeparateXYZ")
+    sep.location = (-1120, -140)
+    links.new(pos.outputs["Position"], sep.inputs["Vector"])
+
+    abs_x = nodes.new("ShaderNodeMath")
+    abs_x.operation = "ABSOLUTE"
+    abs_x.location = (-920, -60)
+    links.new(sep.outputs["X"], abs_x.inputs[0])
+
+    abs_y = nodes.new("ShaderNodeMath")
+    abs_y.operation = "ABSOLUTE"
+    abs_y.location = (-920, -220)
+    links.new(sep.outputs["Y"], abs_y.inputs[0])
+
+    edge_d = nodes.new("ShaderNodeMath")
+    edge_d.operation = "MAXIMUM"
+    edge_d.location = (-720, -140)
+    links.new(abs_x.outputs["Value"], edge_d.inputs[0])
+    links.new(abs_y.outputs["Value"], edge_d.inputs[1])
+
+    # 2. Cut out interior hero-tile footprint cleanly (edge_d < Hero Size * 0.455) so there is zero Z-fighting!
+    cut_thresh = nodes.new("ShaderNodeMath")
+    cut_thresh.operation = "MULTIPLY"
+    cut_thresh.location = (-720, 120)
+    cut_thresh.inputs[1].default_value = 0.455
+    links.new(group_in.outputs["Hero Size"], cut_thresh.inputs[0])
+
+    inside_hero = nodes.new("FunctionNodeCompare")
+    inside_hero.data_type = "FLOAT"
+    inside_hero.operation = "LESS_THAN"
+    inside_hero.location = (-500, 120)
+    links.new(edge_d.outputs["Value"], get_socket(inside_hero.inputs, "A", socket_type="VALUE"))
+    links.new(cut_thresh.outputs["Value"], get_socket(inside_hero.inputs, "B", socket_type="VALUE"))
+
+    del_center = nodes.new("GeometryNodeDeleteGeometry")
+    del_center.domain = "FACE"
+    del_center.location = (-260, 260)
+    links.new(grid.outputs["Mesh"], del_center.inputs["Geometry"])
+    links.new(inside_hero.outputs["Result"], del_center.inputs["Selection"])
+
+    # 3. Seamless outward blend t_out (0 at hero perimeter rim -> 1 across outer vista ranges)
+    inner_r = nodes.new("ShaderNodeMath")
+    inner_r.operation = "MULTIPLY"
+    inner_r.location = (-500, -120)
+    inner_r.inputs[1].default_value = 0.48
+    links.new(group_in.outputs["Hero Size"], inner_r.inputs[0])
+
+    outer_r = nodes.new("ShaderNodeMath")
+    outer_r.operation = "MULTIPLY"
+    outer_r.location = (-500, -280)
+    outer_r.inputs[1].default_value = 0.48
+    links.new(group_in.outputs["Horizon Size"], outer_r.inputs[0])
+
+    t_out = nodes.new("ShaderNodeMapRange")
+    t_out.location = (-260, -180)
+    t_out.clamp = True
+    t_out.interpolation_type = "SMOOTHSTEP"
+    t_out.inputs["To Min"].default_value = 0.0
+    t_out.inputs["To Max"].default_value = 1.0
+    links.new(edge_d.outputs["Value"], t_out.inputs["Value"])
+    links.new(inner_r.outputs["Value"], t_out.inputs["From Min"])
+    links.new(outer_r.outputs["Value"], t_out.inputs["From Max"])
+
+    # Seeded world coordinates for multi-range distant mountain silhouettes
+    seed_off = nodes.new("ShaderNodeCombineXYZ")
+    seed_off.location = (-500, -520)
+    links.new(group_in.outputs["Seed"], seed_off.inputs["X"])
+    links.new(group_in.outputs["Seed"], seed_off.inputs["Y"])
+
+    seeded_pos = nodes.new("ShaderNodeVectorMath")
+    seeded_pos.operation = "ADD"
+    seeded_pos.location = (-260, -500)
+    links.new(pos.outputs["Position"], seeded_pos.inputs[0])
+    links.new(seed_off.outputs["Vector"], seeded_pos.inputs[1])
+
+    # Layer 1: Near-mid forested foothill ranges
+    n_foot = nodes.new("ShaderNodeTexNoise")
+    n_foot.location = (0, -400)
+    set_enum_safe(n_foot, "noise_type", (horizon_noise_type, "FBM"))
+    n_foot.inputs["Scale"].default_value = 0.0055
+    n_foot.inputs["Detail"].default_value = 6.0
+    n_foot.inputs["Roughness"].default_value = 0.56
+    links.new(seeded_pos.outputs["Vector"], n_foot.inputs["Vector"])
+
+    # Layer 2: Towering layered distant mountain backdrop
+    n_range = nodes.new("ShaderNodeTexNoise")
+    n_range.location = (0, -680)
+    set_enum_safe(n_range, "noise_type", (horizon_noise_type, "FBM"))
+    n_range.inputs["Scale"].default_value = 0.0024
+    n_range.inputs["Detail"].default_value = 7.0
+    n_range.inputs["Roughness"].default_value = 0.58
+    links.new(seeded_pos.outputs["Vector"], n_range.inputs["Vector"])
+
+    # Multi-range radial wave creates 2-3 dramatic staggered distant ridge bands
+    wave_phase = nodes.new("ShaderNodeMath")
+    wave_phase.operation = "MULTIPLY"
+    wave_phase.location = (0, -140)
+    wave_phase.inputs[1].default_value = 7.85  # ~2.5 * pi across radius
+    links.new(t_out.outputs["Result"], wave_phase.inputs[0])
+
+    wave_sin = nodes.new("ShaderNodeMath")
+    wave_sin.operation = "SINE"
+    wave_sin.location = (180, -140)
+    links.new(wave_phase.outputs["Value"], wave_sin.inputs[0])
+
+    wave_mod = nodes.new("ShaderNodeMath")
+    wave_mod.operation = "MULTIPLY_ADD"
+    wave_mod.location = (360, -140)
+    wave_mod.inputs[1].default_value = 0.28
+    wave_mod.inputs[2].default_value = 0.82
+    links.new(wave_sin.outputs["Value"], wave_mod.inputs[0])
+
+    # Inner skirt anchor height matches hero tile outer perimeter rim cleanly (tucked slightly below rim at seam)
+    rim_anchor = nodes.new("ShaderNodeMath")
+    rim_anchor.operation = "MULTIPLY"
+    rim_anchor.location = (180, 80)
+    rim_anchor.inputs[1].default_value = 0.52 if lf != "COAST_ISLAND" else 0.02
+    links.new(group_in.outputs["Height Scale"], rim_anchor.inputs[0])
+
+    foot_h = nodes.new("ShaderNodeMath")
+    foot_h.operation = "MULTIPLY"
+    foot_h.location = (240, -400)
+    foot_h.inputs[1].default_value = foothill_amp
+    links.new(n_foot.outputs["Fac"], foot_h.inputs[0])
+
+    range_h = nodes.new("ShaderNodeMath")
+    range_h.operation = "MULTIPLY"
+    range_h.location = (240, -660)
+    range_h.inputs[1].default_value = ridge_amp
+    links.new(n_range.outputs["Fac"], range_h.inputs[0])
+
+    # Combine foothill + distant ranges modulated by radial wave and gated cleanly by t_out (0 at hero seam!)
+    range_waved = nodes.new("ShaderNodeMath")
+    range_waved.operation = "MULTIPLY"
+    range_waved.location = (480, -560)
+    links.new(range_h.outputs["Value"], range_waved.inputs[0])
+    links.new(wave_mod.outputs["Value"], range_waved.inputs[1])
+
+    mountain_sum = nodes.new("ShaderNodeMath")
+    mountain_sum.operation = "ADD"
+    mountain_sum.location = (660, -460)
+    links.new(foot_h.outputs["Value"], mountain_sum.inputs[0])
+    links.new(range_waved.outputs["Value"], mountain_sum.inputs[1])
+
+    # Gentle progressive rise outward from seam
+    t_rise = nodes.new("ShaderNodeMath")
+    t_rise.operation = "POWER"
+    t_rise.location = (480, -240)
+    t_rise.inputs[1].default_value = 0.72
+    links.new(t_out.outputs["Result"], t_rise.inputs[0])
+
+    outer_disp = nodes.new("ShaderNodeMath")
+    outer_disp.operation = "MULTIPLY"
+    outer_disp.location = (840, -340)
+    links.new(mountain_sum.outputs["Value"], outer_disp.inputs[0])
+    links.new(t_rise.outputs["Value"], outer_disp.inputs[1])
+
+    final_z = nodes.new("ShaderNodeMath")
+    final_z.operation = "ADD"
+    final_z.location = (1020, -140)
+    links.new(rim_anchor.outputs["Value"], final_z.inputs[0])
+    links.new(outer_disp.outputs["Value"], final_z.inputs[1])
+
+    disp_vec = nodes.new("ShaderNodeCombineXYZ")
+    disp_vec.location = (1180, -140)
+    links.new(final_z.outputs["Value"], disp_vec.inputs["Z"])
+
+    set_pos = nodes.new("GeometryNodeSetPosition")
+    set_pos.location = (1320, 220)
+    links.new(del_center.outputs["Geometry"], set_pos.inputs["Geometry"])
+    links.new(disp_vec.outputs["Vector"], set_pos.inputs["Offset"])
+
+    smooth = nodes.new("GeometryNodeSetShadeSmooth")
+    smooth.location = (1480, 220)
+    if "Shade Smooth" in smooth.inputs:
+        smooth.inputs["Shade Smooth"].default_value = True
+    links.new(set_pos.outputs["Geometry"], smooth.inputs["Geometry"])
+
+    set_mat = nodes.new("GeometryNodeSetMaterial")
+    set_mat.location = (1640, 220)
+    links.new(smooth.outputs["Geometry"], set_mat.inputs["Geometry"])
+    links.new(group_in.outputs["Horizon Material"], set_mat.inputs["Material"])
+
+    links.new(set_mat.outputs["Geometry"], group_out.inputs["Geometry"])
+    return ng
+
+
+def create_distant_horizon_object(
+    spec: TerrainSpec,
+    material: bpy.types.Material,
+    collection: bpy.types.Collection,
+    name: str = "AI_Biome_Distant_Horizon",
+) -> bpy.types.Object:
+    """Create the seamless non-destructive outer horizon mountain vista skirt surrounding the hero terrain tile."""
+    existing = bpy.data.objects.get(name)
+    if existing is not None:
+        bpy.data.objects.remove(existing, do_unlink=True)
+
+    mesh = bpy.data.meshes.new(f"{name}_Mesh")
+    obj = bpy.data.objects.new(name, mesh)
+    link_object_exclusively(obj, collection)
+
+    ng = create_distant_horizon_node_group(spec, material, group_name=f"{name}_GN")
+    mod = obj.modifiers.new(name="AI_Distant_Horizon", type="NODES")
+    mod.node_group = ng
+
+    horizon_size = max(1200.0, float(spec.size) * 8.0)
+    set_modifier_input(mod, "Hero Size", float(spec.size))
+    set_modifier_input(mod, "Horizon Size", horizon_size)
+    set_modifier_input(mod, "Height Scale", float(spec.height_scale))
+    set_modifier_input(mod, "Seed", float(spec.seed))
+    set_modifier_input(mod, "Horizon Material", material)
+    return obj
