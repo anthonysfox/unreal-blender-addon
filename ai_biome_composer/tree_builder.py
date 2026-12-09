@@ -527,15 +527,15 @@ def generate_tree_skeleton(
             nd.radius = max(tip_r, acc ** (1.0 / pipe_exp))
 
     raw_root_r = max(tip_r * 2.0, nodes[0].radius)
-    r_scale = target_root_r / raw_root_r
+    raw_span = max(1e-5, raw_root_r - tip_r)
     twig_r_thresh = max(tip_r * 3.4, target_root_r * 0.24)
 
     max_z = -10.0
     max_xy = 0.5
     for nd in nodes:
-        # Smooth power scaling keeps root exactly at target_root_r while preserving crisp fine twig tips
-        scaled = nd.radius * r_scale
-        nd.radius = max(tip_r, min(target_root_r * 1.08, scaled))
+        # Remap [tip_r..raw_root_r] cleanly into [tip_r..target_root_r] so root matches target_root_r AND tips stay fine!
+        t_rad = max(0.0, (nd.radius - tip_r) / raw_span)
+        nd.radius = min(target_root_r * 1.08, tip_r + t_rad * (target_root_r - tip_r))
         # Continuous [0..1] twig_factor identifying fine outer twigs & mid-outer branches for lush foliage instancing
         if nd.pos[2] < clear_z * 0.85:
             nd.twig_factor = 0.0

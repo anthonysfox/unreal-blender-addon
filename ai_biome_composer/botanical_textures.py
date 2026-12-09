@@ -187,6 +187,8 @@ def _draw_serrated_leaf(
                 continue
             else:
                 alpha = int((edge_dist + 0.8) * 159.375)
+                if alpha <= 0:
+                    continue
 
             vn = av / (half_w + 0.5)
             # Strong central midrib + sharp chevron lateral veins
