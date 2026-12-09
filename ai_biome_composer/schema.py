@@ -53,6 +53,15 @@ PROP_ARCHETYPES = (
     "ICE_CRYSTAL",
 )
 
+CROWN_SHAPES = (
+    "BROADLEAF_DOME",
+    "JAPANESE_MAPLE",
+    "CONIFER_SPIRE",
+    "WEEPING",
+    "GNARLED_ANCIENT",
+    "DEAD_SNAG",
+)
+
 WATER_TYPES = ("NONE", "WATER", "LAVA", "ICE")
 
 STYLE_MODES = ("PHOTOREAL", "STYLIZED")
@@ -61,8 +70,10 @@ PERFORMANCE_TIERS = ("FAST", "BALANCED", "CINEMATIC")
 
 PERFORMANCE_BUDGETS: dict[str, dict[str, Any]] = {
     "FAST": {
-        "viewport_subdivisions": 112,
-        "render_subdivisions": 192,
+        "viewport_subdivisions": 72,
+        "render_subdivisions": 96,
+        "viewport_subdiv_level": 1,
+        "render_subdiv_level": 1,
         "viewport_density_factor": 0.45,
         "prop_variants": 2,
         "cycles_samples": 64,
@@ -75,8 +86,10 @@ PERFORMANCE_BUDGETS: dict[str, dict[str, Any]] = {
         "volume_preview_step_rate": 5.0,
     },
     "BALANCED": {
-        "viewport_subdivisions": 144,
-        "render_subdivisions": 256,
+        "viewport_subdivisions": 96,
+        "render_subdivisions": 100,
+        "viewport_subdiv_level": 1,
+        "render_subdiv_level": 2,
         "viewport_density_factor": 0.70,
         "prop_variants": 4,
         "cycles_samples": 128,
@@ -89,8 +102,10 @@ PERFORMANCE_BUDGETS: dict[str, dict[str, Any]] = {
         "volume_preview_step_rate": 4.0,
     },
     "CINEMATIC": {
-        "viewport_subdivisions": 180,
-        "render_subdivisions": 320,
+        "viewport_subdivisions": 112,
+        "render_subdivisions": 116,
+        "viewport_subdiv_level": 1,
+        "render_subdiv_level": 2,
         "viewport_density_factor": 0.90,
         "prop_variants": 5,
         "cycles_samples": 256,
@@ -145,12 +160,12 @@ def _choose(value: Any, allowed: tuple[str, ...], default: str) -> str:
 
 @dataclass
 class TerrainSpec:
-    size: float = 120.0
+    size: float = 180.0
     subdivisions: int = 180
-    height_scale: float = 18.0
+    height_scale: float = 30.0
     landform_type: str = "VALLEY_RIVER"
     noise_type: str = "RIDGED_MULTIFRACTAL"
-    macro_scale: float = 0.018
+    macro_scale: float = 0.014
     macro_detail: float = 7.0
     macro_roughness: float = 0.55
     macro_lacunarity: float = 2.1
@@ -166,12 +181,12 @@ class TerrainSpec:
     def from_dict(cls, data: dict[str, Any] | None) -> "TerrainSpec":
         d = data or {}
         return cls(
-            size=_clamp(d.get("size"), 20.0, 400.0, 120.0),
+            size=_clamp(d.get("size"), 20.0, 400.0, 180.0),
             subdivisions=_clamp_int(d.get("subdivisions"), 48, 320, 180),
-            height_scale=_clamp(d.get("height_scale"), 1.0, 80.0, 18.0),
+            height_scale=_clamp(d.get("height_scale"), 1.0, 80.0, 30.0),
             landform_type=_choose(d.get("landform_type"), LANDFORM_TYPES, "VALLEY_RIVER"),
             noise_type=_choose(d.get("noise_type"), NOISE_TYPES, "RIDGED_MULTIFRACTAL"),
-            macro_scale=_clamp(d.get("macro_scale"), 0.003, 0.15, 0.018),
+            macro_scale=_clamp(d.get("macro_scale"), 0.003, 0.15, 0.014),
             macro_detail=_clamp(d.get("macro_detail"), 1.0, 12.0, 7.0),
             macro_roughness=_clamp(d.get("macro_roughness"), 0.1, 0.9, 0.55),
             macro_lacunarity=_clamp(d.get("macro_lacunarity"), 1.2, 3.5, 2.1),
@@ -219,6 +234,7 @@ class TerrainMaterialSpec:
 class PropLayerSpec:
     name: str = "Boulders"
     archetype: str = "BOULDER"
+    crown_shape: str = "BROADLEAF_DOME"
     polyhaven_model_id: str = ""
     scatter_order: int = 2
     placement_rule: str = "OPEN"
@@ -243,8 +259,26 @@ class PropLayerSpec:
     def from_dict(cls, data: dict[str, Any] | None, idx: int = 0) -> "PropLayerSpec":
         d = data or {}
         archetype = _choose(d.get("archetype"), PROP_ARCHETYPES, "BOULDER")
-        min_scale = _clamp(d.get("min_scale"), 0.15, 8.0, 0.7)
-        max_scale = _clamp(d.get("max_scale"), min_scale, 12.0, max(min_scale * 1.6, 1.5))
+        if archetype == "CONIFER_TREE":
+            def_crown = "CONIFER_SPIRE"
+        elif archetype == "DEAD_TREE":
+            def_crown = "DEAD_SNAG"
+        else:
+            def_crown = "BROADLEAF_DOME"
+        crown_shape = _choose(d.get("crown_shape"), CROWN_SHAPES, def_crown)
+
+        if archetype in {"BROADLEAF_TREE", "CONIFER_TREE", "DEAD_TREE"}:
+            # Prototypes are now true mature forest height (10.5-15.5m): wide 0.55..1.25 scale variance mixes saplings + giants
+            min_scale = _clamp(d.get("min_scale"), 0.40, 1.35, 0.58)
+            max_scale = _clamp(d.get("max_scale"), min_scale, 1.55, max(min_scale * 1.45, 1.22))
+        elif archetype == "RUIN_PILLAR":
+            # Keep landmarks proportional (~3.5-5.8m) so mature 11-15m trees tower above ruins
+            min_scale = _clamp(d.get("min_scale"), 0.55, 1.15, 0.80)
+            max_scale = _clamp(d.get("max_scale"), min_scale, 1.25, max(min_scale * 1.2, 1.15))
+        else:
+            min_scale = _clamp(d.get("min_scale"), 0.15, 8.0, 0.7)
+            max_scale = _clamp(d.get("max_scale"), min_scale, 12.0, max(min_scale * 1.6, 1.5))
+
         min_h = _clamp(d.get("min_height_ratio"), 0.0, 0.95, 0.0)
         max_h = _clamp(d.get("max_height_ratio"), min_h + 0.05, 1.0, max(min_h + 0.2, 0.85))
         raw_name = str(d.get("name") or f"{archetype.title()}_{idx + 1}").strip()[:40]
@@ -268,6 +302,7 @@ class PropLayerSpec:
         return cls(
             name=raw_name or f"Layer_{idx + 1}",
             archetype=archetype,
+            crown_shape=crown_shape,
             polyhaven_model_id=raw_model_id,
             scatter_order=scatter_order,
             placement_rule=placement_rule,
@@ -297,26 +332,35 @@ class PolyHavenAssetsSpec:
     peak_texture_id: str = ""
     bark_texture_id: str = ""
     ruin_texture_id: str = ""
+    groundcover_model_ids: list[str] = field(default_factory=list)
     hdri_id: str = ""
     hdri_rotation_deg: float = 0.0
     hdri_strength: float = 1.0
-    ground_tile_meters: float = 7.0
-    cliff_tile_meters: float = 12.0
+    ground_tile_meters: float = 3.5
+    cliff_tile_meters: float = 10.0
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "PolyHavenAssetsSpec":
         d = data or {}
+        raw_gc_models = d.get("groundcover_model_ids")
+        gc_models: list[str] = []
+        if isinstance(raw_gc_models, list):
+            for item in raw_gc_models[:3]:
+                mid = str(item or "").strip()[:64]
+                if mid and mid not in gc_models:
+                    gc_models.append(mid)
         return cls(
             lowland_texture_id=str(d.get("lowland_texture_id") or "").strip()[:64],
             cliff_texture_id=str(d.get("cliff_texture_id") or "").strip()[:64],
             peak_texture_id=str(d.get("peak_texture_id") or "").strip()[:64],
             bark_texture_id=str(d.get("bark_texture_id") or "").strip()[:64],
             ruin_texture_id=str(d.get("ruin_texture_id") or "").strip()[:64],
+            groundcover_model_ids=gc_models,
             hdri_id=str(d.get("hdri_id") or "").strip()[:64],
             hdri_rotation_deg=_clamp(d.get("hdri_rotation_deg"), 0.0, 360.0, 0.0),
             hdri_strength=_clamp(d.get("hdri_strength"), 0.1, 4.0, 1.0),
-            ground_tile_meters=_clamp(d.get("ground_tile_meters"), 1.5, 40.0, 7.0),
-            cliff_tile_meters=_clamp(d.get("cliff_tile_meters"), 2.0, 60.0, 12.0),
+            ground_tile_meters=_clamp(d.get("ground_tile_meters"), 1.5, 40.0, 3.5),
+            cliff_tile_meters=_clamp(d.get("cliff_tile_meters"), 2.0, 60.0, 10.0),
         )
 
 
@@ -492,9 +536,9 @@ def get_biome_response_schema() -> dict[str, Any]:
             "terrain": {
                 "type": "OBJECT",
                 "properties": {
-                    "size": {"type": "NUMBER", "description": "Terrain width/depth in meters (80-220)."},
+                    "size": {"type": "NUMBER", "description": "Terrain width/depth in meters (160-220 for monumental real-world scale)."},
                     "subdivisions": {"type": "INTEGER", "description": "Grid resolution (140-220)."},
-                    "height_scale": {"type": "NUMBER", "description": "Max terrain relief height in meters (6-45)."},
+                    "height_scale": {"type": "NUMBER", "description": "Max terrain relief height in meters (24-42 for realistic hills/valleys)."},
                     "landform_type": {
                         "type": "STRING",
                         "enum": list(LANDFORM_TYPES),
@@ -566,6 +610,11 @@ def get_biome_response_schema() -> dict[str, Any]:
                     "properties": {
                         "name": {"type": "STRING"},
                         "archetype": {"type": "STRING", "enum": list(PROP_ARCHETYPES)},
+                        "crown_shape": {
+                            "type": "STRING",
+                            "enum": list(CROWN_SHAPES),
+                            "description": "Tree species crown silhouette for Space Colonization tree layers: BROADLEAF_DOME (oak/beech/birch), JAPANESE_MAPLE (layered umbrella boughs), CONIFER_SPIRE (spruce/fir), WEEPING (willow), GNARLED_ANCIENT (twisted ancient tree), DEAD_SNAG (leafless skeletal tree).",
+                        },
                         "polyhaven_model_id": {
                             "type": "STRING",
                             "description": "Exact model ID from the provided Poly Haven 3D models shortlist if a real scanned rock/fern/bush/log matches this layer; leave empty string '' for hero trees or when no shortlist model fits.",
@@ -636,11 +685,16 @@ def get_biome_response_schema() -> dict[str, Any]:
                     "peak_texture_id": {"type": "STRING", "description": "Optional exact ID from ground_textures or cliff_textures for peaks/snow."},
                     "bark_texture_id": {"type": "STRING", "description": "Exact ID from bark_textures shortlist for tree trunks."},
                     "ruin_texture_id": {"type": "STRING", "description": "Exact ID from ruin_textures shortlist for weathered stone ruins."},
+                    "groundcover_model_ids": {
+                        "type": "ARRAY",
+                        "description": "Up to 3 exact model IDs from the Poly Haven 3D models shortlist (real scanned ferns, mossy rocks, stumps, logs) to blend into groundcover/shoreline detail.",
+                        "items": {"type": "STRING"},
+                    },
                     "hdri_id": {"type": "STRING", "description": "Exact ID from hdris shortlist matching time of day & sky mood."},
                     "hdri_rotation_deg": {"type": "NUMBER", "description": "HDRI Z-rotation in degrees 0..360 for dramatic cross-lighting."},
                     "hdri_strength": {"type": "NUMBER", "description": "HDRI world strength multiplier 0.4..2.0."},
-                    "ground_tile_meters": {"type": "NUMBER", "description": "Real-world tile size in meters for ground PBR texture (4..14)."},
-                    "cliff_tile_meters": {"type": "NUMBER", "description": "Real-world tile size in meters for cliff rock PBR texture (6..20)."},
+                    "ground_tile_meters": {"type": "NUMBER", "description": "Real-world tile size in meters for ground PBR texture (2.5..4.5 so leaves/pebbles stay true real-world size)."},
+                    "cliff_tile_meters": {"type": "NUMBER", "description": "Real-world tile size in meters for cliff rock PBR texture (6..16)."},
                 },
             },
         },

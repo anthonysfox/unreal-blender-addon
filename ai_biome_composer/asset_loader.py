@@ -79,6 +79,18 @@ def download_biome_assets(
                         lambda aid=mid: download_model(aid, resolution=model_res, cache_root=cache_root),
                     )
                 )
+        # Auto-download up to 3 curated Poly Haven 3D groundcover/nature scans (ferns, rocks, mossy stumps/logs)
+        for gc_mid in (spec.assets.groundcover_model_ids or [])[:3]:
+            mid = (gc_mid or "").strip()
+            if mid and mid not in seen_models:
+                seen_models.add(mid)
+                tasks.append(
+                    (
+                        "model",
+                        mid,
+                        lambda aid=mid: download_model(aid, resolution=model_res, cache_root=cache_root),
+                    )
+                )
 
     if not tasks:
         return bundle

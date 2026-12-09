@@ -79,6 +79,7 @@ def build_biome_in_scene(
         performance_tier=performance_tier,
         downloaded_pbr=bundle.pbr,
         downloaded_models=bundle.models,
+        groundcover_model_ids=spec.assets.groundcover_model_ids,
         base_seed=spec.terrain.seed,
         prefix="AI_Biome",
     )

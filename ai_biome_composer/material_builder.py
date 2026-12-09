@@ -56,8 +56,9 @@ def _build_box_pbr_sample(
     y_base: float,
     tint_strength: float = 0.22,
     use_normal_map: bool = True,
+    dual_scale: bool = False,
 ) -> tuple[Any | None, Any | None, Any | None, Any | None]:
-    """Create a triplanar (BOX-projected) real PBR image texture sample returning (color, rough, bump_height, normal_color)."""
+    """Create a triplanar (BOX-projected) real PBR sample with optional dual-scale anti-tiling."""
     if not pbr_maps or not pbr_maps.get("diffuse"):
         return None, None, None, None
 
@@ -71,10 +72,136 @@ def _build_box_pbr_sample(
     mapping.inputs["Scale"].default_value = (scale_val, scale_val, scale_val)
     links.new(pos_sock, mapping.inputs["Vector"])
 
+    # Optional secondary 0.37x rotated tile scale eliminates ground repetition while preserving close-up micro-detail
+    mapping_b = None
+    blend_fac = None
+    if dual_scale:
+        scale_b = scale_val * 0.37
+        mapping_b = nodes.new("ShaderNodeMapping")
+        mapping_b.location = (x_base - 520, y_base - 240)
+        mapping_b.inputs["Scale"].default_value = (scale_b, scale_b, scale_b)
+        mapping_b.inputs["Rotation"].default_value = (0.0, 0.0, 0.646)
+        links.new(pos_sock, mapping_b.inputs["Vector"])
+
+        tile_noise = nodes.new("ShaderNodeTexNoise")
+        tile_noise.location = (x_base - 520, y_base - 480)
+        tile_noise.inputs["Scale"].default_value = 0.08
+        tile_noise.inputs["Detail"].default_value = 3.0
+        links.new(pos_sock, tile_noise.inputs["Vector"])
+
+        tile_map = nodes.new("ShaderNodeMapRange")
+        tile_map.location = (x_base - 340, y_base - 480)
+        tile_map.clamp = True
+        tile_map.interpolation_type = "SMOOTHSTEP"
+        tile_map.inputs["From Min"].default_value = 0.32
+        tile_map.inputs["From Max"].default_value = 0.68
+        tile_map.inputs["To Min"].default_value = 0.0
+        tile_map.inputs["To Max"].default_value = 0.55
+        links.new(tile_noise.outputs["Fac"], tile_map.inputs["Value"])
+        blend_fac = tile_map.outputs["Result"]
+
+    def _sample_box(img, loc_y: float):
+        n1 = nodes.new("ShaderNodeTexImage")
+        n1.image = img
+        n1.projection = "BOX"
+        n1.projection_blend = 0.28
+        n1.location = (x_base - 240, loc_y)
+        links.new(mapping.outputs["Vector"], n1.inputs["Vector"])
+        if not dual_scale or mapping_b is None or blend_fac is None:
+            return n1.outputs["Color"]
+        n2 = nodes.new("ShaderNodeTexImage")
+        n2.image = img
+        n2.projection = "BOX"
+        n2.projection_blend = 0.28
+        n2.location = (x_base - 240, loc_y - 120)
+        links.new(mapping_b.outputs["Vector"], n2.inputs["Vector"])
+        bmix = nodes.new("ShaderNodeMix")
+        bmix.data_type = "RGBA"
+        bmix.location = (x_base - 40, loc_y - 40)
+        links.new(blend_fac, get_socket(bmix.inputs, "Factor", socket_type="VALUE"))
+        links.new(n1.outputs["Color"], get_socket(bmix.inputs, "A", socket_type="RGBA"))
+        links.new(n2.outputs["Color"], get_socket(bmix.inputs, "B", socket_type="RGBA"))
+        return get_socket(bmix.outputs, "Result", socket_type="RGBA")
+
+    diff_out = _sample_box(diff_img, y_base + 160)
+
+    if tint_strength > 0.01:
+        tint_mix = nodes.new("ShaderNodeMix")
+        tint_mix.data_type = "RGBA"
+        tint_mix.blend_type = "MULTIPLY"
+        tint_mix.location = (x_base + 140, y_base + 160)
+        get_socket(tint_mix.inputs, "Factor", socket_type="VALUE").default_value = tint_strength
+        links.new(diff_out, get_socket(tint_mix.inputs, "A", socket_type="RGBA"))
+        lifted = tuple(min(1.0, c * 1.45 + 0.25) for c in tint_color)
+        get_socket(tint_mix.inputs, "B", socket_type="RGBA").default_value = rgba(lifted)
+        color_sock = get_socket(tint_mix.outputs, "Result", socket_type="RGBA")
+    else:
+        color_sock = diff_out
+
+    # Roughness (strict Non-Color; ARM-packed splits Green channel cleanly via SeparateColor)
+    rough_sock = None
+    rough_img = _load_image_cached(pbr_maps.get("roughness"), colorspace="Non-Color")
+    if rough_img is not None:
+        r_out = _sample_box(rough_img, y_base - 100)
+        if pbr_maps.get("is_arm_packed"):
+            sep_arm = nodes.new("ShaderNodeSeparateColor")
+            sep_arm.location = (x_base + 140, y_base - 100)
+            links.new(r_out, sep_arm.inputs["Color"])
+            rough_sock = sep_arm.outputs["Green"]
+        else:
+            rough_sock = r_out
+
+    # OpenGL Normal Map (strict Non-Color)
+    normal_col_sock = None
+    if use_normal_map and pbr_maps.get("normal"):
+        nor_img = _load_image_cached(pbr_maps.get("normal"), colorspace="Non-Color")
+        if nor_img is not None:
+            normal_col_sock = _sample_box(nor_img, y_base - 360)
+
+    # Displacement / micro-bump height (strict Non-Color)
+    bump_sock = None
+    disp_img = _load_image_cached(pbr_maps.get("displacement"), colorspace="Non-Color")
+    if disp_img is not None:
+        bump_sock = _sample_box(disp_img, y_base - 620)
+    elif rough_sock is not None:
+        bump_sock = rough_sock
+    else:
+        bump_sock = diff_out
+
+    _ = fallback_roughness
+    return color_sock, rough_sock, bump_sock, normal_col_sock
+
+
+def _build_uv_pbr_sample(
+    nodes: Any,
+    links: Any,
+    uv_map_name: str,
+    pbr_maps: dict[str, Path] | None,
+    uv_scale: tuple[float, float, float],
+    tint_color: tuple[float, float, float],
+    x_base: float,
+    y_base: float,
+    tint_strength: float = 0.18,
+) -> tuple[Any | None, Any | None, Any | None, Any | None]:
+    """Continuous UV-mapped PBR sample (Diffuse, Roughness/ARM, Displacement, nor_gl NormalMap) for spline bark."""
+    if not pbr_maps or not pbr_maps.get("diffuse"):
+        return None, None, None, None
+
+    diff_img = _load_image_cached(pbr_maps.get("diffuse"), colorspace="sRGB")
+    if diff_img is None:
+        return None, None, None, None
+
+    uv_node = nodes.new("ShaderNodeUVMap")
+    uv_node.uv_map = uv_map_name
+    uv_node.location = (x_base - 720, y_base)
+
+    mapping = nodes.new("ShaderNodeMapping")
+    mapping.location = (x_base - 500, y_base)
+    mapping.inputs["Scale"].default_value = uv_scale
+    links.new(uv_node.outputs["UV"], mapping.inputs["Vector"])
+
     diff_node = nodes.new("ShaderNodeTexImage")
     diff_node.image = diff_img
-    diff_node.projection = "BOX"
-    diff_node.projection_blend = 0.28
     diff_node.location = (x_base - 240, y_base + 160)
     links.new(mapping.outputs["Vector"], diff_node.inputs["Vector"])
 
@@ -91,14 +218,11 @@ def _build_box_pbr_sample(
     else:
         color_sock = diff_node.outputs["Color"]
 
-    # Roughness (strict Non-Color; ARM-packed splits Green channel cleanly via SeparateColor)
     rough_sock = None
     rough_img = _load_image_cached(pbr_maps.get("roughness"), colorspace="Non-Color")
     if rough_img is not None:
         r_node = nodes.new("ShaderNodeTexImage")
         r_node.image = rough_img
-        r_node.projection = "BOX"
-        r_node.projection_blend = 0.28
         r_node.location = (x_base - 240, y_base - 100)
         links.new(mapping.outputs["Vector"], r_node.inputs["Vector"])
         if pbr_maps.get("is_arm_packed"):
@@ -109,27 +233,27 @@ def _build_box_pbr_sample(
         else:
             rough_sock = r_node.outputs["Color"]
 
-    # OpenGL Normal Map (strict Non-Color)
-    normal_col_sock = None
-    if use_normal_map and pbr_maps.get("normal"):
+    normal_sock = None
+    if pbr_maps.get("normal"):
         nor_img = _load_image_cached(pbr_maps.get("normal"), colorspace="Non-Color")
         if nor_img is not None:
             n_node = nodes.new("ShaderNodeTexImage")
             n_node.image = nor_img
-            n_node.projection = "BOX"
-            n_node.projection_blend = 0.28
             n_node.location = (x_base - 240, y_base - 360)
             links.new(mapping.outputs["Vector"], n_node.inputs["Vector"])
-            normal_col_sock = n_node.outputs["Color"]
 
-    # Displacement / micro-bump height (strict Non-Color)
+            nor_map = nodes.new("ShaderNodeNormalMap")
+            nor_map.uv_map = uv_map_name
+            nor_map.location = (x_base + 40, y_base - 360)
+            nor_map.inputs["Strength"].default_value = 0.85
+            links.new(n_node.outputs["Color"], nor_map.inputs["Color"])
+            normal_sock = nor_map.outputs["Normal"]
+
     bump_sock = None
     disp_img = _load_image_cached(pbr_maps.get("displacement"), colorspace="Non-Color")
     if disp_img is not None:
         d_node = nodes.new("ShaderNodeTexImage")
         d_node.image = disp_img
-        d_node.projection = "BOX"
-        d_node.projection_blend = 0.28
         d_node.location = (x_base - 240, y_base - 620)
         links.new(mapping.outputs["Vector"], d_node.inputs["Vector"])
         bump_sock = d_node.outputs["Color"]
@@ -138,8 +262,7 @@ def _build_box_pbr_sample(
     else:
         bump_sock = diff_node.outputs["Color"]
 
-    _ = fallback_roughness
-    return color_sock, rough_sock, bump_sock, normal_col_sock
+    return color_sock, rough_sock, bump_sock, normal_sock
 
 
 def build_terrain_material(
@@ -228,6 +351,7 @@ def build_terrain_material(
             x_base=-680,
             y_base=860,
             tint_strength=0.22,
+            dual_scale=True,
         )
         cliff_pbr_col, cliff_pbr_rough, cliff_pbr_bump, cliff_pbr_nor = _build_box_pbr_sample(
             nodes,
@@ -240,6 +364,7 @@ def build_terrain_material(
             x_base=-680,
             y_base=1680,
             tint_strength=0.18,
+            dual_scale=True,
         )
         peak_pbr_col, peak_pbr_rough, peak_pbr_bump, peak_pbr_nor = _build_box_pbr_sample(
             nodes,
@@ -559,13 +684,13 @@ def build_terrain_material(
 
             nor_map_node = nodes.new("ShaderNodeNormalMap")
             nor_map_node.location = (920, -1160)
-            nor_map_node.inputs["Strength"].default_value = 0.78
+            nor_map_node.inputs["Strength"].default_value = 0.85
             links.new(get_socket(nor_mix.outputs, "Result", socket_type="RGBA"), nor_map_node.inputs["Color"])
             base_normal_sock = nor_map_node.outputs["Normal"]
 
         fine_bump = nodes.new("ShaderNodeBump")
         fine_bump.location = (1080, -1040)
-        fine_bump.inputs["Strength"].default_value = 0.38 if (low_pbr_bump or cliff_pbr_bump) else 0.52
+        fine_bump.inputs["Strength"].default_value = 0.44 if (low_pbr_bump or cliff_pbr_bump) else 0.56
         fine_bump.inputs["Distance"].default_value = 0.06
         links.new(micro_noise.outputs["Fac"], fine_bump.inputs["Height"])
         if base_normal_sock is not None:
@@ -573,21 +698,21 @@ def build_terrain_material(
 
         macro_bump = nodes.new("ShaderNodeBump")
         macro_bump.location = (1260, -920)
-        macro_bump.inputs["Strength"].default_value = min(0.85, max(0.55, spec.bump_strength * 1.05))
+        macro_bump.inputs["Strength"].default_value = min(0.90, max(0.76, spec.bump_strength * 1.15))
         macro_bump.inputs["Distance"].default_value = 0.24
         links.new(get_socket(bump_gc.outputs, "Result", socket_type="VALUE"), macro_bump.inputs["Height"])
         links.new(fine_bump.outputs["Normal"], macro_bump.inputs["Normal"])
         links.new(macro_bump.outputs["Normal"], bsdf.inputs["Normal"])
 
-        # Micro-relief bump displacement (BUMP method keeps terrain surface synced with GN scatter so groundcover isn't buried!)
+        # Subtle Cycles true + bump micro-relief (Scale <= 0.038 pops soil/pebbles without burying lifted leaf litter!)
         disp_node = nodes.new("ShaderNodeDisplacement")
         disp_node.location = (1540, -680)
         disp_node.inputs["Midlevel"].default_value = 0.5
-        disp_node.inputs["Scale"].default_value = 0.03
+        disp_node.inputs["Scale"].default_value = 0.038
         links.new(get_socket(bump_gc.outputs, "Result", socket_type="VALUE"), disp_node.inputs["Height"])
         links.new(disp_node.outputs["Displacement"], out.inputs["Displacement"])
         if hasattr(mat, "displacement_method"):
-            set_enum_safe(mat, "displacement_method", ("BUMP",))
+            set_enum_safe(mat, "displacement_method", ("BOTH", "BUMP"))
     else:
         soft_bump = nodes.new("ShaderNodeBump")
         soft_bump.location = (1060, -780)
@@ -613,18 +738,15 @@ def build_prop_materials(
     secondary_name = f"{prefix}_{layer.name}_Secondary"
 
     is_tree = layer.archetype in {"CONIFER_TREE", "BROADLEAF_TREE", "DEAD_TREE"}
+    is_shrub = layer.archetype == "SHRUB"
     is_ruin = layer.archetype == "RUIN_PILLAR"
     is_rock = layer.archetype in {"BOULDER", "ROCK_SPIRE"}
     is_crystal = layer.archetype == "ICE_CRYSTAL"
 
-    primary_mode = "BARK" if is_tree else ("CRYSTAL" if is_crystal else ("RUIN" if is_ruin else "ROCK"))
-    primary_pbr = pbr.get("bark") if is_tree else (pbr.get("ruin") if is_ruin else (pbr.get("cliff") if is_rock else None))
+    primary_mode = "BARK" if (is_tree or is_shrub) else ("CRYSTAL" if is_crystal else ("RUIN" if is_ruin else "ROCK"))
+    primary_pbr = pbr.get("bark") if (is_tree or is_shrub) else (pbr.get("ruin") if is_ruin else (pbr.get("cliff") if is_rock else None))
 
-    foliage_kind = (
-        "conifer"
-        if layer.archetype == "CONIFER_TREE"
-        else ("fern" if layer.archetype == "SHRUB" else "broadleaf")
-    )
+    foliage_kind = "conifer" if layer.archetype == "CONIFER_TREE" else "broadleaf"
 
     mat_primary = _make_prop_shader(
         name=primary_name,
@@ -635,6 +757,7 @@ def build_prop_materials(
         is_stylized=is_stylized,
         top_accent=is_rock or is_ruin,
         pbr_maps=primary_pbr if not is_stylized else None,
+        use_bark_uv=is_tree and not is_stylized,
     )
     mat_secondary = _make_prop_shader(
         name=secondary_name,
@@ -661,6 +784,7 @@ def _make_prop_shader(
     foliage_kind: str = "broadleaf",
     roughness_range: tuple[float, float] | None = None,
     specular_ior: float | None = None,
+    use_bark_uv: bool = False,
 ) -> bpy.types.Material:
     mat = bpy.data.materials.get(name) or bpy.data.materials.new(name=name)
     tree = ensure_node_tree(mat)
@@ -682,24 +806,38 @@ def _make_prop_shader(
     tex_coord = nodes.new("ShaderNodeTexCoord")
     tex_coord.location = (-980, -40)
 
-    # Real Poly Haven BOX-projected PBR sample for Bark / Ruin / Rock.
-    # Tight 0.72m tiling on BARK so trunks show crisp fine wood grain instead of stretched smooth clay!
-    pbr_col = pbr_rough = pbr_bump = None
+    # Real Poly Haven PBR sample:
+    # - Hybrid trees with spline-aligned "bark_uv" use UV-mapped Diffuse/Roughness/Displacement + nor_gl NormalMap!
+    # - UV-less procedural BOX props (Ruin, Rock, twigs) use seamless BOX projection + Bump (no tangent artifacts).
+    pbr_col = pbr_rough = pbr_bump = pbr_normal_vec = None
     if pbr_maps and not is_stylized and mode in {"BARK", "RUIN", "ROCK"}:
-        tile_m = 0.72 if mode == "BARK" else (1.8 if mode == "RUIN" else 2.6)
-        pbr_col, pbr_rough, pbr_bump, _ = _build_box_pbr_sample(
-            nodes,
-            links,
-            tex_coord.outputs["Object"],
-            pbr_maps,
-            tile_meters=tile_m,
-            tint_color=color,
-            fallback_roughness=roughness,
-            x_base=-340,
-            y_base=-420,
-            tint_strength=0.20,
-            use_normal_map=False,
-        )
+        if mode == "BARK" and use_bark_uv:
+            pbr_col, pbr_rough, pbr_bump, pbr_normal_vec = _build_uv_pbr_sample(
+                nodes,
+                links,
+                uv_map_name="bark_uv",
+                pbr_maps=pbr_maps,
+                uv_scale=(1.2, 1.2, 1.0),
+                tint_color=color,
+                x_base=-340,
+                y_base=-420,
+                tint_strength=0.18,
+            )
+        else:
+            tile_m = 0.72 if mode == "BARK" else (1.8 if mode == "RUIN" else 2.6)
+            pbr_col, pbr_rough, pbr_bump, _ = _build_box_pbr_sample(
+                nodes,
+                links,
+                tex_coord.outputs["Object"],
+                pbr_maps,
+                tile_meters=tile_m,
+                tint_color=color,
+                fallback_roughness=roughness,
+                x_base=-340,
+                y_base=-420,
+                tint_strength=0.20,
+                use_normal_map=False,
+            )
 
     mapping = nodes.new("ShaderNodeMapping")
     mapping.location = (-720, -40)
@@ -980,22 +1118,42 @@ def _make_prop_shader(
             get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = rgba(light_col)
             links.new(noise.outputs["Fac"], get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
 
-    # Per-instance Hue & Value jitter
+    # Per-instance Hue, Value & Saturation jitter
+    # Tight 0.490..0.545 foliage hue prevents crimson/red autumn leaves from wrapping into hot pink/magenta!
     hue_map = nodes.new("ShaderNodeMapRange")
     hue_map.location = (-200, 460)
-    hue_map.inputs["To Min"].default_value = 0.435 if mode == "FOLIAGE" else 0.485
-    hue_map.inputs["To Max"].default_value = 0.565 if mode == "FOLIAGE" else 0.515
+    hue_map.inputs["To Min"].default_value = 0.490 if mode == "FOLIAGE" else 0.485
+    hue_map.inputs["To Max"].default_value = 0.545 if mode == "FOLIAGE" else 0.515
     links.new(obj_info.outputs["Random"], hue_map.inputs["Value"])
 
     val_map = nodes.new("ShaderNodeMapRange")
     val_map.location = (-200, 660)
-    val_map.inputs["To Min"].default_value = 0.72 if mode == "FOLIAGE" else 0.80
-    val_map.inputs["To Max"].default_value = 1.32 if mode == "FOLIAGE" else 1.18
+    val_map.inputs["To Min"].default_value = 0.68 if mode == "FOLIAGE" else 0.80
+    val_map.inputs["To Max"].default_value = 1.28 if mode == "FOLIAGE" else 1.18
     links.new(obj_info.outputs["Random"], val_map.inputs["Value"])
 
     hsv = nodes.new("ShaderNodeHueSaturation")
     hsv.location = (340, 180)
-    hsv.inputs["Saturation"].default_value = 1.24 if is_stylized else (1.14 if mode == "FOLIAGE" else 1.0)
+    if mode == "FOLIAGE" and not is_stylized:
+        sat_hash = nodes.new("ShaderNodeMath")
+        sat_hash.operation = "MULTIPLY"
+        sat_hash.location = (-380, 820)
+        sat_hash.inputs[1].default_value = 7.31
+        links.new(obj_info.outputs["Random"], sat_hash.inputs[0])
+
+        sat_fract = nodes.new("ShaderNodeMath")
+        sat_fract.operation = "FRACT"
+        sat_fract.location = (-200, 820)
+        links.new(sat_hash.outputs["Value"], sat_fract.inputs[0])
+
+        sat_map = nodes.new("ShaderNodeMapRange")
+        sat_map.location = (0, 820)
+        sat_map.inputs["To Min"].default_value = 0.85
+        sat_map.inputs["To Max"].default_value = 1.12
+        links.new(sat_fract.outputs["Value"], sat_map.inputs["Value"])
+        links.new(sat_map.outputs["Result"], hsv.inputs["Saturation"])
+    else:
+        hsv.inputs["Saturation"].default_value = 1.24 if is_stylized else 1.0
     links.new(hue_map.outputs["Result"], hsv.inputs["Hue"])
     links.new(val_map.outputs["Result"], hsv.inputs["Value"])
     links.new(get_socket(mix_col.outputs, "Result", socket_type="RGBA"), hsv.inputs["Color"])
@@ -1057,21 +1215,24 @@ def _make_prop_shader(
         links.new(noise.outputs["Fac"], rough_map.inputs["Value"])
         links.new(rough_map.outputs["Result"], bsdf.inputs["Roughness"])
 
-    # Layered Displacement + procedural micro-noise Bump (deep vertical bark fissures on BARK!)
+    # Layered Normal + Displacement + procedural micro-noise Bump (spline nor_gl on hybrid BARK, canopy_normal on FOLIAGE!)
+    final_normal_sock = None
     if pbr_bump is not None and not is_stylized:
         micro_bump = nodes.new("ShaderNodeBump")
         micro_bump.location = (180, -440)
-        micro_bump.inputs["Strength"].default_value = 0.56 if mode == "BARK" else 0.30
+        micro_bump.inputs["Strength"].default_value = 0.48 if (mode == "BARK" and pbr_normal_vec is not None) else (0.56 if mode == "BARK" else 0.30)
         micro_bump.inputs["Distance"].default_value = 0.06 if mode == "BARK" else 0.04
         links.new(noise.outputs["Fac"], micro_bump.inputs["Height"])
+        if pbr_normal_vec is not None:
+            links.new(pbr_normal_vec, micro_bump.inputs["Normal"])
 
         bump = nodes.new("ShaderNodeBump")
         bump.location = (380, -340)
-        bump.inputs["Strength"].default_value = 0.86 if mode == "BARK" else 0.64
+        bump.inputs["Strength"].default_value = 0.82 if mode == "BARK" else 0.64
         bump.inputs["Distance"].default_value = 0.09 if mode == "BARK" else 0.12
         links.new(pbr_bump, bump.inputs["Height"])
         links.new(micro_bump.outputs["Normal"], bump.inputs["Normal"])
-        links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        final_normal_sock = bump.outputs["Normal"]
     else:
         bump_src = foliage_bump_sock if foliage_bump_sock is not None else noise.outputs["Fac"]
         bump_strength = 0.14 if is_stylized else (0.82 if mode == "BARK" else (0.32 if mode == "FOLIAGE" else 0.54))
@@ -1080,7 +1241,47 @@ def _make_prop_shader(
         bump.inputs["Strength"].default_value = bump_strength
         bump.inputs["Distance"].default_value = 0.08 if mode == "BARK" else (0.06 if mode == "FOLIAGE" else 0.12)
         links.new(bump_src, bump.inputs["Height"])
-        links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        if pbr_normal_vec is not None:
+            links.new(pbr_normal_vec, bump.inputs["Normal"])
+        final_normal_sock = bump.outputs["Normal"]
+
+    # Canopy Normal Transfer blend on FOLIAGE: mixes 60% outward "canopy_normal" with 40% card vein normal when present!
+    if mode == "FOLIAGE" and not is_stylized:
+        cn_attr = nodes.new("ShaderNodeAttribute")
+        cn_attr.attribute_name = "canopy_normal"
+        cn_attr.location = (180, -780)
+
+        cn_len = nodes.new("ShaderNodeVectorMath")
+        cn_len.operation = "LENGTH"
+        cn_len.location = (360, -860)
+        links.new(cn_attr.outputs["Vector"], cn_len.inputs[0])
+
+        cn_has = nodes.new("ShaderNodeMath")
+        cn_has.operation = "GREATER_THAN"
+        cn_has.location = (520, -860)
+        cn_has.inputs[1].default_value = 0.05
+        links.new(cn_len.outputs["Value"], cn_has.inputs[0])
+
+        cn_weight = nodes.new("ShaderNodeMath")
+        cn_weight.operation = "MULTIPLY"
+        cn_weight.location = (680, -860)
+        cn_weight.inputs[1].default_value = 0.60
+        links.new(cn_has.outputs["Value"], cn_weight.inputs[0])
+
+        cn_mix = nodes.new("ShaderNodeMix")
+        cn_mix.data_type = "VECTOR"
+        cn_mix.location = (540, -640)
+        links.new(cn_weight.outputs["Value"], get_socket(cn_mix.inputs, "Factor", socket_type="VALUE"))
+        links.new(final_normal_sock, get_socket(cn_mix.inputs, "A", socket_type="VECTOR"))
+        links.new(cn_attr.outputs["Vector"], get_socket(cn_mix.inputs, "B", socket_type="VECTOR"))
+
+        cn_norm = nodes.new("ShaderNodeVectorMath")
+        cn_norm.operation = "NORMALIZE"
+        cn_norm.location = (740, -640)
+        links.new(get_socket(cn_mix.outputs, "Result", socket_type="VECTOR"), cn_norm.inputs[0])
+        final_normal_sock = cn_norm.outputs["Vector"]
+
+    links.new(final_normal_sock, bsdf.inputs["Normal"])
 
     # Photoreal backlit Translucent + crisp Transparent cutout shader for botanical leaf cards!
     # Wire ALL ShaderNodeMixShader inputs strictly by index: inputs[0]=Fac, inputs[1]=Shader1, inputs[2]=Shader2
@@ -1088,7 +1289,7 @@ def _make_prop_shader(
         translucent = nodes.new("ShaderNodeBsdfTranslucent")
         translucent.location = (660, -420)
         links.new(prop_albedo_out, translucent.inputs["Color"])
-        links.new(bump.outputs["Normal"], translucent.inputs["Normal"])
+        links.new(final_normal_sock, translucent.inputs["Normal"])
 
         leaf_mix = nodes.new("ShaderNodeMixShader")
         leaf_mix.location = (900, -140)
@@ -1195,6 +1396,54 @@ def build_dry_stone_material(
     )
 
 
+def build_grass_material(
+    terrain_mat_spec: TerrainMaterialSpec,
+    style_mode: str = "PHOTOREAL",
+    prefix: str = "AI_Biome_GC",
+) -> bpy.types.Material:
+    """Create a wispy woodland grass / sedge blade cutout material."""
+    is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
+    low_c = terrain_mat_spec.lowland_color
+    grass_col = (
+        max(0.055, min(0.32, low_c[0] * 1.15 + 0.045)),
+        max(0.095, min(0.38, low_c[1] * 1.32 + 0.06)),
+        max(0.018, min(0.12, low_c[2] * 0.78 + 0.012)),
+    )
+    return _make_prop_shader(
+        name=f"{prefix}_WoodlandGrass",
+        color=grass_col,
+        accent_color=(0.24, 0.28, 0.07),
+        roughness=0.60,
+        mode="FOLIAGE",
+        is_stylized=is_stylized,
+        foliage_kind="grass",
+    )
+
+
+def build_herb_material(
+    terrain_mat_spec: TerrainMaterialSpec,
+    style_mode: str = "PHOTOREAL",
+    prefix: str = "AI_Biome_GC",
+) -> bpy.types.Material:
+    """Create a low spreading woodland broadleaf herb / clover groundcover material."""
+    is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
+    low_c = terrain_mat_spec.lowland_color
+    herb_col = (
+        max(0.032, min(0.22, low_c[0] * 0.88 + 0.022)),
+        max(0.075, min(0.34, low_c[1] * 1.36 + 0.05)),
+        max(0.020, min(0.14, low_c[2] * 0.82 + 0.014)),
+    )
+    return _make_prop_shader(
+        name=f"{prefix}_WoodlandHerb",
+        color=herb_col,
+        accent_color=terrain_mat_spec.midland_color,
+        roughness=0.58,
+        mode="FOLIAGE",
+        is_stylized=is_stylized,
+        foliage_kind="herb",
+    )
+
+
 def build_groundcover_materials(
     terrain_mat_spec: TerrainMaterialSpec,
     groundcover_style: str = "FOREST_MOSS_FERNS",
@@ -1255,7 +1504,7 @@ def build_groundcover_materials(
             roughness=0.62,
             mode="FOLIAGE",
             is_stylized=is_stylized,
-            foliage_kind="fern",
+            foliage_kind="grass",
         )
         secondary_mat = _make_prop_shader(
             name=f"{prefix}_FieldStone",
@@ -1288,7 +1537,7 @@ def build_groundcover_materials(
             roughness=0.82,
             mode="FOLIAGE",
             is_stylized=is_stylized,
-            foliage_kind="fern",
+            foliage_kind="grass",
         )
         return primary_mat, secondary_mat
 

@@ -183,6 +183,8 @@ def create_terrain_node_group(
     budget = get_performance_budget(performance_tier)
     vp_res = int(budget["viewport_subdivisions"])
     render_res = max(vp_res, int(budget["render_subdivisions"]))
+    vp_subdiv = int(budget.get("viewport_subdiv_level", 1))
+    render_subdiv = max(vp_subdiv, int(budget.get("render_subdiv_level", 2)))
 
     atmo = atmosphere or AtmosphereSpec()
     has_surface = atmo.water_type != "NONE"
@@ -448,13 +450,13 @@ def create_terrain_node_group(
     links.new(h_stat.outputs["Min"], norm_h_map.inputs["From Min"])
     links.new(safe_max.outputs["Value"], norm_h_map.inputs["From Max"])
 
-    # Gentle 2-pass blur removes jagged sawtooth needle spikes while preserving macro ridges
+    # Gentle 3-pass blur removes jagged sawtooth needle spikes while preserving macro ridges
     smooth_h = nodes.new("GeometryNodeBlurAttribute")
     smooth_h.data_type = "FLOAT"
     smooth_h.location = (2020, -680)
-    smooth_h.inputs["Iterations"].default_value = 2
+    smooth_h.inputs["Iterations"].default_value = 3
     if "Weight" in smooth_h.inputs:
-        smooth_h.inputs["Weight"].default_value = 0.75
+        smooth_h.inputs["Weight"].default_value = 0.80
     links.new(norm_h_map.outputs["Result"], get_socket(smooth_h.inputs, "Value", socket_type="VALUE"))
 
     # Add crisp, non-spiky rocky micro-relief back on top
@@ -467,7 +469,7 @@ def create_terrain_node_group(
     micro_scaled = nodes.new("ShaderNodeMath")
     micro_scaled.operation = "MULTIPLY"
     micro_scaled.location = (1840, -920)
-    micro_scaled.inputs[1].default_value = 0.028
+    micro_scaled.inputs[1].default_value = 0.024
     links.new(micro_centered.outputs["Value"], micro_scaled.inputs[0])
 
     final_norm_h = nodes.new("ShaderNodeMath")
@@ -489,12 +491,72 @@ def create_terrain_node_group(
     links.new(world_z.outputs["Value"], offset_vec.inputs["Z"])
 
     set_pos = nodes.new("GeometryNodeSetPosition")
-    set_pos.location = (220, 260)
+    set_pos.location = (40, 260)
     links.new(geom_stream, set_pos.inputs["Geometry"])
     links.new(offset_vec.outputs["Vector"], set_pos.inputs["Offset"])
 
-    # --- 9. Ecological Analysis Attributes (evaluated AFTER SetPosition on real displaced geometry!) ---
-    cur_geo = set_pos.outputs["Geometry"]
+    # 8b. Live LOD Subdivision (eliminates 1m polygon stair-step ledges!) + fine 0.35-1.2m rolling soil/rock micro-undulation
+    subdiv_sw = nodes.new("GeometryNodeSwitch")
+    subdiv_sw.input_type = "INT"
+    subdiv_sw.location = (40, 520)
+    links.new(is_vp.outputs["Is Viewport"], subdiv_sw.inputs["Switch"])
+    get_socket(subdiv_sw.inputs, "False", socket_type="INT").default_value = render_subdiv
+    get_socket(subdiv_sw.inputs, "True", socket_type="INT").default_value = vp_subdiv
+
+    subdiv_mesh = nodes.new("GeometryNodeSubdivideMesh")
+    subdiv_mesh.location = (220, 260)
+    links.new(set_pos.outputs["Geometry"], subdiv_mesh.inputs["Mesh"])
+    links.new(get_socket(subdiv_sw.outputs, "Output", socket_type="INT"), subdiv_mesh.inputs["Level"])
+
+    sub_pos = nodes.new("GeometryNodeInputPosition")
+    sub_pos.location = (-20, -280)
+
+    # 1.05m rolling hummocks/root-mounds (amp +-0.13m) + 0.38m fine soil ruts/clods (amp +-0.05m)
+    hummock_n = nodes.new("ShaderNodeTexNoise")
+    hummock_n.location = (140, -240)
+    hummock_n.inputs["Scale"].default_value = 0.95
+    hummock_n.inputs["Detail"].default_value = 5.0
+    hummock_n.inputs["Roughness"].default_value = 0.56
+    links.new(sub_pos.outputs["Position"], hummock_n.inputs["Vector"])
+
+    rut_n = nodes.new("ShaderNodeTexNoise")
+    rut_n.location = (140, -480)
+    rut_n.inputs["Scale"].default_value = 2.6
+    rut_n.inputs["Detail"].default_value = 6.0
+    rut_n.inputs["Roughness"].default_value = 0.64
+    links.new(sub_pos.outputs["Position"], rut_n.inputs["Vector"])
+
+    hum_z = nodes.new("ShaderNodeMath")
+    hum_z.operation = "MULTIPLY_ADD"
+    hum_z.location = (340, -240)
+    hum_z.inputs[1].default_value = 0.26
+    hum_z.inputs[2].default_value = -0.13
+    links.new(hummock_n.outputs["Fac"], hum_z.inputs[0])
+
+    rut_z = nodes.new("ShaderNodeMath")
+    rut_z.operation = "MULTIPLY_ADD"
+    rut_z.location = (340, -480)
+    rut_z.inputs[1].default_value = 0.10
+    rut_z.inputs[2].default_value = -0.05
+    links.new(rut_n.outputs["Fac"], rut_z.inputs[0])
+
+    undul_z = nodes.new("ShaderNodeMath")
+    undul_z.operation = "ADD"
+    undul_z.location = (520, -340)
+    links.new(hum_z.outputs["Value"], undul_z.inputs[0])
+    links.new(rut_z.outputs["Value"], undul_z.inputs[1])
+
+    undul_vec = nodes.new("ShaderNodeCombineXYZ")
+    undul_vec.location = (680, -340)
+    links.new(undul_z.outputs["Value"], undul_vec.inputs["Z"])
+
+    micro_undul_pos = nodes.new("GeometryNodeSetPosition")
+    micro_undul_pos.location = (380, 260)
+    links.new(subdiv_mesh.outputs["Mesh"], micro_undul_pos.inputs["Geometry"])
+    links.new(undul_vec.outputs["Vector"], micro_undul_pos.inputs["Offset"])
+
+    # --- 9. Ecological Analysis Attributes (evaluated AFTER Subdivide + micro-undulation on real displaced geometry!) ---
+    cur_geo = micro_undul_pos.outputs["Geometry"]
 
     def _store_point_attr(geo_in, attr_name: str, data_type: str, value_sock, x_loc: float):
         st = nodes.new("GeometryNodeStoreNamedAttribute")
@@ -691,6 +753,8 @@ def create_terrain_object(
     budget = get_performance_budget(performance_tier)
     vp_res = int(budget["viewport_subdivisions"])
     render_res = max(vp_res, int(budget["render_subdivisions"]))
+    vp_subdiv = int(budget.get("viewport_subdiv_level", 1))
+    render_subdiv = max(vp_subdiv, int(budget.get("render_subdiv_level", 2)))
 
     atmo = atmosphere or AtmosphereSpec()
     has_surface = atmo.water_type != "NONE"

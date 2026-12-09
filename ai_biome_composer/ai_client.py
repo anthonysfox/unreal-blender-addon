@@ -45,9 +45,10 @@ Before finalizing numeric values, fill `art_direction_notes` with a brief sanity
   * COAST_ISLAND: rocky island headland or coastal cliffs rising out of surrounding water
 - Match `noise_type` & strata: RIDGED_MULTIFRACTAL (alpine/canyons), FBM (hills/dunes/meadows), HYBRID_MULTIFRACTAL (volcanic/craggy cliffs), HETERO_TERRAIN (eroded valleys/badlands). Use `terrace_steps` (5-12) & `terrace_strength` (0.3-0.7) for sedimentary canyons/basalt; 0 for smooth alpine/dunes.
 - Water ONLY sits in natural drainage basins (`water_level_ratio` 0.16..0.28 for ponds/rivers/lakes so 72-84% of the tile remains dry habitable terrain; `water_type: "NONE"` and `water_level_ratio: 0.0` when dry).
+- Keep terrain monumental and true-to-life (`size` 160..220m, `height_scale` 24..42m, `ground_tile_meters` 2.5..4.5m so ground details aren't oversized).
 - Ensure hero anchors (`RUIN_PILLAR`, `ROCK_SPIRE`, `BOULDER`) use accessible dry height ranges (`min_height_ratio >= water_level_ratio + 0.06`, `max_slope_deg <= 26` for ruins) so they stand visibly on flat dry banks.
-- Keep architectural hero ruins (`RUIN_PILLAR`) genuinely SPARSE and dramatic (`density` 0.002..0.005, `min_distance` 11.0..18.0m) so 2-4 focal ruins anchor the composition instead of a repeating crowd of pillars.
-- Keep canopy tree layers (`BROADLEAF_TREE`, `CONIFER_TREE`, `DEAD_TREE`) naturally spaced (`density` 0.025..0.050, `min_distance` 4.2..6.0m, `collision_padding` 1.25..1.50) so trunks breathe organically instead of packing shoulder-to-shoulder.
+- Keep architectural hero ruins (`RUIN_PILLAR`) genuinely SPARSE and proportional (`density` 0.002..0.005, `min_distance` 12.0..20.0m, `min_scale` 0.75..0.90, `max_scale` 1.05..1.20) so 2-4 ancient 3.5-5.8m ruins nestle beneath towering 11-15m canopy trees.
+- Keep canopy tree layers (`BROADLEAF_TREE`, `CONIFER_TREE`, `DEAD_TREE`) naturally spaced (`density` 0.022..0.045, `min_distance` 4.8..7.0m, `collision_padding` 1.25..1.50, `min_scale` 0.55..0.72, `max_scale` 1.08..1.25 — prototypes are already real-world 10.5-15.5m mature heights!) and explicitly select the matching `crown_shape` (`BROADLEAF_DOME`, `JAPANESE_MAPLE`, `CONIFER_SPIRE`, `WEEPING`, `GNARLED_ANCIENT`, or `DEAD_SNAG`) for the prompt's tree species.
 
 2. DATA-DRIVEN ECOLOGICAL LAYERING & VIBRANT PALETTES:
 - Design 1 to 4 prop layers and explicitly set their spatial/ecological fields using real geology & botany:
@@ -377,6 +378,19 @@ def _sanitize_selected_asset_ids(spec: BiomeSpec, candidates: dict[str, list[dic
         if layer.polyhaven_model_id and layer.polyhaven_model_id not in valid_models:
             layer.polyhaven_model_id = ""
 
+    # Sanitize & auto-curate up to 3 real Poly Haven 3D groundcover/nature scans for rich floor/shoreline detail
+    spec.assets.groundcover_model_ids = [
+        mid for mid in spec.assets.groundcover_model_ids if mid in valid_models
+    ][:3]
+    if not spec.assets.groundcover_model_ids and candidates.get("models"):
+        used_layer_models = {layer.polyhaven_model_id for layer in spec.props if layer.polyhaven_model_id}
+        auto_picks = [
+            it["id"]
+            for it in candidates.get("models", [])
+            if it.get("id") and it["id"] not in used_layer_models
+        ][:3]
+        spec.assets.groundcover_model_ids = auto_picks
+
 
 def generate_biome_spec(
     prompt: str,
@@ -407,8 +421,10 @@ def generate_biome_spec(
             "grounded natural PBR ground albedos 0.04..0.24, rock/cliffs 0.05..0.18, snow/sand 0.65..0.85; "
             "vivid seasonal foliage secondary_color such as autumn crimson [0.58, 0.04, 0.02], amber [0.72, 0.24, 0.02], "
             "summer emerald [0.06, 0.28, 0.04], or conifer pine [0.04, 0.14, 0.05]; "
-            "realistic forest density 0.025..0.050 with min_distance 4.2..6.0m and collision_padding 1.25..1.5 for trees; "
-            "sparse focal ruins (RUIN_PILLAR density 0.002..0.005, min_distance 11..18m so only 2-4 hero ruins frame the scene); "
+            "realistic forest density 0.022..0.045 with min_distance 4.8..7.0m, min_scale 0.55..0.72, max_scale 1.08..1.25, "
+            "and species-accurate crown_shape (e.g. JAPANESE_MAPLE, BROADLEAF_DOME, CONIFER_SPIRE, WEEPING, GNARLED_ANCIENT, DEAD_SNAG); "
+            "monumental terrain size 160..220m, height_scale 24..42m, ground_tile_meters 2.5..4.5m; "
+            "sparse proportional ruins (RUIN_PILLAR density 0.002..0.005, min_distance 12..20m, max_scale <= 1.20); "
             "subtle valley mist density 0.004..0.012; water_level_ratio 0.16..0.28 for ponds/rivers or 0.0 when dry)."
         )
     if terrain_size_hint is not None:

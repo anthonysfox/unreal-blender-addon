@@ -376,15 +376,113 @@ def _generate_fern_frond(size: int = 768) -> tuple[bytearray, bytearray]:
     return buf, rough_buf
 
 
+def _generate_grass_blades(size: int = 768) -> tuple[bytearray, bytearray]:
+    """Generate 768x768 slender, arching wispy woodland grass & sedge blades (never wide paddles)."""
+    buf = _init_transparent_neutral_rgba(size)
+    rough_buf = bytearray([148] * (size * size))
+
+    # 18 narrow tapered curving blades radiating from base with natural lean & height diversity
+    blade_specs = [
+        # (base_x, ctrl_dx, tip_dx, tip_y, base_thick, tone)
+        (0.42, -0.14, -0.30, 0.24, 0.011, 0.90),
+        (0.45, -0.11, -0.24, 0.16, 0.010, 0.95),
+        (0.47, -0.07, -0.16, 0.11, 0.010, 1.00),
+        (0.49, -0.03, -0.08, 0.08, 0.009, 1.03),
+        (0.51, 0.03, 0.07, 0.09, 0.010, 1.02),
+        (0.53, 0.08, 0.17, 0.13, 0.010, 0.98),
+        (0.55, 0.12, 0.26, 0.19, 0.011, 0.94),
+        (0.58, 0.16, 0.32, 0.28, 0.011, 0.89),
+        (0.38, -0.18, -0.33, 0.38, 0.010, 0.87),
+        (0.62, 0.18, 0.33, 0.36, 0.010, 0.88),
+        (0.44, -0.06, -0.13, 0.26, 0.0085, 0.97),
+        (0.48, -0.02, -0.04, 0.22, 0.0085, 1.04),
+        (0.52, 0.02, 0.05, 0.20, 0.0085, 1.01),
+        (0.56, 0.07, 0.14, 0.27, 0.0085, 0.96),
+        (0.41, -0.09, -0.21, 0.34, 0.008, 0.92),
+        (0.59, 0.10, 0.22, 0.33, 0.008, 0.93),
+        (0.46, -0.04, -0.11, 0.42, 0.009, 0.91),
+        (0.54, 0.05, 0.12, 0.40, 0.009, 0.92),
+    ]
+
+    for bx_f, cdx_f, tdx_f, ty_f, th_f, tone in blade_specs:
+        x0, y0 = size * bx_f, size * 0.96
+        x1, y1 = size * (bx_f + cdx_f), size * (0.55 + ty_f * 0.35)
+        x2, y2 = size * max(0.05, min(0.95, bx_f + tdx_f)), size * ty_f
+        segs = 28
+        prev_x, prev_y = x0, y0
+        for s in range(1, segs + 1):
+            t = s / float(segs)
+            omt = 1.0 - t
+            px = omt * omt * x0 + 2.0 * omt * t * x1 + t * t * x2
+            py = omt * omt * y0 + 2.0 * omt * t * y1 + t * t * y2
+            # Smooth taper to fine needle-sharp grass tip
+            thick = max(1.1, size * th_f * math.pow(1.0 - t * 0.92, 0.85))
+            grad = 0.78 + 0.25 * t
+            lum = int(max(165, min(252, 232 * tone * grad)))
+            col = (int(lum * 0.99), min(255, int(lum * 1.02)), int(lum * 0.92))
+            _draw_line(buf, rough_buf, size, size, prev_x, prev_y, px, py, thickness=thick, color=col, rough_val=int(132 - 18 * t))
+            prev_x, prev_y = px, py
+
+    return buf, rough_buf
+
+
+def _generate_woodland_herb(size: int = 768) -> tuple[bytearray, bytearray]:
+    """Generate 768x768 low spreading woodland groundcover / clover / wild forest floor herb cluster."""
+    buf = _init_transparent_neutral_rgba(size)
+    rough_buf = bytearray([152] * (size * size))
+    cx, cy = size * 0.5, size * 0.54
+    stem_col = (168, 178, 146)
+
+    # 13 low radiating petioles carrying rounded broadleaf woodland herb / clover leaves
+    herb_leaves = [
+        # (ang, dist_frac, len_frac, wid_frac, tone, tint)
+        (0.05, 0.14, 0.20, 0.18, 0.98, (1.01, 1.02, 0.95)),
+        (0.68, 0.17, 0.19, 0.17, 0.94, (0.98, 1.03, 0.96)),
+        (1.32, 0.16, 0.21, 0.18, 0.96, (1.03, 1.00, 0.94)),
+        (1.98, 0.18, 0.18, 0.16, 0.92, (0.97, 1.02, 0.97)),
+        (2.62, 0.15, 0.20, 0.18, 0.99, (1.02, 1.01, 0.95)),
+        (3.26, 0.17, 0.19, 0.17, 0.95, (0.99, 1.02, 0.96)),
+        (3.92, 0.16, 0.21, 0.19, 1.01, (1.04, 1.00, 0.94)),
+        (4.58, 0.18, 0.18, 0.16, 0.93, (0.98, 1.01, 0.96)),
+        (5.24, 0.15, 0.20, 0.18, 0.97, (1.01, 1.02, 0.95)),
+        (5.82, 0.16, 0.17, 0.15, 0.94, (1.00, 1.02, 0.96)),
+        # Inner smaller clover-like crown leaves
+        (0.95, 0.04, 0.15, 0.14, 1.03, (1.02, 1.03, 0.96)),
+        (3.05, 0.04, 0.15, 0.14, 1.02, (1.00, 1.03, 0.95)),
+        (5.10, 0.04, 0.15, 0.14, 1.04, (1.03, 1.02, 0.95)),
+    ]
+
+    for ang, df, lf, wf, tone, tint in herb_leaves:
+        px = cx + math.cos(ang) * size * df
+        py = cy + math.sin(ang) * size * df
+        _draw_line(buf, rough_buf, size, size, cx, cy, px, py, thickness=size * 0.0045, color=stem_col, rough_val=205)
+        _draw_serrated_leaf(
+            buf,
+            rough_buf,
+            size,
+            size,
+            cx=px,
+            cy=py,
+            angle=ang,
+            length=size * lf,
+            width=size * wf,
+            tone=tone,
+            tint_shift=tint,
+            lobed=False,
+        )
+
+    return buf, rough_buf
+
+
 def ensure_botanical_texture_pair(kind: str, cache_root: Path | None = None) -> tuple[Path, Path]:
-    """Return cached (rgba_color_alpha_png, grayscale_roughness_bump_png) for broadleaf, conifer, or fern."""
+    """Return cached (rgba_color_alpha_png, grayscale_roughness_bump_png) for broadleaf, conifer, fern, grass, or herb."""
     root = cache_root or get_cache_root()
     clean = (kind or "broadleaf").strip().lower()
-    if clean not in {"broadleaf", "conifer", "fern"}:
+    if clean not in {"broadleaf", "conifer", "fern", "grass", "herb"}:
         clean = "broadleaf"
 
-    color_path = root / "botanical" / f"{clean}_sprig_v6.png"
-    rough_path = root / "botanical" / f"{clean}_rough_v6.png"
+    color_path = root / "botanical" / f"{clean}_sprig_v7.png"
+    rough_path = root / "botanical" / f"{clean}_rough_v7.png"
 
     if (
         color_path.is_file()
@@ -399,6 +497,10 @@ def ensure_botanical_texture_pair(kind: str, cache_root: Path | None = None) -> 
         buf, rough_buf = _generate_conifer_sprig(size=size)
     elif clean == "fern":
         buf, rough_buf = _generate_fern_frond(size=size)
+    elif clean == "grass":
+        buf, rough_buf = _generate_grass_blades(size=size)
+    elif clean == "herb":
+        buf, rough_buf = _generate_woodland_herb(size=size)
     else:
         buf, rough_buf = _generate_broadleaf_sprig(size=size)
 
