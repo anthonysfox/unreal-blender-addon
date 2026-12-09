@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*$py.class
+dist/
+.vscode/
+.idea/
+*.blend1
+*.blend2

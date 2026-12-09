@@ -1,0 +1,1058 @@
+"""Strict data model, Gemini JSON schema, validation, and built-in presets for AI Biome Composer."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+
+NOISE_TYPES = (
+    "FBM",
+    "RIDGED_MULTIFRACTAL",
+    "HYBRID_MULTIFRACTAL",
+    "MULTIFRACTAL",
+    "HETERO_TERRAIN",
+)
+
+PROP_ARCHETYPES = (
+    "BOULDER",
+    "ROCK_SPIRE",
+    "CONIFER_TREE",
+    "BROADLEAF_TREE",
+    "SHRUB",
+    "RUIN_PILLAR",
+    "DEAD_TREE",
+    "ICE_CRYSTAL",
+)
+
+WATER_TYPES = ("NONE", "WATER", "LAVA", "ICE")
+
+STYLE_MODES = ("PHOTOREAL", "STYLIZED")
+
+PERFORMANCE_TIERS = ("FAST", "BALANCED", "CINEMATIC")
+
+PERFORMANCE_BUDGETS: dict[str, dict[str, Any]] = {
+    "FAST": {
+        "viewport_subdivisions": 112,
+        "render_subdivisions": 192,
+        "viewport_density_factor": 0.45,
+        "prop_variants": 2,
+        "cycles_samples": 64,
+        "adaptive_threshold": 0.03,
+        "max_bounces": 6,
+        "diffuse_bounces": 2,
+        "glossy_bounces": 2,
+        "volume_bounces": 0,
+        "volume_step_rate": 3.0,
+        "volume_preview_step_rate": 5.0,
+    },
+    "BALANCED": {
+        "viewport_subdivisions": 144,
+        "render_subdivisions": 256,
+        "viewport_density_factor": 0.70,
+        "prop_variants": 3,
+        "cycles_samples": 128,
+        "adaptive_threshold": 0.015,
+        "max_bounces": 8,
+        "diffuse_bounces": 3,
+        "glossy_bounces": 3,
+        "volume_bounces": 1,
+        "volume_step_rate": 2.0,
+        "volume_preview_step_rate": 4.0,
+    },
+    "CINEMATIC": {
+        "viewport_subdivisions": 180,
+        "render_subdivisions": 320,
+        "viewport_density_factor": 0.90,
+        "prop_variants": 4,
+        "cycles_samples": 256,
+        "adaptive_threshold": 0.008,
+        "max_bounces": 10,
+        "diffuse_bounces": 4,
+        "glossy_bounces": 4,
+        "volume_bounces": 2,
+        "volume_step_rate": 1.25,
+        "volume_preview_step_rate": 2.5,
+    },
+}
+
+
+def get_performance_budget(tier: str) -> dict[str, Any]:
+    return PERFORMANCE_BUDGETS.get((tier or "BALANCED").upper(), PERFORMANCE_BUDGETS["BALANCED"])
+
+
+def _clamp(value: Any, low: float, high: float, default: float) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, num))
+
+
+def _clamp_int(value: Any, low: int, high: int, default: int) -> int:
+    try:
+        num = int(round(float(value)))
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, num))
+
+
+def _clamp_color(value: Any, default: tuple[float, float, float]) -> tuple[float, float, float]:
+    if isinstance(value, (list, tuple)) and len(value) >= 3:
+        return (
+            _clamp(value[0], 0.0, 1.0, default[0]),
+            _clamp(value[1], 0.0, 1.0, default[1]),
+            _clamp(value[2], 0.0, 1.0, default[2]),
+        )
+    return default
+
+
+def _choose(value: Any, allowed: tuple[str, ...], default: str) -> str:
+    if isinstance(value, str):
+        upper = value.strip().upper()
+        if upper in allowed:
+            return upper
+    return default
+
+
+@dataclass
+class TerrainSpec:
+    size: float = 120.0
+    subdivisions: int = 180
+    height_scale: float = 18.0
+    noise_type: str = "RIDGED_MULTIFRACTAL"
+    macro_scale: float = 0.018
+    macro_detail: float = 7.0
+    macro_roughness: float = 0.55
+    macro_lacunarity: float = 2.1
+    macro_distortion: float = 0.15
+    detail_scale: float = 0.085
+    detail_strength: float = 0.22
+    terrace_steps: int = 0
+    terrace_strength: float = 0.0
+    valley_depth: float = 0.35
+    seed: int = 42
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "TerrainSpec":
+        d = data or {}
+        return cls(
+            size=_clamp(d.get("size"), 20.0, 400.0, 120.0),
+            subdivisions=_clamp_int(d.get("subdivisions"), 48, 320, 180),
+            height_scale=_clamp(d.get("height_scale"), 1.0, 80.0, 18.0),
+            noise_type=_choose(d.get("noise_type"), NOISE_TYPES, "RIDGED_MULTIFRACTAL"),
+            macro_scale=_clamp(d.get("macro_scale"), 0.003, 0.15, 0.018),
+            macro_detail=_clamp(d.get("macro_detail"), 1.0, 12.0, 7.0),
+            macro_roughness=_clamp(d.get("macro_roughness"), 0.1, 0.9, 0.55),
+            macro_lacunarity=_clamp(d.get("macro_lacunarity"), 1.2, 3.5, 2.1),
+            macro_distortion=_clamp(d.get("macro_distortion"), 0.0, 2.5, 0.15),
+            detail_scale=_clamp(d.get("detail_scale"), 0.02, 0.5, 0.085),
+            detail_strength=_clamp(d.get("detail_strength"), 0.0, 1.0, 0.22),
+            terrace_steps=_clamp_int(d.get("terrace_steps"), 0, 24, 0),
+            terrace_strength=_clamp(d.get("terrace_strength"), 0.0, 1.0, 0.0),
+            valley_depth=_clamp(d.get("valley_depth"), -0.5, 1.0, 0.35),
+            seed=_clamp_int(d.get("seed"), 0, 99999, 42),
+        )
+
+
+@dataclass
+class TerrainMaterialSpec:
+    lowland_color: tuple[float, float, float] = (0.14, 0.18, 0.10)
+    midland_color: tuple[float, float, float] = (0.24, 0.22, 0.17)
+    cliff_color: tuple[float, float, float] = (0.12, 0.12, 0.13)
+    peak_color: tuple[float, float, float] = (0.78, 0.80, 0.84)
+    lowland_roughness: float = 0.72
+    cliff_roughness: float = 0.85
+    peak_roughness: float = 0.45
+    cliff_slope_threshold: float = 0.68
+    peak_height_ratio: float = 0.72
+    bump_strength: float = 0.45
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "TerrainMaterialSpec":
+        d = data or {}
+        return cls(
+            lowland_color=_clamp_color(d.get("lowland_color"), (0.14, 0.18, 0.10)),
+            midland_color=_clamp_color(d.get("midland_color"), (0.24, 0.22, 0.17)),
+            cliff_color=_clamp_color(d.get("cliff_color"), (0.12, 0.12, 0.13)),
+            peak_color=_clamp_color(d.get("peak_color"), (0.78, 0.80, 0.84)),
+            lowland_roughness=_clamp(d.get("lowland_roughness"), 0.05, 1.0, 0.72),
+            cliff_roughness=_clamp(d.get("cliff_roughness"), 0.05, 1.0, 0.85),
+            peak_roughness=_clamp(d.get("peak_roughness"), 0.05, 1.0, 0.45),
+            cliff_slope_threshold=_clamp(d.get("cliff_slope_threshold"), 0.2, 0.96, 0.68),
+            peak_height_ratio=_clamp(d.get("peak_height_ratio"), 0.2, 0.98, 0.72),
+            bump_strength=_clamp(d.get("bump_strength"), 0.0, 1.0, 0.45),
+        )
+
+
+@dataclass
+class PropLayerSpec:
+    name: str = "Boulders"
+    archetype: str = "BOULDER"
+    polyhaven_model_id: str = ""
+    density: float = 0.035
+    min_distance: float = 2.5
+    min_scale: float = 0.7
+    max_scale: float = 2.2
+    min_height_ratio: float = 0.0
+    max_height_ratio: float = 0.85
+    max_slope_deg: float = 42.0
+    align_to_normal: float = 0.35
+    primary_color: tuple[float, float, float] = (0.18, 0.18, 0.19)
+    secondary_color: tuple[float, float, float] = (0.12, 0.22, 0.11)
+    roughness: float = 0.82
+    seed: int = 101
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None, idx: int = 0) -> "PropLayerSpec":
+        d = data or {}
+        archetype = _choose(d.get("archetype"), PROP_ARCHETYPES, "BOULDER")
+        min_scale = _clamp(d.get("min_scale"), 0.15, 8.0, 0.7)
+        max_scale = _clamp(d.get("max_scale"), min_scale, 12.0, max(min_scale * 1.6, 1.5))
+        min_h = _clamp(d.get("min_height_ratio"), 0.0, 0.95, 0.0)
+        max_h = _clamp(d.get("max_height_ratio"), min_h + 0.05, 1.0, max(min_h + 0.2, 0.85))
+        raw_name = str(d.get("name") or f"{archetype.title()}_{idx + 1}").strip()[:40]
+        raw_model_id = str(d.get("polyhaven_model_id") or "").strip()[:64]
+        return cls(
+            name=raw_name or f"Layer_{idx + 1}",
+            archetype=archetype,
+            polyhaven_model_id=raw_model_id,
+            density=_clamp(d.get("density"), 0.001, 0.25, 0.035),
+            min_distance=_clamp(d.get("min_distance"), 0.5, 25.0, 2.5),
+            min_scale=min_scale,
+            max_scale=max_scale,
+            min_height_ratio=min_h,
+            max_height_ratio=max_h,
+            max_slope_deg=_clamp(d.get("max_slope_deg"), 5.0, 85.0, 42.0),
+            align_to_normal=_clamp(d.get("align_to_normal"), 0.0, 1.0, 0.35),
+            primary_color=_clamp_color(d.get("primary_color"), (0.18, 0.18, 0.19)),
+            secondary_color=_clamp_color(d.get("secondary_color"), (0.12, 0.22, 0.11)),
+            roughness=_clamp(d.get("roughness"), 0.05, 1.0, 0.82),
+            seed=_clamp_int(d.get("seed"), 0, 99999, 101 + idx * 37),
+        )
+
+
+@dataclass
+class PolyHavenAssetsSpec:
+    lowland_texture_id: str = ""
+    cliff_texture_id: str = ""
+    peak_texture_id: str = ""
+    bark_texture_id: str = ""
+    ruin_texture_id: str = ""
+    hdri_id: str = ""
+    hdri_rotation_deg: float = 0.0
+    hdri_strength: float = 1.0
+    ground_tile_meters: float = 7.0
+    cliff_tile_meters: float = 12.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "PolyHavenAssetsSpec":
+        d = data or {}
+        return cls(
+            lowland_texture_id=str(d.get("lowland_texture_id") or "").strip()[:64],
+            cliff_texture_id=str(d.get("cliff_texture_id") or "").strip()[:64],
+            peak_texture_id=str(d.get("peak_texture_id") or "").strip()[:64],
+            bark_texture_id=str(d.get("bark_texture_id") or "").strip()[:64],
+            ruin_texture_id=str(d.get("ruin_texture_id") or "").strip()[:64],
+            hdri_id=str(d.get("hdri_id") or "").strip()[:64],
+            hdri_rotation_deg=_clamp(d.get("hdri_rotation_deg"), 0.0, 360.0, 0.0),
+            hdri_strength=_clamp(d.get("hdri_strength"), 0.1, 4.0, 1.0),
+            ground_tile_meters=_clamp(d.get("ground_tile_meters"), 1.5, 40.0, 7.0),
+            cliff_tile_meters=_clamp(d.get("cliff_tile_meters"), 2.0, 60.0, 12.0),
+        )
+
+
+@dataclass
+class VisionCritiqueSpec:
+    critique_summary: str = "Refined lighting, texture scale, and prop balance."
+    texture_scale_multiplier: float = 1.0
+    hdri_rotation_deg: float | None = None
+    hdri_strength: float | None = None
+    sun_elevation_deg: float | None = None
+    sun_rotation_deg: float | None = None
+    exposure: float | None = None
+    fog_density: float | None = None
+    water_level_ratio: float | None = None
+    prop_density_multiplier: float = 1.0
+    prop_scale_multiplier: float = 1.0
+    camera_height_delta: float = 0.0
+    camera_pitch_delta_deg: float = 0.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "VisionCritiqueSpec":
+        d = data or {}
+        def _opt_clamp(key: str, low: float, high: float) -> float | None:
+            if d.get(key) is None:
+                return None
+            return _clamp(d.get(key), low, high, (low + high) * 0.5)
+
+        return cls(
+            critique_summary=str(d.get("critique_summary") or "Applied visual polish.").strip()[:280],
+            texture_scale_multiplier=_clamp(d.get("texture_scale_multiplier"), 0.4, 2.5, 1.0),
+            hdri_rotation_deg=_opt_clamp("hdri_rotation_deg", 0.0, 360.0),
+            hdri_strength=_opt_clamp("hdri_strength", 0.15, 3.5),
+            sun_elevation_deg=_opt_clamp("sun_elevation_deg", -3.0, 80.0),
+            sun_rotation_deg=_opt_clamp("sun_rotation_deg", 0.0, 360.0),
+            exposure=_opt_clamp("exposure", -3.0, 2.5),
+            fog_density=_opt_clamp("fog_density", 0.0, 0.04),
+            water_level_ratio=_opt_clamp("water_level_ratio", 0.03, 0.55),
+            prop_density_multiplier=_clamp(d.get("prop_density_multiplier"), 0.35, 2.2, 1.0),
+            prop_scale_multiplier=_clamp(d.get("prop_scale_multiplier"), 0.55, 1.8, 1.0),
+            camera_height_delta=_clamp(d.get("camera_height_delta"), -8.0, 15.0, 0.0),
+            camera_pitch_delta_deg=_clamp(d.get("camera_pitch_delta_deg"), -20.0, 20.0, 0.0),
+        )
+
+
+@dataclass
+class AtmosphereSpec:
+    sun_elevation_deg: float = 12.0
+    sun_rotation_deg: float = 55.0
+    sun_intensity: float = 1.0
+    world_strength: float = 0.85
+    air_density: float = 1.2
+    dust_density: float = 1.6
+    ozone_density: float = 1.4
+    altitude_m: float = 350.0
+    sky_tint: tuple[float, float, float] = (1.0, 0.95, 0.90)
+    fog_enabled: bool = True
+    fog_density: float = 0.008
+    fog_color: tuple[float, float, float] = (0.72, 0.78, 0.86)
+    fog_anisotropy: float = 0.55
+    fog_height_falloff: float = 0.65
+    cloud_gobo_enabled: bool = True
+    cloud_gobo_coverage: float = 0.45
+    water_type: str = "NONE"
+    water_level_ratio: float = 0.22
+    water_color: tuple[float, float, float] = (0.04, 0.16, 0.20)
+    exposure: float = -0.35
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "AtmosphereSpec":
+        d = data or {}
+        return cls(
+            sun_elevation_deg=_clamp(d.get("sun_elevation_deg"), -5.0, 85.0, 12.0),
+            sun_rotation_deg=_clamp(d.get("sun_rotation_deg"), 0.0, 360.0, 55.0),
+            sun_intensity=_clamp(d.get("sun_intensity"), 0.05, 5.0, 1.0),
+            world_strength=_clamp(d.get("world_strength"), 0.05, 3.0, 0.85),
+            air_density=_clamp(d.get("air_density"), 0.0, 10.0, 1.2),
+            dust_density=_clamp(d.get("dust_density"), 0.0, 10.0, 1.6),
+            ozone_density=_clamp(d.get("ozone_density"), 0.0, 10.0, 1.4),
+            altitude_m=_clamp(d.get("altitude_m"), 0.0, 8000.0, 350.0),
+            sky_tint=_clamp_color(d.get("sky_tint"), (1.0, 0.95, 0.90)),
+            fog_enabled=bool(d.get("fog_enabled", True)),
+            fog_density=_clamp(d.get("fog_density"), 0.0, 0.08, 0.008),
+            fog_color=_clamp_color(d.get("fog_color"), (0.72, 0.78, 0.86)),
+            fog_anisotropy=_clamp(d.get("fog_anisotropy"), -0.2, 0.9, 0.55),
+            fog_height_falloff=_clamp(d.get("fog_height_falloff"), 0.1, 1.0, 0.65),
+            cloud_gobo_enabled=bool(d.get("cloud_gobo_enabled", True)),
+            cloud_gobo_coverage=_clamp(d.get("cloud_gobo_coverage"), 0.1, 0.85, 0.45),
+            water_type=_choose(d.get("water_type"), WATER_TYPES, "NONE"),
+            water_level_ratio=_clamp(d.get("water_level_ratio"), 0.02, 0.65, 0.22),
+            water_color=_clamp_color(d.get("water_color"), (0.04, 0.16, 0.20)),
+            exposure=_clamp(d.get("exposure"), -4.0, 4.0, -0.35),
+        )
+
+
+@dataclass
+class BiomeSpec:
+    biome_name: str = "Procedural Biome"
+    mood_summary: str = "Atmospheric procedural environment."
+    style_mode: str = "PHOTOREAL"
+    terrain: TerrainSpec = field(default_factory=TerrainSpec)
+    material: TerrainMaterialSpec = field(default_factory=TerrainMaterialSpec)
+    props: list[PropLayerSpec] = field(default_factory=list)
+    atmosphere: AtmosphereSpec = field(default_factory=AtmosphereSpec)
+    assets: PolyHavenAssetsSpec = field(default_factory=PolyHavenAssetsSpec)
+    camera_focal_length: float = 35.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "BiomeSpec":
+        d = data or {}
+        raw_props = d.get("props")
+        props_list: list[PropLayerSpec] = []
+        if isinstance(raw_props, list):
+            for idx, item in enumerate(raw_props[:4]):
+                if isinstance(item, dict):
+                    props_list.append(PropLayerSpec.from_dict(item, idx=idx))
+        biome_name = str(d.get("biome_name") or "AI Biome").strip()[:48]
+        mood_summary = str(d.get("mood_summary") or "").strip()[:240]
+        return cls(
+            biome_name=biome_name or "AI Biome",
+            mood_summary=mood_summary,
+            style_mode=_choose(d.get("style_mode"), STYLE_MODES, "PHOTOREAL"),
+            terrain=TerrainSpec.from_dict(d.get("terrain")),
+            material=TerrainMaterialSpec.from_dict(d.get("material")),
+            props=props_list,
+            atmosphere=AtmosphereSpec.from_dict(d.get("atmosphere")),
+            assets=PolyHavenAssetsSpec.from_dict(d.get("assets")),
+            camera_focal_length=_clamp(d.get("camera_focal_length"), 18.0, 85.0, 35.0),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _rgb_schema(description: str) -> dict[str, Any]:
+    return {
+        "type": "ARRAY",
+        "description": description + " Linear sRGB array of 3 floats [r, g, b] in range 0.0..1.0.",
+        "items": {"type": "NUMBER"},
+    }
+
+
+def get_biome_response_schema() -> dict[str, Any]:
+    """OpenAPI-style JSON schema accepted by Gemini REST generationConfig.responseSchema."""
+    return {
+        "type": "OBJECT",
+        "properties": {
+            "biome_name": {
+                "type": "STRING",
+                "description": "Short 2-4 word evocative title for this environment.",
+            },
+            "mood_summary": {
+                "type": "STRING",
+                "description": "One concise sentence describing the terrain silhouette, props, and lighting.",
+            },
+            "camera_focal_length": {
+                "type": "NUMBER",
+                "description": "Camera lens focal length in mm (24 for wide sweeping vistas, 35-50 for cinematic framing).",
+            },
+            "terrain": {
+                "type": "OBJECT",
+                "properties": {
+                    "size": {"type": "NUMBER", "description": "Terrain width/depth in meters (80-220)."},
+                    "subdivisions": {"type": "INTEGER", "description": "Grid resolution (140-220)."},
+                    "height_scale": {"type": "NUMBER", "description": "Max terrain relief height in meters (6-45)."},
+                    "noise_type": {
+                        "type": "STRING",
+                        "enum": list(NOISE_TYPES),
+                        "description": "RIDGED_MULTIFRACTAL for alpine/canyons, FBM for hills/dunes, HYBRID_MULTIFRACTAL for craggy rocks, HETERO_TERRAIN for eroded valleys.",
+                    },
+                    "macro_scale": {"type": "NUMBER", "description": "Primary landmass frequency (0.008-0.045)."},
+                    "macro_detail": {"type": "NUMBER", "description": "Octave detail (4.0-10.0)."},
+                    "macro_roughness": {"type": "NUMBER", "description": "Fractal roughness (0.35-0.75)."},
+                    "macro_lacunarity": {"type": "NUMBER", "description": "Octave lacunarity (1.8-2.6)."},
+                    "macro_distortion": {"type": "NUMBER", "description": "Domain warping (0.0-1.2; higher for dunes/volcanic flows)."},
+                    "detail_scale": {"type": "NUMBER", "description": "Secondary micro-relief frequency (0.05-0.25)."},
+                    "detail_strength": {"type": "NUMBER", "description": "Secondary relief blend strength (0.05-0.45)."},
+                    "terrace_steps": {"type": "INTEGER", "description": "Number of geological strata steps (0 for smooth, 5-14 for canyons/mesas/basalt)."},
+                    "terrace_strength": {"type": "NUMBER", "description": "Blend weight of geological terracing (0.0-0.85)."},
+                    "valley_depth": {"type": "NUMBER", "description": "Central valley/basin carving (-0.2 for central peak/island, 0.2-0.75 for valley/canyon/lake basin)."},
+                    "seed": {"type": "INTEGER", "description": "Random seed offset."},
+                },
+                "required": [
+                    "size",
+                    "height_scale",
+                    "noise_type",
+                    "macro_scale",
+                    "macro_roughness",
+                    "terrace_steps",
+                    "terrace_strength",
+                    "valley_depth",
+                ],
+            },
+            "material": {
+                "type": "OBJECT",
+                "properties": {
+                    "lowland_color": _rgb_schema("Valley floor / lowland ground albedo."),
+                    "midland_color": _rgb_schema("Mid-elevation slope albedo."),
+                    "cliff_color": _rgb_schema("Steep exposed cliff rock albedo."),
+                    "peak_color": _rgb_schema("Highest peak / crest / snow / ash albedo."),
+                    "lowland_roughness": {"type": "NUMBER"},
+                    "cliff_roughness": {"type": "NUMBER"},
+                    "peak_roughness": {"type": "NUMBER"},
+                    "cliff_slope_threshold": {
+                        "type": "NUMBER",
+                        "description": "Normal.Z threshold below which cliff rock appears (0.55-0.85).",
+                    },
+                    "peak_height_ratio": {
+                        "type": "NUMBER",
+                        "description": "Normalized height 0..1 where peak material begins (0.55-0.92).",
+                    },
+                    "bump_strength": {"type": "NUMBER", "description": "Micro surface bump 0.1-0.8."},
+                },
+                "required": [
+                    "lowland_color",
+                    "midland_color",
+                    "cliff_color",
+                    "peak_color",
+                    "cliff_slope_threshold",
+                    "peak_height_ratio",
+                ],
+            },
+            "props": {
+                "type": "ARRAY",
+                "description": "1 to 3 procedural scatter prop layers suited to this biome.",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING"},
+                        "archetype": {"type": "STRING", "enum": list(PROP_ARCHETYPES)},
+                        "polyhaven_model_id": {
+                            "type": "STRING",
+                            "description": "Exact model ID from the provided Poly Haven 3D models shortlist if a real scanned rock/fern/bush/log matches this layer; leave empty string '' for hero trees or when no shortlist model fits.",
+                        },
+                        "density": {"type": "NUMBER", "description": "Scatter density 0.005-0.08."},
+                        "min_distance": {"type": "NUMBER", "description": "Poisson minimum spacing in meters (1.5-10.0)."},
+                        "min_scale": {"type": "NUMBER"},
+                        "max_scale": {"type": "NUMBER"},
+                        "min_height_ratio": {"type": "NUMBER", "description": "Min normalized elevation 0..1."},
+                        "max_height_ratio": {"type": "NUMBER", "description": "Max normalized elevation 0..1."},
+                        "max_slope_deg": {"type": "NUMBER", "description": "Maximum terrain slope in degrees (15-65)."},
+                        "align_to_normal": {"type": "NUMBER", "description": "0.0 for upright trees/pillars, 0.4-0.9 for boulders/shrubs."},
+                        "primary_color": _rgb_schema("Main stone/trunk/crystal albedo."),
+                        "secondary_color": _rgb_schema("Foliage/moss/accent albedo."),
+                        "roughness": {"type": "NUMBER"},
+                        "seed": {"type": "INTEGER"},
+                    },
+                    "required": [
+                        "name",
+                        "archetype",
+                        "density",
+                        "min_distance",
+                        "min_scale",
+                        "max_scale",
+                        "min_height_ratio",
+                        "max_height_ratio",
+                        "max_slope_deg",
+                        "align_to_normal",
+                        "primary_color",
+                        "secondary_color",
+                    ],
+                },
+            },
+            "atmosphere": get_atmosphere_response_schema(),
+            "assets": {
+                "type": "OBJECT",
+                "description": "Exact Poly Haven CC0 asset IDs selected strictly from the provided candidate lists (or empty string if none provided).",
+                "properties": {
+                    "lowland_texture_id": {"type": "STRING", "description": "Exact ID from ground_textures shortlist."},
+                    "cliff_texture_id": {"type": "STRING", "description": "Exact ID from cliff_textures shortlist."},
+                    "peak_texture_id": {"type": "STRING", "description": "Optional exact ID from ground_textures or cliff_textures for peaks/snow."},
+                    "bark_texture_id": {"type": "STRING", "description": "Exact ID from bark_textures shortlist for tree trunks."},
+                    "ruin_texture_id": {"type": "STRING", "description": "Exact ID from ruin_textures shortlist for weathered stone ruins."},
+                    "hdri_id": {"type": "STRING", "description": "Exact ID from hdris shortlist matching time of day & sky mood."},
+                    "hdri_rotation_deg": {"type": "NUMBER", "description": "HDRI Z-rotation in degrees 0..360 for dramatic cross-lighting."},
+                    "hdri_strength": {"type": "NUMBER", "description": "HDRI world strength multiplier 0.4..2.0."},
+                    "ground_tile_meters": {"type": "NUMBER", "description": "Real-world tile size in meters for ground PBR texture (4..14)."},
+                    "cliff_tile_meters": {"type": "NUMBER", "description": "Real-world tile size in meters for cliff rock PBR texture (6..20)."},
+                },
+            },
+        },
+        "required": [
+            "biome_name",
+            "mood_summary",
+            "terrain",
+            "material",
+            "props",
+            "atmosphere",
+            "assets",
+        ],
+    }
+
+
+def get_vision_critique_response_schema() -> dict[str, Any]:
+    """Structured schema for AI Vision Render Critique & Auto-Polish."""
+    return {
+        "type": "OBJECT",
+        "properties": {
+            "critique_summary": {
+                "type": "STRING",
+                "description": "1-2 concise sentences identifying what looks unnatural in the render and what you are adjusting.",
+            },
+            "texture_scale_multiplier": {
+                "type": "NUMBER",
+                "description": "Multiply ground/cliff PBR tile scale (>1 makes tiles larger if repetitive, <1 makes textures crisper/finer; 1.0 keeps unchanged).",
+            },
+            "hdri_rotation_deg": {
+                "type": "NUMBER",
+                "description": "Updated HDRI Z-rotation in degrees 0..360 for better shadows & highlights.",
+            },
+            "hdri_strength": {
+                "type": "NUMBER",
+                "description": "Updated HDRI lighting intensity 0.3..2.2.",
+            },
+            "sun_elevation_deg": {
+                "type": "NUMBER",
+                "description": "Updated physical sky sun elevation in degrees 3..60.",
+            },
+            "sun_rotation_deg": {
+                "type": "NUMBER",
+                "description": "Updated physical sky sun azimuth in degrees 0..360.",
+            },
+            "exposure": {
+                "type": "NUMBER",
+                "description": "Updated AgX exposure (-2.0..1.5).",
+            },
+            "fog_density": {
+                "type": "NUMBER",
+                "description": "Updated volumetric fog density (0.0005..0.02).",
+            },
+            "water_level_ratio": {
+                "type": "NUMBER",
+                "description": "Updated water plane height ratio (0.05..0.45) if water is too high or hidden.",
+            },
+            "prop_density_multiplier": {
+                "type": "NUMBER",
+                "description": "Multiply prop scatter density (e.g. 1.3 if too sparse, 0.7 if overcrowded, 1.0 unchanged).",
+            },
+            "prop_scale_multiplier": {
+                "type": "NUMBER",
+                "description": "Multiply prop scale if trees/rocks feel too small or oversized (0.7..1.4, 1.0 unchanged).",
+            },
+            "camera_height_delta": {
+                "type": "NUMBER",
+                "description": "Meters to raise (+) or lower (-) camera for better composition (-6..10).",
+            },
+            "camera_pitch_delta_deg": {
+                "type": "NUMBER",
+                "description": "Degrees to tilt camera up (+) or down (-) (-15..15).",
+            },
+        },
+        "required": [
+            "critique_summary",
+            "texture_scale_multiplier",
+            "exposure",
+            "prop_density_multiplier",
+            "prop_scale_multiplier",
+            "camera_height_delta",
+            "camera_pitch_delta_deg",
+        ],
+    }
+
+
+def get_atmosphere_response_schema() -> dict[str, Any]:
+    """Schema for lighting/atmosphere only (used in both full generation and Relight mode)."""
+    return {
+        "type": "OBJECT",
+        "properties": {
+            "sun_elevation_deg": {
+                "type": "NUMBER",
+                "description": "Sun angle above horizon in degrees (2-14 for golden hour/sunset, 20-55 for daytime, -2 to 3 for dusk/twilight).",
+            },
+            "sun_rotation_deg": {
+                "type": "NUMBER",
+                "description": "Sun azimuth in degrees 0..360 (choose 40-130 or 230-320 for strong cross-lighting/backlighting across the scene).",
+            },
+            "sun_intensity": {"type": "NUMBER", "description": "Sun disc strength 0.3-2.5."},
+            "world_strength": {"type": "NUMBER", "description": "Overall sky lighting multiplier 0.2-1.8."},
+            "air_density": {"type": "NUMBER", "description": "Rayleigh air scattering 0.5-3.0."},
+            "dust_density": {"type": "NUMBER", "description": "Mie dust/haze scattering 0.5-6.0."},
+            "ozone_density": {"type": "NUMBER", "description": "Ozone twilight blue tint 0.5-5.0."},
+            "altitude_m": {"type": "NUMBER", "description": "Atmosphere altitude in meters 0-4000."},
+            "sky_tint": _rgb_schema("Subtle artistic tint multiplied onto the physical sky."),
+            "fog_enabled": {"type": "BOOLEAN", "description": "Enable height-gradient volumetric mist/haze."},
+            "fog_density": {"type": "NUMBER", "description": "Volumetric fog density (0.002 subtle haze to 0.025 thick valley mist)."},
+            "fog_color": _rgb_schema("Volumetric scatter tint."),
+            "fog_anisotropy": {"type": "NUMBER", "description": "Forward sun-scattering god-ray anisotropy (0.3-0.8)."},
+            "fog_height_falloff": {"type": "NUMBER", "description": "How tightly fog hugs low valleys (0.3-0.9)."},
+            "cloud_gobo_enabled": {"type": "BOOLEAN", "description": "Place an off-camera cloud shadow plane overhead for dappled sunlight."},
+            "cloud_gobo_coverage": {"type": "NUMBER", "description": "Cloud shadow coverage 0.25-0.75."},
+            "water_type": {"type": "STRING", "enum": list(WATER_TYPES)},
+            "water_level_ratio": {"type": "NUMBER", "description": "Normalized height 0.05..0.50 for water/lava/ice plane."},
+            "water_color": _rgb_schema("Water/lava/ice base tint."),
+            "exposure": {"type": "NUMBER", "description": "Scene color management exposure (-2.0 to 1.5)."},
+        },
+        "required": [
+            "sun_elevation_deg",
+            "sun_rotation_deg",
+            "world_strength",
+            "air_density",
+            "dust_density",
+            "fog_enabled",
+            "fog_density",
+            "fog_color",
+            "cloud_gobo_enabled",
+            "water_type",
+            "exposure",
+        ],
+    }
+
+
+BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
+    "BASALT_CANYON": {
+        "biome_name": "Misty Basalt Canyon",
+        "mood_summary": "Terraced volcanic canyon carved through dark basalt cliffs under low golden-hour mist.",
+        "camera_focal_length": 32.0,
+        "terrain": {
+            "size": 140.0,
+            "subdivisions": 180,
+            "height_scale": 24.0,
+            "noise_type": "RIDGED_MULTIFRACTAL",
+            "macro_scale": 0.017,
+            "macro_detail": 7.5,
+            "macro_roughness": 0.56,
+            "macro_lacunarity": 2.15,
+            "macro_distortion": 0.18,
+            "detail_scale": 0.09,
+            "detail_strength": 0.20,
+            "terrace_steps": 9,
+            "terrace_strength": 0.48,
+            "valley_depth": 0.52,
+            "seed": 17,
+        },
+        "material": {
+            "lowland_color": [0.09, 0.12, 0.08],
+            "midland_color": [0.16, 0.15, 0.13],
+            "cliff_color": [0.07, 0.07, 0.08],
+            "peak_color": [0.24, 0.22, 0.19],
+            "lowland_roughness": 0.62,
+            "cliff_roughness": 0.84,
+            "peak_roughness": 0.78,
+            "cliff_slope_threshold": 0.70,
+            "peak_height_ratio": 0.78,
+            "bump_strength": 0.55,
+        },
+        "props": [
+            {
+                "name": "Basalt_Spires",
+                "archetype": "ROCK_SPIRE",
+                "density": 0.015,
+                "min_distance": 5.5,
+                "min_scale": 1.1,
+                "max_scale": 2.8,
+                "min_height_ratio": 0.18,
+                "max_height_ratio": 0.82,
+                "max_slope_deg": 48.0,
+                "align_to_normal": 0.2,
+                "primary_color": [0.08, 0.08, 0.09],
+                "secondary_color": [0.11, 0.18, 0.09],
+                "roughness": 0.86,
+                "seed": 301,
+            },
+            {
+                "name": "Mossy_Boulders",
+                "archetype": "BOULDER",
+                "density": 0.04,
+                "min_distance": 2.4,
+                "min_scale": 0.6,
+                "max_scale": 1.9,
+                "min_height_ratio": 0.08,
+                "max_height_ratio": 0.65,
+                "max_slope_deg": 38.0,
+                "align_to_normal": 0.6,
+                "primary_color": [0.11, 0.11, 0.12],
+                "secondary_color": [0.13, 0.22, 0.10],
+                "roughness": 0.82,
+                "seed": 302,
+            },
+        ],
+        "atmosphere": {
+            "sun_elevation_deg": 9.0,
+            "sun_rotation_deg": 68.0,
+            "sun_intensity": 1.25,
+            "world_strength": 0.85,
+            "air_density": 1.3,
+            "dust_density": 2.2,
+            "ozone_density": 1.6,
+            "altitude_m": 450.0,
+            "sky_tint": [1.0, 0.92, 0.84],
+            "fog_enabled": True,
+            "fog_density": 0.011,
+            "fog_color": [0.85, 0.78, 0.72],
+            "fog_anisotropy": 0.65,
+            "fog_height_falloff": 0.72,
+            "cloud_gobo_enabled": True,
+            "cloud_gobo_coverage": 0.42,
+            "water_type": "WATER",
+            "water_level_ratio": 0.16,
+            "water_color": [0.03, 0.08, 0.10],
+            "exposure": -0.45,
+        },
+    },
+    "ALPINE_LAKE": {
+        "biome_name": "Alpine Lake Dawn",
+        "mood_summary": "Snow-dusted alpine ridges encircling a crisp glacial basin lined with conifers.",
+        "camera_focal_length": 35.0,
+        "terrain": {
+            "size": 160.0,
+            "subdivisions": 190,
+            "height_scale": 30.0,
+            "noise_type": "RIDGED_MULTIFRACTAL",
+            "macro_scale": 0.015,
+            "macro_detail": 8.0,
+            "macro_roughness": 0.54,
+            "macro_lacunarity": 2.1,
+            "macro_distortion": 0.08,
+            "detail_scale": 0.08,
+            "detail_strength": 0.18,
+            "terrace_steps": 0,
+            "terrace_strength": 0.0,
+            "valley_depth": 0.58,
+            "seed": 88,
+        },
+        "material": {
+            "lowland_color": [0.13, 0.21, 0.09],
+            "midland_color": [0.20, 0.22, 0.14],
+            "cliff_color": [0.22, 0.23, 0.25],
+            "peak_color": [0.88, 0.91, 0.96],
+            "lowland_roughness": 0.78,
+            "cliff_roughness": 0.84,
+            "peak_roughness": 0.36,
+            "cliff_slope_threshold": 0.66,
+            "peak_height_ratio": 0.64,
+            "bump_strength": 0.42,
+        },
+        "props": [
+            {
+                "name": "Alpine_Pines",
+                "archetype": "CONIFER_TREE",
+                "density": 0.038,
+                "min_distance": 3.0,
+                "min_scale": 0.75,
+                "max_scale": 1.65,
+                "min_height_ratio": 0.23,
+                "max_height_ratio": 0.60,
+                "max_slope_deg": 32.0,
+                "align_to_normal": 0.05,
+                "primary_color": [0.14, 0.09, 0.06],
+                "secondary_color": [0.06, 0.16, 0.08],
+                "roughness": 0.78,
+                "seed": 401,
+            },
+            {
+                "name": "Shore_Boulders",
+                "archetype": "BOULDER",
+                "density": 0.03,
+                "min_distance": 2.6,
+                "min_scale": 0.5,
+                "max_scale": 1.7,
+                "min_height_ratio": 0.18,
+                "max_height_ratio": 0.50,
+                "max_slope_deg": 42.0,
+                "align_to_normal": 0.55,
+                "primary_color": [0.25, 0.26, 0.28],
+                "secondary_color": [0.15, 0.20, 0.12],
+                "roughness": 0.82,
+                "seed": 402,
+            },
+        ],
+        "atmosphere": {
+            "sun_elevation_deg": 14.0,
+            "sun_rotation_deg": 110.0,
+            "sun_intensity": 1.1,
+            "world_strength": 0.9,
+            "air_density": 1.1,
+            "dust_density": 1.1,
+            "ozone_density": 2.2,
+            "altitude_m": 1800.0,
+            "sky_tint": [0.96, 0.98, 1.0],
+            "fog_enabled": True,
+            "fog_density": 0.006,
+            "fog_color": [0.76, 0.84, 0.94],
+            "fog_anisotropy": 0.55,
+            "fog_height_falloff": 0.75,
+            "cloud_gobo_enabled": True,
+            "cloud_gobo_coverage": 0.35,
+            "water_type": "WATER",
+            "water_level_ratio": 0.22,
+            "water_color": [0.03, 0.14, 0.21],
+            "exposure": -0.35,
+        },
+    },
+    "DESERT_RUINS": {
+        "biome_name": "Sun-Baked Desert Ruins",
+        "mood_summary": "Wind-sculpted ochre dunes and weathered stone ruins glowing under a dusty amber sky.",
+        "camera_focal_length": 28.0,
+        "terrain": {
+            "size": 150.0,
+            "subdivisions": 170,
+            "height_scale": 13.0,
+            "noise_type": "FBM",
+            "macro_scale": 0.016,
+            "macro_detail": 5.0,
+            "macro_roughness": 0.42,
+            "macro_lacunarity": 1.9,
+            "macro_distortion": 0.75,
+            "detail_scale": 0.12,
+            "detail_strength": 0.10,
+            "terrace_steps": 0,
+            "terrace_strength": 0.0,
+            "valley_depth": 0.18,
+            "seed": 54,
+        },
+        "material": {
+            "lowland_color": [0.58, 0.36, 0.18],
+            "midland_color": [0.68, 0.45, 0.24],
+            "cliff_color": [0.44, 0.25, 0.14],
+            "peak_color": [0.78, 0.56, 0.32],
+            "lowland_roughness": 0.78,
+            "cliff_roughness": 0.88,
+            "peak_roughness": 0.72,
+            "cliff_slope_threshold": 0.78,
+            "peak_height_ratio": 0.75,
+            "bump_strength": 0.28,
+        },
+        "props": [
+            {
+                "name": "Ancient_Pillars",
+                "archetype": "RUIN_PILLAR",
+                "density": 0.008,
+                "min_distance": 9.0,
+                "min_scale": 1.0,
+                "max_scale": 2.1,
+                "min_height_ratio": 0.12,
+                "max_height_ratio": 0.78,
+                "max_slope_deg": 28.0,
+                "align_to_normal": 0.08,
+                "primary_color": [0.54, 0.41, 0.27],
+                "secondary_color": [0.38, 0.27, 0.18],
+                "roughness": 0.88,
+                "seed": 501,
+            },
+            {
+                "name": "Desert_Scrub",
+                "archetype": "SHRUB",
+                "density": 0.025,
+                "min_distance": 3.5,
+                "min_scale": 0.55,
+                "max_scale": 1.25,
+                "min_height_ratio": 0.05,
+                "max_height_ratio": 0.55,
+                "max_slope_deg": 34.0,
+                "align_to_normal": 0.3,
+                "primary_color": [0.28, 0.22, 0.14],
+                "secondary_color": [0.24, 0.28, 0.15],
+                "roughness": 0.86,
+                "seed": 502,
+            },
+        ],
+        "atmosphere": {
+            "sun_elevation_deg": 11.0,
+            "sun_rotation_deg": 245.0,
+            "sun_intensity": 1.35,
+            "world_strength": 0.9,
+            "air_density": 1.4,
+            "dust_density": 4.2,
+            "ozone_density": 0.9,
+            "altitude_m": 600.0,
+            "sky_tint": [1.0, 0.88, 0.76],
+            "fog_enabled": True,
+            "fog_density": 0.009,
+            "fog_color": [0.92, 0.72, 0.52],
+            "fog_anisotropy": 0.7,
+            "fog_height_falloff": 0.55,
+            "cloud_gobo_enabled": False,
+            "cloud_gobo_coverage": 0.3,
+            "water_type": "NONE",
+            "water_level_ratio": 0.1,
+            "water_color": [0.2, 0.2, 0.2],
+            "exposure": -0.5,
+        },
+    },
+    "VOLCANIC_CALDERA": {
+        "biome_name": "Volcanic Obsidian Caldera",
+        "mood_summary": "Jagged obsidian ridges overlooking glowing lava pools and sulfurous twilight haze.",
+        "camera_focal_length": 30.0,
+        "terrain": {
+            "size": 140.0,
+            "subdivisions": 180,
+            "height_scale": 22.0,
+            "noise_type": "HYBRID_MULTIFRACTAL",
+            "macro_scale": 0.020,
+            "macro_detail": 8.5,
+            "macro_roughness": 0.62,
+            "macro_lacunarity": 2.25,
+            "macro_distortion": 0.35,
+            "detail_scale": 0.11,
+            "detail_strength": 0.28,
+            "terrace_steps": 6,
+            "terrace_strength": 0.25,
+            "valley_depth": 0.62,
+            "seed": 66,
+        },
+        "material": {
+            "lowland_color": [0.06, 0.05, 0.05],
+            "midland_color": [0.10, 0.09, 0.09],
+            "cliff_color": [0.04, 0.04, 0.05],
+            "peak_color": [0.22, 0.20, 0.19],
+            "lowland_roughness": 0.52,
+            "cliff_roughness": 0.68,
+            "peak_roughness": 0.82,
+            "cliff_slope_threshold": 0.65,
+            "peak_height_ratio": 0.76,
+            "bump_strength": 0.62,
+        },
+        "props": [
+            {
+                "name": "Obsidian_Shards",
+                "archetype": "ICE_CRYSTAL",
+                "density": 0.022,
+                "min_distance": 4.2,
+                "min_scale": 0.9,
+                "max_scale": 2.4,
+                "min_height_ratio": 0.20,
+                "max_height_ratio": 0.88,
+                "max_slope_deg": 52.0,
+                "align_to_normal": 0.25,
+                "primary_color": [0.04, 0.04, 0.05],
+                "secondary_color": [0.12, 0.06, 0.04],
+                "roughness": 0.22,
+                "seed": 601,
+            },
+            {
+                "name": "Charred_Trunks",
+                "archetype": "DEAD_TREE",
+                "density": 0.012,
+                "min_distance": 5.5,
+                "min_scale": 0.8,
+                "max_scale": 1.6,
+                "min_height_ratio": 0.22,
+                "max_height_ratio": 0.68,
+                "max_slope_deg": 35.0,
+                "align_to_normal": 0.1,
+                "primary_color": [0.05, 0.05, 0.05],
+                "secondary_color": [0.10, 0.08, 0.07],
+                "roughness": 0.92,
+                "seed": 602,
+            },
+        ],
+        "atmosphere": {
+            "sun_elevation_deg": 4.0,
+            "sun_rotation_deg": 42.0,
+            "sun_intensity": 0.75,
+            "world_strength": 0.55,
+            "air_density": 1.8,
+            "dust_density": 5.0,
+            "ozone_density": 2.5,
+            "altitude_m": 1200.0,
+            "sky_tint": [1.0, 0.72, 0.58],
+            "fog_enabled": True,
+            "fog_density": 0.013,
+            "fog_color": [0.72, 0.42, 0.28],
+            "fog_anisotropy": 0.6,
+            "fog_height_falloff": 0.7,
+            "cloud_gobo_enabled": True,
+            "cloud_gobo_coverage": 0.55,
+            "water_type": "LAVA",
+            "water_level_ratio": 0.20,
+            "water_color": [1.0, 0.22, 0.02],
+            "exposure": -0.25,
+        },
+    },
+}
+
+
+def get_builtin_preset(preset_id: str) -> BiomeSpec:
+    data = BUILTIN_PRESETS.get(preset_id) or BUILTIN_PRESETS["BASALT_CANYON"]
+    return BiomeSpec.from_dict(data)
+
+
+def to_standard_json_schema(schema_node: Any) -> Any:
+    """Convert OpenAPI uppercase-type schema into standard lowercase JSON Schema for Vercel AI Gateway."""
+    if isinstance(schema_node, list):
+        return [to_standard_json_schema(item) for item in schema_node]
+    if not isinstance(schema_node, dict):
+        return schema_node
+
+    result: dict[str, Any] = {}
+    for key, value in schema_node.items():
+        if key == "type" and isinstance(value, str):
+            result[key] = value.lower()
+        else:
+            result[key] = to_standard_json_schema(value)
+
+    if result.get("type") == "object" and "properties" in result:
+        result.setdefault("additionalProperties", False)
+    return result
+

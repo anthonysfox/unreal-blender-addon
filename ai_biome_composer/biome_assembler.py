@@ -1,0 +1,349 @@
+"""High-level scene assembly, preview rendering, and Vision Critique application for Blender 5.0."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import bpy
+
+from .asset_loader import DownloadedAssetBundle
+from .atmosphere_builder import (
+    apply_scene_optimizations,
+    build_cloud_gobo,
+    build_fog_domain,
+    build_key_sun_light,
+    build_water_plane,
+    setup_hero_camera,
+    setup_world_sky,
+)
+from .material_builder import build_terrain_material
+from .node_utils import clear_collection_objects, get_or_create_collection, set_modifier_input
+from .polyhaven_client import get_cache_root
+from .prop_builder import attach_prop_layers
+from .schema import AtmosphereSpec, BiomeSpec, VisionCritiqueSpec
+from .terrain_builder import create_terrain_object
+
+BIOME_COLLECTION_NAME = "AI_Biome"
+TERRAIN_OBJECT_NAME = "AI_Biome_Terrain"
+
+
+def build_biome_in_scene(
+    scene: bpy.types.Scene,
+    spec: BiomeSpec,
+    style_mode: str | None = None,
+    performance_tier: str = "BALANCED",
+    optimize_render: bool = True,
+    create_camera: bool = True,
+    replace_existing: bool = True,
+    asset_bundle: DownloadedAssetBundle | None = None,
+    use_hdri: bool = True,
+) -> bpy.types.Collection:
+    """Build or rebuild the entire biome with real Poly Haven PBR maps, HDRIs, 3D scans, and botanical trees."""
+    active_style = (style_mode or spec.style_mode or "PHOTOREAL").upper()
+    spec.style_mode = active_style
+    bundle = asset_bundle or DownloadedAssetBundle()
+
+    col = get_or_create_collection(BIOME_COLLECTION_NAME)
+    if replace_existing:
+        clear_collection_objects(col)
+
+    # 1. Terrain material (real triplanar Poly Haven PBR in Photoreal or painterly in Stylized) + LOD Terrain
+    terrain_mat = build_terrain_material(
+        spec.material,
+        style_mode=active_style,
+        atmosphere=spec.atmosphere,
+        assets=spec.assets,
+        downloaded_pbr=bundle.pbr,
+        name="AI_Biome_Terrain_Mat",
+    )
+    terrain_obj = create_terrain_object(
+        spec=spec.terrain,
+        material=terrain_mat,
+        collection=col,
+        atmosphere=spec.atmosphere,
+        performance_tier=performance_tier,
+        name=TERRAIN_OBJECT_NAME,
+    )
+
+    # 2. Unified 4-tier cascading ecological Geometry Nodes ecosystem (Anchors -> Canopy -> Understory/Shore -> Groundcover)
+    attach_prop_layers(
+        terrain_obj=terrain_obj,
+        layers=spec.props,
+        parent_collection=col,
+        terrain_mat_spec=spec.material,
+        atmosphere=spec.atmosphere,
+        style_mode=active_style,
+        performance_tier=performance_tier,
+        downloaded_pbr=bundle.pbr,
+        downloaded_models=bundle.models,
+        base_seed=spec.terrain.seed,
+        prefix="AI_Biome",
+    )
+
+    # 3. Water / lava / ice surface plane
+    build_water_plane(spec.terrain, spec.atmosphere, collection=col, style_mode=active_style)
+
+    # 4. Real 360 HDRI (paired with warm raking key sun!) or Physical Sky + volumetric valley fog + cloud gobo
+    using_hdri = use_hdri and active_style != "STYLIZED" and bundle.hdri_path is not None
+    setup_world_sky(
+        scene,
+        spec.atmosphere,
+        style_mode=active_style,
+        hdri_path=bundle.hdri_path if using_hdri else None,
+        assets=spec.assets,
+    )
+    build_key_sun_light(spec.atmosphere, collection=col, enabled=using_hdri)
+    build_fog_domain(spec.terrain, spec.atmosphere, collection=col)
+    build_cloud_gobo(spec.terrain, spec.atmosphere, collection=col)
+
+    # 5. Scene render/viewport performance optimizations
+    if optimize_render:
+        apply_scene_optimizations(scene, performance_tier=performance_tier)
+
+    # 6. Eye-level cinematic DoF camera looking down the cleared view corridor
+    if create_camera:
+        setup_hero_camera(
+            scene,
+            spec.terrain,
+            spec.camera_focal_length,
+            collection=col,
+            atmosphere=spec.atmosphere,
+        )
+
+    # Persist spec on scene
+    props = getattr(scene, "ai_biome", None)
+    if props is not None:
+        props.last_biome_name = spec.biome_name
+        props.last_mood_summary = spec.mood_summary
+        props.last_spec_json = json.dumps(spec.to_dict(), indent=2)
+
+    return col
+
+
+def apply_atmosphere_only(
+    scene: bpy.types.Scene,
+    spec: BiomeSpec,
+    atmo: AtmosphereSpec,
+    style_mode: str | None = None,
+    asset_bundle: DownloadedAssetBundle | None = None,
+    use_hdri: bool = True,
+) -> None:
+    """Update only world sky/HDRI, volumetric fog, cloud gobos, terrain shoreline wetness, and surface plane."""
+    active_style = (style_mode or spec.style_mode or "PHOTOREAL").upper()
+    bundle = asset_bundle or DownloadedAssetBundle()
+    spec.atmosphere = atmo
+    spec.style_mode = active_style
+    col = get_or_create_collection(BIOME_COLLECTION_NAME)
+
+    using_hdri = use_hdri and active_style != "STYLIZED" and bundle.hdri_path is not None
+    setup_world_sky(
+        scene,
+        atmo,
+        style_mode=active_style,
+        hdri_path=bundle.hdri_path if using_hdri else None,
+        assets=spec.assets,
+    )
+    build_key_sun_light(atmo, collection=col, enabled=using_hdri)
+    build_fog_domain(spec.terrain, atmo, collection=col)
+    build_cloud_gobo(spec.terrain, atmo, collection=col)
+    build_water_plane(spec.terrain, atmo, collection=col, style_mode=active_style)
+    build_terrain_material(
+        spec.material,
+        style_mode=active_style,
+        atmosphere=atmo,
+        assets=spec.assets,
+        downloaded_pbr=bundle.pbr,
+        name="AI_Biome_Terrain_Mat",
+    )
+
+    # Sync water level & shoreline gating live on AI_Terrain Geometry Nodes modifier
+    terrain_obj = bpy.data.objects.get(TERRAIN_OBJECT_NAME)
+    if terrain_obj is not None:
+        t_mod = terrain_obj.modifiers.get("AI_Terrain")
+        if t_mod is not None:
+            has_surface = atmo.water_type != "NONE"
+            has_liquid_water = atmo.water_type == "WATER"
+            water_z = spec.terrain.height_scale * atmo.water_level_ratio if has_surface else -100.0
+            set_modifier_input(t_mod, "Water Level Z", water_z)
+            set_modifier_input(t_mod, "Has Surface Plane", has_surface)
+            set_modifier_input(t_mod, "Has Liquid Water", has_liquid_water)
+            terrain_obj.update_tag()
+
+    props = getattr(scene, "ai_biome", None)
+    if props is not None:
+        props.last_spec_json = json.dumps(spec.to_dict(), indent=2)
+
+
+def render_preview_for_critique(scene: bpy.types.Scene) -> Path:
+    """Render a fast 640x360 PNG preview from the active camera while preserving all user render settings."""
+    out_path = get_cache_root() / "vision_preview.png"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    render = scene.render
+    img_settings = render.image_settings
+    cycles = getattr(scene, "cycles", None)
+    eevee = getattr(scene, "eevee", None)
+
+    saved = {
+        "res_x": render.resolution_x,
+        "res_y": render.resolution_y,
+        "res_pct": render.resolution_percentage,
+        "filepath": render.filepath,
+        "file_format": img_settings.file_format,
+        "cycles_samples": getattr(cycles, "samples", None) if cycles else None,
+        "eevee_samples": getattr(eevee, "taa_render_samples", None) if eevee else None,
+    }
+
+    cam = bpy.data.objects.get("AI_Biome_Camera") or scene.camera
+    if cam is not None:
+        scene.camera = cam
+
+    try:
+        render.resolution_x = 640
+        render.resolution_y = 360
+        render.resolution_percentage = 100
+        render.filepath = str(out_path)
+        img_settings.file_format = "PNG"
+        if cycles is not None and hasattr(cycles, "samples"):
+            cycles.samples = min(24, int(saved["cycles_samples"] or 24))
+        if eevee is not None and hasattr(eevee, "taa_render_samples"):
+            eevee.taa_render_samples = min(24, int(saved["eevee_samples"] or 24))
+
+        bpy.ops.render.render(write_still=True)
+    finally:
+        render.resolution_x = saved["res_x"]
+        render.resolution_y = saved["res_y"]
+        render.resolution_percentage = saved["res_pct"]
+        render.filepath = saved["filepath"]
+        img_settings.file_format = saved["file_format"]
+        if cycles is not None and saved["cycles_samples"] is not None:
+            cycles.samples = saved["cycles_samples"]
+        if eevee is not None and saved["eevee_samples"] is not None:
+            eevee.taa_render_samples = saved["eevee_samples"]
+
+    return out_path
+
+
+def apply_vision_critique(
+    scene: bpy.types.Scene,
+    spec: BiomeSpec,
+    critique: VisionCritiqueSpec,
+    asset_bundle: DownloadedAssetBundle | None = None,
+    use_hdri: bool = True,
+) -> None:
+    """Apply structured AI visual critique adjustments directly to the active biome."""
+    # 1. Texture scale refinement
+    if abs(critique.texture_scale_multiplier - 1.0) > 0.02:
+        spec.assets.ground_tile_meters = max(1.5, min(40.0, spec.assets.ground_tile_meters * critique.texture_scale_multiplier))
+        spec.assets.cliff_tile_meters = max(2.0, min(60.0, spec.assets.cliff_tile_meters * critique.texture_scale_multiplier))
+
+    # 2. Lighting / HDRI / fog / water refinements
+    if critique.hdri_rotation_deg is not None:
+        spec.assets.hdri_rotation_deg = critique.hdri_rotation_deg
+    if critique.hdri_strength is not None:
+        spec.assets.hdri_strength = critique.hdri_strength
+    if critique.sun_elevation_deg is not None:
+        spec.atmosphere.sun_elevation_deg = critique.sun_elevation_deg
+    if critique.sun_rotation_deg is not None:
+        spec.atmosphere.sun_rotation_deg = critique.sun_rotation_deg
+    if critique.exposure is not None:
+        spec.atmosphere.exposure = critique.exposure
+    if critique.fog_density is not None:
+        spec.atmosphere.fog_density = critique.fog_density
+    if critique.water_level_ratio is not None and spec.atmosphere.water_type != "NONE":
+        spec.atmosphere.water_level_ratio = critique.water_level_ratio
+
+    apply_atmosphere_only(
+        scene,
+        spec,
+        spec.atmosphere,
+        style_mode=spec.style_mode,
+        asset_bundle=asset_bundle,
+        use_hdri=use_hdri,
+    )
+
+    # 3. Live prop density & scale adjustments on AI_Biome_Ecosystem (and legacy scatter modifiers if present)
+    terrain_obj = bpy.data.objects.get(TERRAIN_OBJECT_NAME)
+    if terrain_obj is not None and (
+        abs(critique.prop_density_multiplier - 1.0) > 0.02 or abs(critique.prop_scale_multiplier - 1.0) > 0.02
+    ):
+        eco_mod = terrain_obj.modifiers.get("AI_Biome_Ecosystem")
+        if eco_mod is not None:
+            set_modifier_input(eco_mod, "Density Multiplier", critique.prop_density_multiplier)
+            set_modifier_input(eco_mod, "Scale Multiplier", critique.prop_scale_multiplier)
+        for layer in spec.props:
+            layer.density = max(0.002, min(0.25, layer.density * critique.prop_density_multiplier))
+            layer.min_scale = max(0.15, min(8.0, layer.min_scale * critique.prop_scale_multiplier))
+            layer.max_scale = max(layer.min_scale, min(12.0, layer.max_scale * critique.prop_scale_multiplier))
+            mod = terrain_obj.modifiers.get(f"AI_Scatter_{layer.name}")
+            if mod is not None:
+                set_modifier_input(mod, "Density", layer.density)
+                set_modifier_input(mod, "Min Scale", layer.min_scale)
+                set_modifier_input(mod, "Max Scale", layer.max_scale)
+        terrain_obj.update_tag()
+
+    # 4. Camera framing adjustments
+    cam = bpy.data.objects.get("AI_Biome_Camera") or scene.camera
+    if cam is not None and cam.type == "CAMERA":
+        if abs(critique.camera_height_delta) > 0.05:
+            cam.location.z += critique.camera_height_delta
+        if abs(critique.camera_pitch_delta_deg) > 0.2:
+            cam.rotation_euler.x += math.radians(critique.camera_pitch_delta_deg)
+
+    props = getattr(scene, "ai_biome", None)
+    if props is not None:
+        props.last_critique_notes = critique.critique_summary
+        props.last_spec_json = json.dumps(spec.to_dict(), indent=2)
+
+
+def randomize_active_biome_seeds(scene: bpy.types.Scene, new_seed: int) -> bool:
+    """Live-update terrain and scatter Geometry Nodes seeds instantaneously."""
+    terrain_obj = bpy.data.objects.get(TERRAIN_OBJECT_NAME)
+    if terrain_obj is None:
+        return False
+
+    updated = False
+    for idx, mod in enumerate(terrain_obj.modifiers):
+        if mod.type != "NODES" or mod.node_group is None:
+            continue
+        if mod.name == "AI_Terrain":
+            if set_modifier_input(mod, "Seed", float(new_seed)):
+                updated = True
+        elif mod.name == "AI_Biome_Ecosystem" or mod.name.startswith("AI_Scatter_"):
+            if set_modifier_input(mod, "Seed", int(new_seed + idx * 53)):
+                updated = True
+
+    if updated:
+        terrain_obj.update_tag()
+        bpy.context.view_layer.update()
+
+    props = getattr(scene, "ai_biome", None)
+    if props is not None and props.last_spec_json:
+        try:
+            data = json.loads(props.last_spec_json)
+            spec = BiomeSpec.from_dict(data)
+            spec.terrain.seed = new_seed
+            for idx, layer in enumerate(spec.props):
+                layer.seed = new_seed + (idx + 1) * 53
+            props.last_spec_json = json.dumps(spec.to_dict(), indent=2)
+        except Exception:
+            pass
+
+    return updated
+
+
+def clear_active_biome(scene: bpy.types.Scene) -> bool:
+    """Delete all generated biome objects from the AI_Biome collection."""
+    col = bpy.data.collections.get(BIOME_COLLECTION_NAME)
+    if col is None:
+        return False
+    clear_collection_objects(col)
+    props = getattr(scene, "ai_biome", None)
+    if props is not None:
+        props.last_biome_name = ""
+        props.last_mood_summary = ""
+        props.last_critique_notes = ""
+        props.last_spec_json = ""
+    return True
