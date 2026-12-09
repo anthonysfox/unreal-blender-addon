@@ -1711,19 +1711,16 @@ def build_distant_horizon_material(
     sep_p.location = (-840, 120)
     links.new(geom.outputs["Position"], sep_p.inputs["Vector"])
 
-    # Collect canopy tree colors so distant slopes read as lush forested mountain ranges matching the biome season!
+    # Collect live canopy tree colors ONLY when BROADLEAF_TREE or CONIFER_TREE layers exist;
+    # treeless biomes (deserts, volcanic calderas, alpine glaciers, coastal cliffs) shade purely from terrain palette!
     canopy_cols = [
         lyr.secondary_color
         for lyr in (prop_layers or [])
         if lyr.archetype in {"BROADLEAF_TREE", "CONIFER_TREE"}
     ]
-    canopy_a = canopy_cols[0] if canopy_cols else terrain_mat_spec.lowland_color
-    canopy_b = canopy_cols[1] if len(canopy_cols) > 1 else tuple(max(0.02, c * 0.62) for c in canopy_a)
-    # Slightly darken distant canopy albedo for realistic tree-shadow depth at 300-1500m
-    forest_a = tuple(max(0.015, c * 0.58) for c in canopy_a)
-    forest_b = tuple(max(0.015, c * 0.52) for c in canopy_b)
+    has_live_trees = bool(canopy_cols)
 
-    # Multi-scale procedural canopy/foliage mottling noise
+    # Multi-scale procedural geological / canopy mottling noise
     mottle_macro = nodes.new("ShaderNodeTexNoise")
     mottle_macro.location = (-840, -120)
     mottle_macro.inputs["Scale"].default_value = 0.018
@@ -1738,20 +1735,35 @@ def build_distant_horizon_material(
     mottle_fine.inputs["Roughness"].default_value = 0.72
     links.new(geom.outputs["Position"], mottle_fine.inputs["Vector"])
 
-    canopy_mix = nodes.new("ShaderNodeMix")
-    canopy_mix.data_type = "RGBA"
-    canopy_mix.location = (-460, -140)
-    links.new(mottle_macro.outputs["Fac"], get_socket(canopy_mix.inputs, "Factor", socket_type="VALUE"))
-    get_socket(canopy_mix.inputs, "A", socket_type="RGBA").default_value = rgba(forest_a)
-    get_socket(canopy_mix.inputs, "B", socket_type="RGBA").default_value = rgba(forest_b)
+    if has_live_trees:
+        canopy_a = canopy_cols[0]
+        canopy_b = canopy_cols[1] if len(canopy_cols) > 1 else tuple(max(0.02, c * 0.62) for c in canopy_a)
+        # Slightly darken distant canopy albedo for realistic tree-shadow depth at 300-1500m
+        forest_a = tuple(max(0.015, c * 0.58) for c in canopy_a)
+        forest_b = tuple(max(0.015, c * 0.52) for c in canopy_b)
 
-    # Blend woodland floor / midland with forested canopy mottling
-    slope_base = nodes.new("ShaderNodeMix")
-    slope_base.data_type = "RGBA"
-    slope_base.location = (-220, 40)
-    get_socket(slope_base.inputs, "Factor", socket_type="VALUE").default_value = 0.72 if canopy_cols else 0.35
-    get_socket(slope_base.inputs, "A", socket_type="RGBA").default_value = rgba(terrain_mat_spec.midland_color)
-    links.new(get_socket(canopy_mix.outputs, "Result", socket_type="RGBA"), get_socket(slope_base.inputs, "B", socket_type="RGBA"))
+        canopy_mix = nodes.new("ShaderNodeMix")
+        canopy_mix.data_type = "RGBA"
+        canopy_mix.location = (-460, -140)
+        links.new(mottle_macro.outputs["Fac"], get_socket(canopy_mix.inputs, "Factor", socket_type="VALUE"))
+        get_socket(canopy_mix.inputs, "A", socket_type="RGBA").default_value = rgba(forest_a)
+        get_socket(canopy_mix.inputs, "B", socket_type="RGBA").default_value = rgba(forest_b)
+
+        # Blend woodland floor / midland with forested canopy mottling
+        slope_base = nodes.new("ShaderNodeMix")
+        slope_base.data_type = "RGBA"
+        slope_base.location = (-220, 40)
+        get_socket(slope_base.inputs, "Factor", socket_type="VALUE").default_value = 0.72
+        get_socket(slope_base.inputs, "A", socket_type="RGBA").default_value = rgba(terrain_mat_spec.midland_color)
+        links.new(get_socket(canopy_mix.outputs, "Result", socket_type="RGBA"), get_socket(slope_base.inputs, "B", socket_type="RGBA"))
+    else:
+        # Pure terrain-palette lowland/midland blend (no darkened forest canopy mottling on deserts/volcanoes/ice!)
+        slope_base = nodes.new("ShaderNodeMix")
+        slope_base.data_type = "RGBA"
+        slope_base.location = (-220, 40)
+        links.new(mottle_macro.outputs["Fac"], get_socket(slope_base.inputs, "Factor", socket_type="VALUE"))
+        get_socket(slope_base.inputs, "A", socket_type="RGBA").default_value = rgba(terrain_mat_spec.lowland_color)
+        get_socket(slope_base.inputs, "B", socket_type="RGBA").default_value = rgba(terrain_mat_spec.midland_color)
 
     # Steep exposed cliff rock mask from Normal.Z
     cliff_mask = nodes.new("ShaderNodeMapRange")
