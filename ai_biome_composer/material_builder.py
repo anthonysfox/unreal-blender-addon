@@ -11,6 +11,89 @@ from .botanical_textures import ensure_botanical_texture_pair
 from .node_utils import ensure_node_tree, get_socket, rgba, set_enum_safe
 from .schema import AtmosphereSpec, PolyHavenAssetsSpec, PropLayerSpec, TerrainMaterialSpec
 
+_VEGETATED_GROUNDCOVER_STYLES = frozenset({"FOREST_MOSS_FERNS", "MEADOW_GRASS", "AUTUMN_LEAF_LITTER"})
+
+
+def get_biome_weathering_profile(
+    groundcover_style: str,
+    terrain_mat_spec: TerrainMaterialSpec | None = None,
+) -> dict[str, Any]:
+    """Return biome-matched weathering/accent colors & strengths (moss only on vegetated biomes; sand/frost/ash elsewhere)."""
+    style_key = (groundcover_style or "FOREST_MOSS_FERNS").strip().upper()
+    mat_spec = terrain_mat_spec or TerrainMaterialSpec()
+    low_c = mat_spec.lowland_color
+    mid_c = mat_spec.midland_color
+    peak_c = mat_spec.peak_color
+
+    if style_key in _VEGETATED_GROUNDCOVER_STYLES:
+        stone_moss = (
+            max(0.025, min(0.22, low_c[0] * 0.85 + 0.02)),
+            max(0.05, min(0.28, low_c[1] * 1.2 + 0.04)),
+            max(0.015, min(0.14, low_c[2] * 0.75 + 0.01)),
+        )
+        return {
+            "is_vegetated": True,
+            "gully_tint": (0.68, 0.74, 0.62, 1.0),
+            "ruin_accent_color": (0.035, 0.062, 0.022),
+            "ruin_accent_strength": 0.68,
+            "bark_base_color": (0.032, 0.058, 0.022),
+            "bark_base_strength": 0.72,
+            "stone_top_accent": True,
+            "stone_top_color": stone_moss,
+        }
+
+    if style_key == "SNOW_ICE_SHARDS":
+        frost = tuple(max(0.55, min(0.95, c * 0.96 + 0.04)) for c in peak_c)
+        return {
+            "is_vegetated": False,
+            "gully_tint": (0.80, 0.84, 0.88, 1.0),
+            "ruin_accent_color": frost,
+            "ruin_accent_strength": 0.62,
+            "bark_base_color": frost,
+            "bark_base_strength": 0.52,
+            "stone_top_accent": True,
+            "stone_top_color": frost,
+        }
+
+    if style_key == "ARID_SCRUB_PEBBLES":
+        sand_dust = tuple(max(0.08, min(0.75, c * 0.92 + 0.04)) for c in low_c)
+        return {
+            "is_vegetated": False,
+            "gully_tint": (0.76, 0.74, 0.72, 1.0),
+            "ruin_accent_color": sand_dust,
+            "ruin_accent_strength": 0.46,
+            "bark_base_color": tuple(max(0.04, c * 0.68) for c in low_c),
+            "bark_base_strength": 0.34,
+            "stone_top_accent": False,
+            "stone_top_color": sand_dust,
+        }
+
+    if style_key == "VOLCANIC_RUBBLE":
+        ash = tuple(max(0.02, min(0.18, c * 0.65 + 0.015)) for c in low_c)
+        return {
+            "is_vegetated": False,
+            "gully_tint": (0.72, 0.72, 0.73, 1.0),
+            "ruin_accent_color": ash,
+            "ruin_accent_strength": 0.45,
+            "bark_base_color": ash,
+            "bark_base_strength": 0.42,
+            "stone_top_accent": False,
+            "stone_top_color": ash,
+        }
+
+    # NONE or unrecognized: neutral mineral dust weathering
+    dust = tuple(max(0.05, min(0.65, c * 0.85)) for c in mid_c)
+    return {
+        "is_vegetated": False,
+        "gully_tint": (0.76, 0.76, 0.76, 1.0),
+        "ruin_accent_color": dust,
+        "ruin_accent_strength": 0.30,
+        "bark_base_color": tuple(max(0.03, c * 0.65) for c in mid_c),
+        "bark_base_strength": 0.28,
+        "stone_top_accent": False,
+        "stone_top_color": dust,
+    }
+
 
 def _load_image_cached(
     path: Path | str | None,
@@ -290,6 +373,7 @@ def build_terrain_material(
     atmosphere: AtmosphereSpec | None = None,
     assets: PolyHavenAssetsSpec | None = None,
     downloaded_pbr: dict[str, dict[str, Path]] | None = None,
+    groundcover_style: str = "FOREST_MOSS_FERNS",
     name: str = "AI_Biome_Terrain_Mat",
 ) -> bpy.types.Material:
     """Build a Photoreal (dry-clamped triplanar Poly Haven PBR + shoreline-gated wet zone) or Stylized terrain shader."""
@@ -297,6 +381,7 @@ def build_terrain_material(
     pbr = downloaded_pbr or {}
     asset_cfg = assets or PolyHavenAssetsSpec()
     has_liquid_water = atmosphere is not None and atmosphere.water_type == "WATER"
+    weathering = get_biome_weathering_profile(groundcover_style, spec)
 
     mat = bpy.data.materials.get(name) or bpy.data.materials.new(name=name)
     tree = ensure_node_tree(mat)
@@ -552,7 +637,7 @@ def build_terrain_material(
         links.new(albedo_sock, get_socket(albedo_var.inputs, "A", socket_type="RGBA"))
         links.new(var_range.outputs["Result"], get_socket(albedo_var.inputs, "B", socket_type="RGBA"))
 
-        # Subtle richer soil/moss darkening in concave drainage gullies (biome_moisture)
+        # Subtle richer darkening in concave drainage gullies (biome-matched tint — never green in desert/snow/volcanic!)
         gully_dark = nodes.new("ShaderNodeMix")
         gully_dark.data_type = "RGBA"
         gully_dark.blend_type = "MULTIPLY"
@@ -565,7 +650,7 @@ def build_terrain_material(
         links.new(moisture_attr.outputs["Fac"], gully_fac.inputs[0])
         links.new(gully_fac.outputs["Value"], get_socket(gully_dark.inputs, "Factor", socket_type="VALUE"))
         links.new(get_socket(albedo_var.outputs, "Result", socket_type="RGBA"), get_socket(gully_dark.inputs, "A", socket_type="RGBA"))
-        get_socket(gully_dark.inputs, "B", socket_type="RGBA").default_value = (0.68, 0.74, 0.62, 1.0)
+        get_socket(gully_dark.inputs, "B", socket_type="RGBA").default_value = weathering["gully_tint"]
 
         ao = nodes.new("ShaderNodeAmbientOcclusion")
         ao.samples = 8
@@ -617,12 +702,15 @@ def build_terrain_material(
         submerged_depth_map.inputs["To Max"].default_value = 0.0
         links.new(water_dist_attr.outputs["Fac"], submerged_depth_map.inputs["Value"])
 
+        # Derive submerged bed silt/sand/rock colors from the biome's own lowland & cliff palette (no hardcoded green pond mud!)
+        bed_dark = tuple(max(0.02, min(0.32, c * 0.40 + 0.012)) for c in spec.cliff_color)
+        bed_light = tuple(max(0.035, min(0.46, c * 0.56 + 0.020)) for c in spec.lowland_color)
         silt_mix = nodes.new("ShaderNodeMix")
         silt_mix.data_type = "RGBA"
         silt_mix.location = (1160, 420)
         links.new(med_noise.outputs["Fac"], get_socket(silt_mix.inputs, "Factor", socket_type="VALUE"))
-        get_socket(silt_mix.inputs, "A", socket_type="RGBA").default_value = (0.036, 0.042, 0.032, 1.0)
-        get_socket(silt_mix.inputs, "B", socket_type="RGBA").default_value = (0.085, 0.078, 0.062, 1.0)
+        get_socket(silt_mix.inputs, "A", socket_type="RGBA").default_value = rgba(bed_dark)
+        get_socket(silt_mix.inputs, "B", socket_type="RGBA").default_value = rgba(bed_light)
 
         riverbed_mix = nodes.new("ShaderNodeMix")
         riverbed_mix.data_type = "RGBA"
@@ -658,7 +746,8 @@ def build_terrain_material(
         get_socket(rough_peak.inputs, "B", socket_type="VALUE").default_value = spec.peak_roughness
     links.new(peak_mask.outputs["Value"], get_socket(rough_peak.inputs, "Factor", socket_type="VALUE"))
 
-    # CRITICAL DRY-TERRAIN GUARD: remap dry roughness into matte [0.76..0.95] range!
+    # CRITICAL DRY-TERRAIN GUARD: remap dry ground/cliff roughness into matte [0.76..0.95] so damp PBR maps never look like plastic,
+    # while allowing intentionally glossy peaks (snow/glacier ice/obsidian with spec.peak_roughness < 0.65) to keep their sheen!
     dry_rough_clamp = nodes.new("ShaderNodeMapRange")
     dry_rough_clamp.location = (860, -480)
     dry_rough_clamp.clamp = True
@@ -666,8 +755,29 @@ def build_terrain_material(
     dry_rough_clamp.inputs["From Max"].default_value = 1.0
     dry_rough_clamp.inputs["To Min"].default_value = 0.76
     dry_rough_clamp.inputs["To Max"].default_value = 0.95
-    links.new(get_socket(rough_peak.outputs, "Result", socket_type="VALUE"), dry_rough_clamp.inputs["Value"])
-    rough_out_sock = dry_rough_clamp.outputs["Result"]
+    links.new(get_socket(rough_gc.outputs, "Result", socket_type="VALUE"), dry_rough_clamp.inputs["Value"])
+
+    if spec.peak_roughness < 0.65:
+        peak_r_node = nodes.new("ShaderNodeMapRange")
+        peak_r_node.location = (860, -280)
+        peak_r_node.clamp = True
+        peak_r_node.inputs["To Min"].default_value = max(0.18, spec.peak_roughness - 0.08)
+        peak_r_node.inputs["To Max"].default_value = min(0.76, spec.peak_roughness + 0.12)
+        if peak_pbr_rough is not None:
+            links.new(peak_pbr_rough, peak_r_node.inputs["Value"])
+        else:
+            links.new(micro_noise.outputs["Fac"], peak_r_node.inputs["Value"])
+
+        rough_peak_final = nodes.new("ShaderNodeMix")
+        rough_peak_final.data_type = "FLOAT"
+        rough_peak_final.location = (1000, -420)
+        links.new(peak_mask.outputs["Value"], get_socket(rough_peak_final.inputs, "Factor", socket_type="VALUE"))
+        links.new(dry_rough_clamp.outputs["Result"], get_socket(rough_peak_final.inputs, "A", socket_type="VALUE"))
+        links.new(peak_r_node.outputs["Result"], get_socket(rough_peak_final.inputs, "B", socket_type="VALUE"))
+        rough_out_sock = get_socket(rough_peak_final.outputs, "Result", socket_type="VALUE")
+    else:
+        links.new(get_socket(rough_peak.outputs, "Result", socket_type="VALUE"), dry_rough_clamp.inputs["Value"])
+        rough_out_sock = dry_rough_clamp.outputs["Result"]
 
     if wet_mask_sock is not None:
         # Wet shoreline roughness modulated naturally between 0.12 and 0.28
@@ -778,10 +888,13 @@ def build_prop_materials(
     prefix: str,
     style_mode: str = "PHOTOREAL",
     downloaded_pbr: dict[str, dict[str, Path]] | None = None,
+    groundcover_style: str = "FOREST_MOSS_FERNS",
+    terrain_mat_spec: TerrainMaterialSpec | None = None,
 ) -> tuple[bpy.types.Material, bpy.types.Material]:
-    """Create primary (real bark/stone PBR + base moss) and secondary (768px botanical cutout foliage) materials."""
+    """Create primary (real bark/stone PBR + biome-matched weathering) and secondary (botanical cutout foliage) materials."""
     is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
     pbr = downloaded_pbr or {}
+    weathering = get_biome_weathering_profile(groundcover_style, terrain_mat_spec)
 
     primary_name = f"{prefix}_{layer.name}_Primary"
     secondary_name = f"{prefix}_{layer.name}_Secondary"
@@ -796,6 +909,8 @@ def build_prop_materials(
     primary_pbr = pbr.get("bark") if (is_tree or is_shrub) else (pbr.get("ruin") if is_ruin else (pbr.get("cliff") if is_rock else None))
 
     foliage_kind = "conifer" if layer.archetype == "CONIFER_TREE" else "broadleaf"
+    weather_col = weathering["bark_base_color"] if primary_mode == "BARK" else weathering["ruin_accent_color"]
+    weather_str = weathering["bark_base_strength"] if primary_mode == "BARK" else weathering["ruin_accent_strength"]
 
     mat_primary = _make_prop_shader(
         name=primary_name,
@@ -807,6 +922,8 @@ def build_prop_materials(
         top_accent=is_rock or is_ruin,
         pbr_maps=primary_pbr if not is_stylized else None,
         use_bark_uv=is_tree and not is_stylized,
+        weathering_color=weather_col,
+        weathering_strength=weather_str,
     )
     mat_secondary = _make_prop_shader(
         name=secondary_name,
@@ -834,6 +951,8 @@ def _make_prop_shader(
     roughness_range: tuple[float, float] | None = None,
     specular_ior: float | None = None,
     use_bark_uv: bool = False,
+    weathering_color: tuple[float, float, float] | None = None,
+    weathering_strength: float | None = None,
 ) -> bpy.types.Material:
     mat = bpy.data.materials.get(name) or bpy.data.materials.new(name=name)
     tree = ensure_node_tree(mat)
@@ -1012,17 +1131,18 @@ def _make_prop_shader(
             bsdf.inputs["Subsurface Scale"].default_value = 0.08
 
     elif mode == "BARK":
-        # Rich dark weathered wood bark with vertical fissure darkening + damp mossy base (no pale smooth clay!)
+        # Rich weathered wood bark with vertical fissure darkening + biome-matched base weathering (moss/frost/dust)
         sep_obj = nodes.new("ShaderNodeSeparateXYZ")
         sep_obj.location = (-480, 140)
         links.new(tex_coord.outputs["Object"], sep_obj.inputs["Vector"])
 
+        base_weather_str = float(weathering_strength) if weathering_strength is not None else 0.72
         base_moss = nodes.new("ShaderNodeMapRange")
         base_moss.location = (-260, 140)
         base_moss.clamp = True
         base_moss.inputs["From Min"].default_value = -0.1
         base_moss.inputs["From Max"].default_value = 1.35
-        base_moss.inputs["To Min"].default_value = 0.72
+        base_moss.inputs["To Min"].default_value = base_weather_str
         base_moss.inputs["To Max"].default_value = 0.0
         links.new(sep_obj.outputs["Z"], base_moss.inputs["Value"])
 
@@ -1056,8 +1176,8 @@ def _make_prop_shader(
         links.new(fissure_shade.outputs["Result"], get_socket(bark_dark.inputs, "B", socket_type="RGBA"))
 
         links.new(get_socket(bark_dark.outputs, "Result", socket_type="RGBA"), get_socket(mix_col.inputs, "A", socket_type="RGBA"))
-        # Dark damp olive-moss trunk base color
-        get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = (0.032, 0.058, 0.022, 1.0)
+        bark_base_col = weathering_color if weathering_color is not None else (0.032, 0.058, 0.022)
+        get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = rgba(bark_base_col)
         links.new(moss_broken.outputs["Value"], get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
 
     elif mode == "RUIN":
@@ -1071,7 +1191,7 @@ def _make_prop_shader(
         sep_obj.location = (-480, 100)
         links.new(tex_coord.outputs["Object"], sep_obj.inputs["Vector"])
 
-        # High-frequency rocky crevice noise breaks up top moss so pillars never look like green-capped candles!
+        # High-frequency rocky crevice noise breaks up top weathering (moss/sand/frost/ash) cleanly!
         crevice_noise = nodes.new("ShaderNodeTexNoise")
         crevice_noise.location = (-480, -200)
         crevice_noise.inputs["Scale"].default_value = 8.5
@@ -1079,6 +1199,7 @@ def _make_prop_shader(
         crevice_noise.inputs["Roughness"].default_value = 0.75
         links.new(tex_coord.outputs["Object"], crevice_noise.inputs["Vector"])
 
+        ruin_w_str = float(weathering_strength) if weathering_strength is not None else 0.68
         crevice_mask = nodes.new("ShaderNodeMapRange")
         crevice_mask.location = (-260, -200)
         crevice_mask.clamp = True
@@ -1086,7 +1207,7 @@ def _make_prop_shader(
         crevice_mask.inputs["From Min"].default_value = 0.42
         crevice_mask.inputs["From Max"].default_value = 0.72
         crevice_mask.inputs["To Min"].default_value = 0.0
-        crevice_mask.inputs["To Max"].default_value = 0.68
+        crevice_mask.inputs["To Max"].default_value = ruin_w_str
         links.new(crevice_noise.outputs["Fac"], crevice_mask.inputs["Value"])
 
         base_moss = nodes.new("ShaderNodeMapRange")
@@ -1126,9 +1247,9 @@ def _make_prop_shader(
         else:
             stone_weathered = tuple(max(0.03, c * 0.72) for c in color)
             get_socket(mix_col.inputs, "A", socket_type="RGBA").default_value = rgba(stone_weathered)
-        # Muted dark olive-moss tone (never bright neon-green painted caps)
-        moss_col = (0.035, 0.062, 0.022)
-        get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = rgba(moss_col)
+        # Biome-matched weathering accent (olive moss in forests, sand in deserts, frost in snow, ash in calderas)
+        ruin_accent_col = weathering_color if weathering_color is not None else (0.035, 0.062, 0.022)
+        get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = rgba(ruin_accent_col)
         links.new(moss_broken.outputs["Value"], get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
 
     elif top_accent:
@@ -1170,12 +1291,16 @@ def _make_prop_shader(
             get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = rgba(light_col)
             links.new(noise.outputs["Fac"], get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
 
-    # Per-instance Hue, Value & Saturation jitter
-    # Tight 0.490..0.545 foliage hue prevents crimson/red autumn leaves from wrapping into hot pink/magenta!
+    # Per-instance Hue, Value & Saturation jitter:
+    # - Red-dominant autumn foliage uses 0.490..0.545 (shifts crimson -> scarlet/gold without wrapping into magenta!)
+    # - Green/blossom/other foliage uses symmetric 0.478..0.522 so greens never skew cyan!
+    is_red_foliage = mode == "FOLIAGE" and color[0] > color[1] * 1.45 and color[0] > color[2] * 1.60
+    hue_lo = 0.490 if is_red_foliage else (0.478 if mode == "FOLIAGE" else 0.485)
+    hue_hi = 0.545 if is_red_foliage else (0.522 if mode == "FOLIAGE" else 0.515)
     hue_map = nodes.new("ShaderNodeMapRange")
     hue_map.location = (-200, 460)
-    hue_map.inputs["To Min"].default_value = 0.490 if mode == "FOLIAGE" else 0.485
-    hue_map.inputs["To Max"].default_value = 0.545 if mode == "FOLIAGE" else 0.515
+    hue_map.inputs["To Min"].default_value = hue_lo
+    hue_map.inputs["To Max"].default_value = hue_hi
     links.new(obj_info.outputs["Random"], hue_map.inputs["Value"])
 
     val_map = nodes.new("ShaderNodeMapRange")
@@ -1374,19 +1499,19 @@ def build_shore_rock_material(
     downloaded_pbr: dict[str, dict[str, Path]] | None = None,
     prefix: str = "AI_Biome_Shore",
 ) -> bpy.types.Material:
-    """Create a dark wet granite/slate shoreline rock material via explicit roughness_range & specular_ior."""
+    """Create a biome-matched wet shoreline rock material (preserving sandstone/basalt/granite/chalk hue)."""
     is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
     pbr = downloaded_pbr or {}
     cliff_c = terrain_mat_spec.cliff_color
-    wet_granite = (
-        max(0.035, min(0.14, cliff_c[0] * 0.55 + 0.02)),
-        max(0.038, min(0.145, cliff_c[1] * 0.55 + 0.022)),
-        max(0.042, min(0.16, cliff_c[2] * 0.58 + 0.026)),
+    wet_rock = (
+        max(0.032, min(0.42, cliff_c[0] * 0.62 + 0.014)),
+        max(0.032, min(0.42, cliff_c[1] * 0.62 + 0.014)),
+        max(0.034, min(0.44, cliff_c[2] * 0.64 + 0.016)),
     )
     return _make_prop_shader(
         name=f"{prefix}_WetRock",
-        color=wet_granite,
-        accent_color=wet_granite,
+        color=wet_rock,
+        accent_color=wet_rock,
         roughness=0.34 if not is_stylized else 0.55,
         mode="ROCK",
         is_stylized=is_stylized,
@@ -1401,16 +1526,17 @@ def build_twig_material(
     terrain_mat_spec: TerrainMaterialSpec,
     style_mode: str = "PHOTOREAL",
     downloaded_pbr: dict[str, dict[str, Path]] | None = None,
+    groundcover_style: str = "FOREST_MOSS_FERNS",
     prefix: str = "AI_Biome_GC",
 ) -> bpy.types.Material:
-    """Create a matte weathered wood/bark material for fallen twigs and woodland branches."""
+    """Create a matte weathered wood/bark material for fallen twigs and dry driftwood/branches."""
     is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
     pbr = downloaded_pbr or {}
-    _ = terrain_mat_spec
+    weathering = get_biome_weathering_profile(groundcover_style, terrain_mat_spec)
     return _make_prop_shader(
         name=f"{prefix}_TwigWood",
         color=(0.11, 0.08, 0.055),
-        accent_color=(0.06, 0.09, 0.04),
+        accent_color=weathering["bark_base_color"],
         roughness=0.86,
         mode="BARK",
         is_stylized=is_stylized,
@@ -1418,6 +1544,8 @@ def build_twig_material(
         pbr_maps=pbr.get("bark") if not is_stylized else None,
         roughness_range=(0.76, 0.94),
         specular_ior=0.22,
+        weathering_color=weathering["bark_base_color"],
+        weathering_strength=weathering["bark_base_strength"] * 0.6,
     )
 
 
@@ -1425,25 +1553,21 @@ def build_dry_stone_material(
     terrain_mat_spec: TerrainMaterialSpec,
     style_mode: str = "PHOTOREAL",
     downloaded_pbr: dict[str, dict[str, Path]] | None = None,
+    groundcover_style: str = "FOREST_MOSS_FERNS",
     prefix: str = "AI_Biome_GC",
 ) -> bpy.types.Material:
-    """Create a matte dry woodland stone material for trunk-collar stones and dry ground pebbles."""
+    """Create a matte biome-matched dry stone material (mossy in forests, frosted in snow, clean rock in desert/volcanic)."""
     is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
     pbr = downloaded_pbr or {}
-    low_c = terrain_mat_spec.lowland_color
-    moss_acc = (
-        max(0.025, min(0.22, low_c[0] * 0.85 + 0.02)),
-        max(0.05, min(0.28, low_c[1] * 1.2 + 0.04)),
-        max(0.015, min(0.14, low_c[2] * 0.75 + 0.01)),
-    )
+    weathering = get_biome_weathering_profile(groundcover_style, terrain_mat_spec)
     return _make_prop_shader(
         name=f"{prefix}_DryWoodlandStone",
         color=terrain_mat_spec.cliff_color,
-        accent_color=moss_acc,
+        accent_color=weathering["stone_top_color"],
         roughness=0.86,
         mode="ROCK",
         is_stylized=is_stylized,
-        top_accent=True,
+        top_accent=bool(weathering["stone_top_accent"]),
         pbr_maps=pbr.get("cliff") if not is_stylized else None,
         roughness_range=(0.76, 0.95),
         specular_ior=0.24,
@@ -1679,6 +1803,7 @@ def build_distant_horizon_material(
     atmosphere: AtmosphereSpec | None = None,
     prop_layers: list[PropLayerSpec] | None = None,
     style_mode: str = "PHOTOREAL",
+    height_scale: float = 30.0,
     name: str = "AI_Biome_Distant_Horizon_Mat",
 ) -> bpy.types.Material:
     """Lightweight forested mountain-range shader with canopy mottling and ShaderNodeCameraData aerial perspective."""
@@ -1783,13 +1908,16 @@ def build_distant_horizon_material(
     links.new(get_socket(slope_base.outputs, "Result", socket_type="RGBA"), get_socket(rock_mix.inputs, "A", socket_type="RGBA"))
     get_socket(rock_mix.inputs, "B", socket_type="RGBA").default_value = rgba(terrain_mat_spec.cliff_color)
 
-    # Subtle high-elevation crest tint
+    # Elevation-scaled crest tint (adapts dynamically to low-relief plains vs tall alpine mountains!)
+    hs = max(8.0, float(height_scale))
+    crest_lo = hs * max(0.95, terrain_mat_spec.peak_height_ratio * 1.85)
+    crest_hi = max(crest_lo + hs * 2.2, hs * 4.8)
     crest_map = nodes.new("ShaderNodeMapRange")
     crest_map.location = (-480, 120)
     crest_map.clamp = True
     crest_map.interpolation_type = "SMOOTHSTEP"
-    crest_map.inputs["From Min"].default_value = 45.0
-    crest_map.inputs["From Max"].default_value = 165.0
+    crest_map.inputs["From Min"].default_value = crest_lo
+    crest_map.inputs["From Max"].default_value = crest_hi
     crest_map.inputs["To Min"].default_value = 0.0
     crest_map.inputs["To Max"].default_value = 0.45
     links.new(sep_p.outputs["Z"], crest_map.inputs["Value"])

@@ -110,6 +110,7 @@ def build_biome_in_scene(
         atmosphere=spec.atmosphere,
         assets=spec.assets,
         downloaded_pbr=bundle.pbr,
+        groundcover_style=spec.groundcover_style,
         name="AI_Biome_Terrain_Mat",
     )
     terrain_obj = create_terrain_object(
@@ -121,13 +122,14 @@ def build_biome_in_scene(
         name=TERRAIN_OBJECT_NAME,
     )
 
-    # 1b. Seamless Distant Horizon Vista Skirt (7x-9x hero tile layered mountain backdrop with aerial perspective!)
+    # 1b. Seamless Distant Horizon Vista Skirt (7x-9x hero tile layered backdrop with aerial perspective!)
     horizon_mat = build_distant_horizon_material(
         spec.material,
         terrain_size=spec.terrain.size,
         atmosphere=spec.atmosphere,
         prop_layers=spec.props,
         style_mode=active_style,
+        height_scale=spec.terrain.height_scale,
         name="AI_Biome_Distant_Horizon_Mat",
     )
     create_distant_horizon_object(
@@ -238,6 +240,7 @@ def apply_atmosphere_only(
         atmosphere=atmo,
         assets=spec.assets,
         downloaded_pbr=bundle.pbr,
+        groundcover_style=spec.groundcover_style,
         name="AI_Biome_Terrain_Mat",
     )
     build_distant_horizon_material(
@@ -246,6 +249,7 @@ def apply_atmosphere_only(
         atmosphere=atmo,
         prop_layers=spec.props,
         style_mode=active_style,
+        height_scale=spec.terrain.height_scale,
         name="AI_Biome_Distant_Horizon_Mat",
     )
 

@@ -1413,6 +1413,8 @@ def build_prop_collection(
     performance_tier: str = "BALANCED",
     downloaded_pbr: dict[str, dict[str, Path]] | None = None,
     downloaded_models: dict[str, tuple[str, Path]] | None = None,
+    groundcover_style: str = "FOREST_MOSS_FERNS",
+    terrain_mat_spec: TerrainMaterialSpec | None = None,
     prefix: str = "AI_Biome",
 ) -> bpy.types.Collection:
     """Populate prop collection using real Poly Haven 3D scans when available, or hero procedural props."""
@@ -1444,6 +1446,8 @@ def build_prop_collection(
         prefix=prefix,
         style_mode=style_mode,
         downloaded_pbr=downloaded_pbr,
+        groundcover_style=groundcover_style,
+        terrain_mat_spec=terrain_mat_spec,
     )
 
     # Hybrid Space Colonization + Geometry Nodes tree generator for all tree archetypes!
@@ -1515,12 +1519,14 @@ def _build_aux_ecology_collections(
         terrain_mat_spec,
         style_mode=style_mode,
         downloaded_pbr=downloaded_pbr,
+        groundcover_style=style_key,
         prefix=f"{prefix}_GC",
     )
     dry_stone_mat = build_dry_stone_material(
         terrain_mat_spec,
         style_mode=style_mode,
         downloaded_pbr=downloaded_pbr,
+        groundcover_style=style_key,
         prefix=f"{prefix}_GC",
     )
     grass_mat = build_grass_material(
@@ -2846,6 +2852,8 @@ def attach_prop_layers(
             performance_tier=performance_tier,
             downloaded_pbr=downloaded_pbr,
             downloaded_models=downloaded_models,
+            groundcover_style=groundcover_style,
+            terrain_mat_spec=mat_spec,
             prefix=prefix,
         )
         layers_with_cols.append((layer, prop_col))
