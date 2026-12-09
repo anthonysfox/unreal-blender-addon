@@ -20,6 +20,7 @@ from .ai_client import (
     test_connection,
 )
 from .asset_loader import DownloadedAssetBundle, download_biome_assets
+from .atmosphere_builder import apply_camera_preset
 from .biome_assembler import (
     apply_atmosphere_only,
     apply_vision_critique,
@@ -27,9 +28,10 @@ from .biome_assembler import (
     clear_active_biome,
     randomize_active_biome_seeds,
     render_preview_for_critique,
+    sync_camera_keepout,
 )
 from .polyhaven_client import build_candidate_shortlist
-from .schema import AtmosphereSpec, BiomeSpec, VisionCritiqueSpec, get_builtin_preset
+from .schema import AtmosphereSpec, BiomeSpec, CameraPresetSpec, VisionCritiqueSpec, get_builtin_preset
 
 
 def _get_addon_prefs(context: bpy.types.Context):
@@ -545,8 +547,52 @@ class AIBIOME_OT_view_camera(bpy.types.Operator):
             self.report({"WARNING"}, "AI_Biome_Camera not found.")
             return {"CANCELLED"}
         context.scene.camera = cam
+        sync_camera_keepout(context.scene, tuple(cam.location))
         if context.space_data and context.space_data.type == "VIEW_3D":
             context.space_data.region_3d.view_perspective = "CAMERA"
+        return {"FINISHED"}
+
+
+class AIBIOME_OT_cycle_camera(bpy.types.Operator):
+    """Cycle through the top 3 scored camera compositions and sync the GN keepout bubble"""
+
+    bl_idname = "aibiome.cycle_camera"
+    bl_label = "Cycle Camera"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        props = context.scene.ai_biome
+        cam = bpy.data.objects.get("AI_Biome_Camera")
+        if cam is None or cam.type != "CAMERA":
+            self.report({"WARNING"}, "AI_Biome_Camera not found. Generate or apply a biome first.")
+            return {"CANCELLED"}
+
+        raw = getattr(props, "camera_presets_json", "") or ""
+        presets: list[CameraPresetSpec] = []
+        if raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    presets = [CameraPresetSpec.from_dict(item) for item in parsed if isinstance(item, dict)]
+            except Exception:
+                presets = []
+
+        if not presets:
+            self.report({"WARNING"}, "No scored camera presets saved yet. Re-generate or apply a biome.")
+            return {"CANCELLED"}
+
+        next_idx = (int(getattr(props, "active_camera_index", 0)) + 1) % len(presets)
+        preset = presets[next_idx]
+        apply_camera_preset(context.scene, cam, preset)
+        props.active_camera_index = next_idx
+        sync_camera_keepout(context.scene, tuple(cam.location))
+
+        if context.space_data and context.space_data.type == "VIEW_3D":
+            context.space_data.region_3d.view_perspective = "CAMERA"
+
+        msg = f"Shot {next_idx + 1}/{len(presets)}: {preset.label}"
+        props.status_message = msg
+        self.report({"INFO"}, msg)
         return {"FINISHED"}
 
 
@@ -708,6 +754,7 @@ OPERATOR_CLASSES = (
     AIBIOME_OT_shuffle_seed,
     AIBIOME_OT_toggle_helper,
     AIBIOME_OT_view_camera,
+    AIBIOME_OT_cycle_camera,
     AIBIOME_OT_clear,
     AIBIOME_OT_test_connection,
     AIBIOME_OT_export_json,

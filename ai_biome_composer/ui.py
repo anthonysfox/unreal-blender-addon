@@ -175,6 +175,17 @@ class AIBiomeSceneProperties(bpy.types.PropertyGroup):
         name="Last Spec JSON",
         default="",
     )
+    camera_presets_json: bpy.props.StringProperty(
+        name="Scored Camera Presets JSON",
+        description="Serialized Top-3 scored camera compositions for Cycle Camera",
+        default="",
+    )
+    active_camera_index: bpy.props.IntProperty(
+        name="Active Camera Preset Index",
+        default=0,
+        min=0,
+        max=10,
+    )
 
 
 class AIBIOME_PT_main_panel(bpy.types.Panel):
@@ -283,6 +294,7 @@ class AIBIOME_PT_main_panel(bpy.types.Panel):
             ctrl_row = info_box.row(align=True)
             ctrl_row.operator("aibiome.shuffle_seed", text="New Seed", icon="FILE_REFRESH")
             ctrl_row.operator("aibiome.view_camera", text="Camera", icon="CAMERA_DATA")
+            ctrl_row.operator("aibiome.cycle_camera", text="Cycle Camera", icon="LOOP_FORWARDS")
 
             tog_row = info_box.row(align=True)
             fog_op = tog_row.operator("aibiome.toggle_helper", text="Fog", icon="VOLUME_DATA")
