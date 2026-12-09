@@ -23,7 +23,12 @@ class PolyHavenError(RuntimeError):
 
 
 def get_cache_root() -> Path:
-    """Return persistent local cache directory (uses Blender extension user path when inside Blender)."""
+    """Return persistent local cache directory (respects AI_BIOME_CACHE_DIR env var, Blender extension path, or temp fallback)."""
+    env_dir = (os.environ.get("AI_BIOME_CACHE_DIR") or "").strip()
+    if env_dir:
+        p = Path(env_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
     try:
         import bpy
 
@@ -31,9 +36,16 @@ def get_cache_root() -> Path:
             return Path(bpy.utils.extension_path_user(__package__, path="cache", create=True))
     except Exception:
         pass
-    fallback = Path.home() / ".ai_biome_composer_cache"
-    fallback.mkdir(parents=True, exist_ok=True)
-    return fallback
+    try:
+        fallback = Path.home() / ".ai_biome_composer_cache"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+    except OSError:
+        import tempfile
+
+        tmp = Path(tempfile.gettempdir()) / "ai_biome_composer_cache"
+        tmp.mkdir(parents=True, exist_ok=True)
+        return tmp
 
 
 def _http_get_json(url: str, timeout_sec: float = 20.0) -> Any:
