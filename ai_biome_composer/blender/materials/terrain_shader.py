@@ -126,11 +126,12 @@ def build_terrain_material(
             x_base=-680,
             y_base=2480,
             tint_strength=0.20,
+            dual_scale=True,
         )
 
     strata_map = nodes.new("ShaderNodeMapping")
     strata_map.location = (-1680, -1080)
-    strata_map.inputs["Scale"].default_value = (0.16, 0.16, 0.62)
+    strata_map.inputs["Scale"].default_value = (0.14, 0.14, 0.65)
     links.new(geom.outputs["Position"], strata_map.inputs["Vector"])
 
     strata_noise = nodes.new("ShaderNodeTexNoise")
@@ -204,7 +205,24 @@ def build_terrain_material(
     links.new(sep_norm.outputs["Z"], cliff_mask.inputs["Value"])
 
     if cliff_pbr_col is not None:
-        cliff_col_sock = cliff_pbr_col
+        # Modulate real Poly Haven cliff PBR by horizontal RIDGED_MULTIFRACTAL rock strata (0.62..1.25)
+        cliff_strata_range = nodes.new("ShaderNodeMapRange")
+        cliff_strata_range.location = (-440, 460)
+        cliff_strata_range.clamp = True
+        cliff_strata_range.inputs["From Min"].default_value = 0.0
+        cliff_strata_range.inputs["From Max"].default_value = 1.0
+        cliff_strata_range.inputs["To Min"].default_value = 0.62
+        cliff_strata_range.inputs["To Max"].default_value = 1.25
+        links.new(strata_noise.outputs["Fac"], cliff_strata_range.inputs["Value"])
+
+        cliff_strata_mul = nodes.new("ShaderNodeMix")
+        cliff_strata_mul.data_type = "RGBA"
+        cliff_strata_mul.blend_type = "MULTIPLY"
+        cliff_strata_mul.location = (-200, 440)
+        get_socket(cliff_strata_mul.inputs, "Factor", socket_type="VALUE").default_value = 0.72
+        links.new(cliff_pbr_col, get_socket(cliff_strata_mul.inputs, "A", socket_type="RGBA"))
+        links.new(cliff_strata_range.outputs["Result"], get_socket(cliff_strata_mul.inputs, "B", socket_type="RGBA"))
+        cliff_col_sock = get_socket(cliff_strata_mul.outputs, "Result", socket_type="RGBA")
     else:
         strata_tint = nodes.new("ShaderNodeMix")
         strata_tint.data_type = "RGBA"
@@ -465,8 +483,19 @@ def build_terrain_material(
             low_pbr_bump if low_pbr_bump is not None else med_noise.outputs["Fac"],
             get_socket(bump_gc.inputs, "A", socket_type="VALUE"),
         )
+        if cliff_pbr_bump is not None:
+            cliff_bump_strata = nodes.new("ShaderNodeMix")
+            cliff_bump_strata.data_type = "FLOAT"
+            cliff_bump_strata.location = (480, -960)
+            get_socket(cliff_bump_strata.inputs, "Factor", socket_type="VALUE").default_value = 0.44
+            links.new(cliff_pbr_bump, get_socket(cliff_bump_strata.inputs, "A", socket_type="VALUE"))
+            links.new(strata_noise.outputs["Fac"], get_socket(cliff_bump_strata.inputs, "B", socket_type="VALUE"))
+            cliff_bump_sock = get_socket(cliff_bump_strata.outputs, "Result", socket_type="VALUE")
+        else:
+            cliff_bump_sock = strata_noise.outputs["Fac"]
+
         links.new(
-            cliff_pbr_bump if cliff_pbr_bump is not None else strata_noise.outputs["Fac"],
+            cliff_bump_sock,
             get_socket(bump_gc.inputs, "B", socket_type="VALUE"),
         )
 
@@ -534,6 +563,7 @@ def build_distant_horizon_material(
     prop_layers: list[PropLayerSpec] | None = None,
     style_mode: str = "PHOTOREAL",
     height_scale: float = 30.0,
+    landform_type: str = "VALLEY_RIVER",
     name: str = "AI_Biome_Distant_Horizon_Mat",
 ) -> bpy.types.Material:
     """Lightweight forested mountain-range shader with canopy mottling and ShaderNodeCameraData aerial perspective."""
@@ -620,7 +650,7 @@ def build_distant_horizon_material(
         get_socket(slope_base.inputs, "A", socket_type="RGBA").default_value = rgba(terrain_mat_spec.lowland_color)
         get_socket(slope_base.inputs, "B", socket_type="RGBA").default_value = rgba(terrain_mat_spec.midland_color)
 
-    # Steep exposed cliff rock mask from Normal.Z
+    # Steep exposed cliff rock mask from Normal.Z + horizontal sedimentary strata modulation
     cliff_mask = nodes.new("ShaderNodeMapRange")
     cliff_mask.location = (-480, 320)
     cliff_mask.clamp = True
@@ -631,17 +661,52 @@ def build_distant_horizon_material(
     cliff_mask.inputs["To Max"].default_value = 0.0
     links.new(sep_n.outputs["Z"], cliff_mask.inputs["Value"])
 
+    horizon_strata_map = nodes.new("ShaderNodeMapping")
+    horizon_strata_map.location = (-840, 520)
+    horizon_strata_map.inputs["Scale"].default_value = (0.045, 0.045, 0.24)
+    links.new(geom.outputs["Position"], horizon_strata_map.inputs["Vector"])
+
+    horizon_strata = nodes.new("ShaderNodeTexNoise")
+    horizon_strata.location = (-640, 520)
+    set_enum_safe(horizon_strata, "noise_type", ("RIDGED_MULTIFRACTAL", "FBM"))
+    if hasattr(horizon_strata, "normalize"):
+        horizon_strata.normalize = True
+    horizon_strata.inputs["Detail"].default_value = 7.0
+    horizon_strata.inputs["Roughness"].default_value = 0.62
+    links.new(horizon_strata_map.outputs["Vector"], horizon_strata.inputs["Vector"])
+
+    horizon_cliff_tint = nodes.new("ShaderNodeMix")
+    horizon_cliff_tint.data_type = "RGBA"
+    horizon_cliff_tint.location = (-220, 440)
+    links.new(horizon_strata.outputs["Fac"], get_socket(horizon_cliff_tint.inputs, "Factor", socket_type="VALUE"))
+    get_socket(horizon_cliff_tint.inputs, "A", socket_type="RGBA").default_value = rgba(
+        tuple(max(0.01, c * 0.64) for c in terrain_mat_spec.cliff_color)
+    )
+    get_socket(horizon_cliff_tint.inputs, "B", socket_type="RGBA").default_value = rgba(
+        tuple(min(1.0, c * 1.24) for c in terrain_mat_spec.cliff_color)
+    )
+
     rock_mix = nodes.new("ShaderNodeMix")
     rock_mix.data_type = "RGBA"
     rock_mix.location = (40, 120)
     links.new(cliff_mask.outputs["Result"], get_socket(rock_mix.inputs, "Factor", socket_type="VALUE"))
     links.new(get_socket(slope_base.outputs, "Result", socket_type="RGBA"), get_socket(rock_mix.inputs, "A", socket_type="RGBA"))
-    get_socket(rock_mix.inputs, "B", socket_type="RGBA").default_value = rgba(terrain_mat_spec.cliff_color)
+    links.new(get_socket(horizon_cliff_tint.outputs, "Result", socket_type="RGBA"), get_socket(rock_mix.inputs, "B", socket_type="RGBA"))
 
-    # Elevation-scaled crest tint (adapts dynamically to low-relief plains vs tall alpine mountains!)
+    # Dynamic horizon peak height estimate matching create_distant_horizon_node_group() landform amplitude
     hs = max(8.0, float(height_scale))
-    crest_lo = hs * max(0.95, terrain_mat_spec.peak_height_ratio * 1.85)
-    crest_hi = max(crest_lo + hs * 2.2, hs * 4.8)
+    lf = (landform_type or "VALLEY_RIVER").strip().upper()
+    if lf in {"VALLEY_RIVER", "BASIN_POND", "RIDGE_PEAKS", "CRATER_CALDERA"}:
+        est_peak_z = hs * 0.50 + max(48.0, hs * 4.6) + max(24.0, hs * 2.1)
+    elif lf == "CANYON_PLATEAU":
+        est_peak_z = hs * 0.55 + max(42.0, hs * 2.8) + max(18.0, hs * 1.35)
+    elif lf == "COAST_ISLAND":
+        est_peak_z = max(14.0, hs * 0.98)
+    else:
+        est_peak_z = hs * 0.34 + max(18.0, hs * 1.45) + max(10.0, hs * 0.85)
+
+    crest_lo = max(hs * 0.80, est_peak_z * max(0.45, terrain_mat_spec.peak_height_ratio * 0.68))
+    crest_hi = max(crest_lo + hs * 0.75, est_peak_z * 0.96)
     crest_map = nodes.new("ShaderNodeMapRange")
     crest_map.location = (-480, 120)
     crest_map.clamp = True
@@ -659,7 +724,7 @@ def build_distant_horizon_material(
     links.new(get_socket(rock_mix.outputs, "Result", socket_type="RGBA"), get_socket(crest_mix.inputs, "A", socket_type="RGBA"))
     get_socket(crest_mix.inputs, "B", socket_type="RGBA").default_value = rgba(terrain_mat_spec.peak_color)
 
-    # Distance-driven Aerial Perspective via ShaderNodeCameraData -> View Z Depth (0.6*size .. 4.5*size)
+    # Distance-driven Aerial Perspective via ShaderNodeCameraData -> View Z Depth (1.15*size .. 6.0*size)
     cam_data = nodes.new("ShaderNodeCameraData")
     cam_data.location = (-220, -440)
 
@@ -667,10 +732,10 @@ def build_distant_horizon_material(
     aerial_map.location = (40, -440)
     aerial_map.clamp = True
     aerial_map.interpolation_type = "SMOOTHSTEP"
-    aerial_map.inputs["From Min"].default_value = max(60.0, float(terrain_size) * 0.6)
-    aerial_map.inputs["From Max"].default_value = max(350.0, float(terrain_size) * 4.5)
+    aerial_map.inputs["From Min"].default_value = max(140.0, float(terrain_size) * 1.15)
+    aerial_map.inputs["From Max"].default_value = max(600.0, float(terrain_size) * 6.0)
     aerial_map.inputs["To Min"].default_value = 0.0
-    aerial_map.inputs["To Max"].default_value = 0.84 if not is_stylized else 0.72
+    aerial_map.inputs["To Max"].default_value = 0.68 if not is_stylized else 0.58
     links.new(cam_data.outputs["View Z Depth"], aerial_map.inputs["Value"])
 
     # Atmospheric horizon haze color derived from fog_color + sky_tint
@@ -686,23 +751,40 @@ def build_distant_horizon_material(
     get_socket(aerial_mix.inputs, "B", socket_type="RGBA").default_value = rgba(haze_col)
     links.new(get_socket(aerial_mix.outputs, "Result", socket_type="RGBA"), bsdf.inputs["Base Color"])
 
-    # Gentle atmospheric emission lift on farthest mountain ridges so they dissolve softly into the horizon sky
+    # Subtle atmospheric emission lift (0.04) on farthest mountain ridges — preserves dark rock shadows in midground!
     if "Emission Color" in bsdf.inputs and "Emission Strength" in bsdf.inputs:
         bsdf.inputs["Emission Color"].default_value = rgba(haze_col)
         em_scale = nodes.new("ShaderNodeMath")
         em_scale.operation = "MULTIPLY"
         em_scale.location = (620, -240)
-        em_scale.inputs[1].default_value = 0.12
+        em_scale.inputs[1].default_value = 0.04
         links.new(aerial_map.outputs["Result"], em_scale.inputs[0])
         links.new(em_scale.outputs["Value"], bsdf.inputs["Emission Strength"])
 
-    # Crisp macro canopy & geological ridge bump for raking distant sunlight
-    bump = nodes.new("ShaderNodeBump")
-    bump.location = (620, -480)
-    bump.inputs["Strength"].default_value = 0.55 if not is_stylized else 0.25
-    bump.inputs["Distance"].default_value = 1.6
-    links.new(mottle_fine.outputs["Fac"], bump.inputs["Height"])
-    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    # Fine canopy/talus bump chained into RIDGED_MULTIFRACTAL macro ridge bump so distant landforms catch raking shadows
+    ridge_bump_noise = nodes.new("ShaderNodeTexNoise")
+    ridge_bump_noise.location = (-520, -560)
+    set_enum_safe(ridge_bump_noise, "noise_type", ("RIDGED_MULTIFRACTAL", "FBM"))
+    if hasattr(ridge_bump_noise, "normalize"):
+        ridge_bump_noise.normalize = True
+    ridge_bump_noise.inputs["Scale"].default_value = 0.035
+    ridge_bump_noise.inputs["Detail"].default_value = 8.0
+    ridge_bump_noise.inputs["Roughness"].default_value = 0.62
+    links.new(geom.outputs["Position"], ridge_bump_noise.inputs["Vector"])
+
+    fine_bump = nodes.new("ShaderNodeBump")
+    fine_bump.location = (420, -480)
+    fine_bump.inputs["Strength"].default_value = 0.42 if not is_stylized else 0.20
+    fine_bump.inputs["Distance"].default_value = 1.4
+    links.new(mottle_fine.outputs["Fac"], fine_bump.inputs["Height"])
+
+    macro_ridge_bump = nodes.new("ShaderNodeBump")
+    macro_ridge_bump.location = (660, -480)
+    macro_ridge_bump.inputs["Strength"].default_value = 0.65 if not is_stylized else 0.28
+    macro_ridge_bump.inputs["Distance"].default_value = 3.2
+    links.new(ridge_bump_noise.outputs["Fac"], macro_ridge_bump.inputs["Height"])
+    links.new(fine_bump.outputs["Normal"], macro_ridge_bump.inputs["Normal"])
+    links.new(macro_ridge_bump.outputs["Normal"], bsdf.inputs["Normal"])
     return mat
 
 def build_surface_plane_material(

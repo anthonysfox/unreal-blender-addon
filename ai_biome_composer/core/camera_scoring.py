@@ -86,6 +86,21 @@ def score_camera_candidate(
     if close_top_hits >= 3:
         score -= 26.0
 
+    # Penalize views staring dead-on into a close perpendicular wall (< 28m across >= 4 mid-horizon rays)
+    close_mid_wall_hits = sum(1 for s in samples if s.row == 1 and s.hit and s.distance < 28.0)
+    if close_mid_wall_hits >= 4:
+        score -= 34.0
+
+    # Penalize featureless distant flat foregrounds (>60% bare flat ground in row 2 with zero nearby <18m foreground anchors)
+    row2_hits = [s for s in samples if s.row == 2 and s.hit]
+    if row2_hits:
+        row2_bare_terrain = sum(1 for s in row2_hits if s.hit_name == "AI_Biome_Terrain")
+        row2_zs = [s.hit_z for s in row2_hits]
+        row2_flat = (max(row2_zs) - min(row2_zs)) < 1.6
+        no_nearby_fg = all(s.distance > 18.0 for s in row2_hits)
+        if (row2_bare_terrain / float(len(row2_hits))) > 0.60 and row2_flat and no_nearby_fg:
+            score -= 22.0
+
     # 4. Sky balance: reward healthy 18%-40% sky-hit ratio (primarily in top row)
     sky_hits = sum(1 for s in samples if not s.hit)
     sky_ratio = sky_hits / total

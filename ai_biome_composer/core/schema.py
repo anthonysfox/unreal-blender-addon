@@ -340,7 +340,7 @@ class PolyHavenAssetsSpec:
     hdri_id: str = ""
     hdri_rotation_deg: float = 0.0
     hdri_strength: float = 1.0
-    ground_tile_meters: float = 3.5
+    ground_tile_meters: float = 6.5
     cliff_tile_meters: float = 10.0
 
     @classmethod
@@ -363,7 +363,7 @@ class PolyHavenAssetsSpec:
             hdri_id=str(d.get("hdri_id") or "").strip()[:64],
             hdri_rotation_deg=_clamp(d.get("hdri_rotation_deg"), 0.0, 360.0, 0.0),
             hdri_strength=_clamp(d.get("hdri_strength"), 0.1, 4.0, 1.0),
-            ground_tile_meters=_clamp(d.get("ground_tile_meters"), 1.5, 40.0, 3.5),
+            ground_tile_meters=_clamp(d.get("ground_tile_meters"), 1.5, 40.0, 6.5),
             cliff_tile_meters=_clamp(d.get("cliff_tile_meters"), 2.0, 60.0, 10.0),
         )
 

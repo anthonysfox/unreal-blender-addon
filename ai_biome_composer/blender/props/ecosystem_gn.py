@@ -1152,7 +1152,11 @@ def create_ecosystem_node_group(
         w_clear = None if is_shore_rule else (layer.min_water_clearance if layer.min_water_clearance > 0.0 else None)
         eff_min_dist = compute_layer_effective_spacing(layer, measured_r)
         eff_max_slope = layer.max_slope_deg
-        eff_density = max(layer.density, 0.0015) if layer.scatter_order == 1 else layer.density
+        base_dens = max(layer.density, 0.0015) if layer.scatter_order == 1 else layer.density
+        # Organic 3D noise clumping for geological outcrops, scrub shrubs & crystals (replaces uniform pepper-speck crumbs!)
+        use_outcrop_clump = layer.archetype in {"BOULDER", "ROCK_SPIRE", "SHRUB", "ICE_CRYSTAL"} and rule != "NEAR_PRIMARY"
+        outcrop_clump_scale = (0.065 + 0.01 * ((seed_step // 53) % 4)) if use_outcrop_clump else None
+        eff_density = min(0.35, base_dens * 1.75) if use_outcrop_clump else base_dens
         # Support UNDER_CANOPY cleanly on both order-2 and order-3 mid-story shrubs (falling back to moisture if no canopies exist)
         use_moisture_fallback = (rule == "MOIST_HOLLOWS") or (rule == "UNDER_CANOPY" and canopy_ref is None)
 
@@ -1180,6 +1184,11 @@ def create_ecosystem_node_group(
             attract_max_dist=max(3.8, footprint_clearance * 2.6),
             moisture_or_canopy_affinity=canopy_ref if rule == "UNDER_CANOPY" else None,
             moisture_only=use_moisture_fallback,
+            clump_noise_scale=outcrop_clump_scale,
+            clump_from_min=0.38,
+            clump_from_max=0.62,
+            clump_to_min=0.04,
+            clump_offset=(seed_step * 3.1, -seed_step * 2.3, seed_step * 1.3),
             apply_camera_keepout=(layer.scatter_order in {1, 2, 3}),
         )
         all_instances.append(inst_out)

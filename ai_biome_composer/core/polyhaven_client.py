@@ -165,6 +165,12 @@ def search_catalog(
             if any(tok in c for c in cats):
                 score += 1.2
 
+        if "pure skies" in req_set:
+            if any("pure skies" in c for c in cats):
+                score += 6.0
+            elif any("skies" in c for c in cats):
+                score += 3.0
+
         # Slight popularity tiebreaker (download_count)
         downloads = float(meta.get("download_count") or 0)
         score += min(1.5, downloads / 150000.0)
@@ -203,13 +209,21 @@ def build_candidate_shortlist(prompt: str, cache_root: Path | None = None) -> di
         for w in ("overcast", "storm", "rain", "gloomy", "thunder", "blizzard", "dense fog", "heavy fog")
     )
     wants_twilight = any(w in prompt_l for w in ("sunset", "dusk", "twilight", "golden hour", "sundown", "sunrise", "dawn"))
+    wants_vegetation = bool(
+        re.search(
+            r"\b(forest|forests|woods|woodland|jungle|rainforest|meadow|meadows|tree|trees|pine|pines|oak|oaks|maple|maples|birch|redwood|grove|taiga|swamp|bayou|park)\b",
+            prompt_l,
+        )
+    )
+    wants_urban = bool(re.search(r"\b(city|urban|street|town|village)\b", prompt_l))
 
+    # Prioritize clean pure-sky domes across all biomes so HDRI ground clutter never fights 3D horizon geometry
     if wants_night:
-        hdri_query = f"{prompt} night sky stars moon outdoor"
-        hdri_exclude = ("indoor", "studio", "midday", "noon")
+        hdri_query = f"{prompt} pure skies skies night sky stars moon outdoor"
+        base_hdri_exclude: tuple[str, ...] = ("indoor", "studio", "midday", "noon")
     elif wants_overcast:
-        hdri_query = f"{prompt} sky outdoor nature overcast cloudy"
-        hdri_exclude = ("indoor", "studio")
+        hdri_query = f"{prompt} pure skies skies sky outdoor overcast cloudy"
+        base_hdri_exclude = ("indoor", "studio")
     else:
         # Strip mist/fog/cloud words from HDRI query so clear/sunlit/twilight skies win over overcast domes
         cleaned_hdri_prompt = re.sub(
@@ -217,9 +231,21 @@ def build_candidate_shortlist(prompt: str, cache_root: Path | None = None) -> di
             " ",
             prompt_l,
         )
-        mood_terms = "sky outdoor sunrise sunset twilight" if wants_twilight else "sky outdoor clear sunlit"
+        mood_terms = (
+            "pure skies skies sky outdoor sunrise sunset twilight"
+            if wants_twilight
+            else "pure skies skies sky outdoor clear sunlit"
+        )
         hdri_query = f"{cleaned_hdri_prompt} {mood_terms}"
-        hdri_exclude = ("indoor", "studio", "overcast", "cloudy", "fog", "mist")
+        base_hdri_exclude = ("indoor", "studio", "overcast", "cloudy", "fog", "mist")
+
+    extra_hdri_exclude: list[str] = []
+    if not wants_urban:
+        extra_hdri_exclude.extend(("urban", "city"))
+    if not wants_vegetation:
+        extra_hdri_exclude.extend(("forest", "trees", "woods", "meadow", "park"))
+    hdri_exclude = base_hdri_exclude + tuple(extra_hdri_exclude)
+    fallback_hdri_exclude = ("indoor", "studio") + tuple(extra_hdri_exclude)
 
     # Rely on the user prompt's own tokens + broad neutral category terms with strict outdoor filtering
     outdoor_tex_exclude = ("indoor", "interior", "studio", "fabric", "carpet", "wallpaper", "metal", "wood planks", "tiles", "ceramic", "kitchen")
@@ -256,10 +282,10 @@ def build_candidate_shortlist(prompt: str, cache_root: Path | None = None) -> di
         "hdris": search_catalog(
             hdri_cat,
             hdri_query,
-            required_categories=("outdoor", "skies", "nature", "sunrise-sunset", "morning-afternoon", "midday", "night"),
+            required_categories=("pure skies", "skies", "outdoor", "nature", "sunrise-sunset", "morning-afternoon", "midday", "night"),
             exclude_categories=hdri_exclude,
             limit=12,
-        ) or search_catalog(hdri_cat, f"{prompt} outdoor sky nature clear", exclude_categories=("indoor", "studio"), limit=12),
+        ) or search_catalog(hdri_cat, f"{prompt} pure skies skies outdoor sky clear", exclude_categories=fallback_hdri_exclude, limit=12),
         "models": search_catalog(
             model_cat,
             f"{prompt} nature rock stone outdoor",

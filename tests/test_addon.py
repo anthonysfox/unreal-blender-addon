@@ -1080,7 +1080,7 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
         mat_src = (PKG_DIR / "blender/materials/terrain_shader.py").read_text(encoding="utf-8")
         self.assertIn("bed_dark = tuple(", mat_src)
         self.assertIn("if spec.peak_roughness < 0.65:", mat_src)
-        self.assertIn("crest_lo = hs * max(0.95, terrain_mat_spec.peak_height_ratio * 1.85)", mat_src)
+        self.assertIn("crest_lo = max(hs * 0.80, est_peak_z * max(0.45, terrain_mat_spec.peak_height_ratio * 0.68))", mat_src)
 
         # 2. Dry-biome 3D rock routing, NONE rubble gating, and landform-matched horizon inner seam
         prop_src = (PKG_DIR / "blender/props/ecosystem_gn.py").read_text(encoding="utf-8")
@@ -1252,6 +1252,174 @@ class TestPolyHavenAndBotanical(unittest.TestCase):
 
         formatted = ai_client._format_candidates_for_prompt({"cliff_textures": hits})
         self.assertIn("red_sandstone_rock [rock,cliff,terrain | sandstone/red/canyon/desert/layered]", formatted)
+
+    def test_canyon_plateau_3scale_antitiling_strata_hdri_and_corridor_camera(self):
+        # 1. _sanitize_selected_asset_ids() preserves empty "" bark_texture_id and ruin_texture_id on treeless/ruinless biomes
+        dry_canyon_spec = schema.BiomeSpec.from_dict(
+            {
+                "biome_name": "Red Rock Canyon Plateau",
+                "terrain": {"landform_type": "CANYON_PLATEAU", "size": 190.0, "height_scale": 34.0},
+                "atmosphere": {"water_type": "NONE", "water_level_ratio": 0.0},
+                "assets": {
+                    "lowland_texture_id": "desert_sand_01",
+                    "cliff_texture_id": "sandstone_cliff_01",
+                    "bark_texture_id": "",
+                    "ruin_texture_id": "",
+                    "hdri_id": "pure_sky_clear_01",
+                },
+                "props": [{"archetype": "BOULDER", "scatter_order": 1}],
+            }
+        )
+        fake_shortlist = {
+            "ground_textures": [{"id": "desert_sand_01"}],
+            "cliff_textures": [{"id": "sandstone_cliff_01"}],
+            "bark_textures": [{"id": "pine_bark_01"}],
+            "ruin_textures": [{"id": "castle_wall_01"}],
+            "hdris": [{"id": "pure_sky_clear_01"}],
+            "models": [{"id": "sandstone_boulder_01"}],
+        }
+        ai_client._sanitize_selected_asset_ids(dry_canyon_spec, fake_shortlist)
+        self.assertEqual(dry_canyon_spec.assets.bark_texture_id, "", "Empty bark_texture_id must stay empty on treeless biomes")
+        self.assertEqual(dry_canyon_spec.assets.ruin_texture_id, "", "Empty ruin_texture_id must stay empty on ruinless biomes")
+
+        # Hallucinated non-empty IDs still fall back cleanly to valid shortlist entries
+        hallucinated_spec = schema.BiomeSpec.from_dict(
+            {
+                "assets": {
+                    "bark_texture_id": "nonexistent_bark_99",
+                    "ruin_texture_id": "nonexistent_ruin_99",
+                }
+            }
+        )
+        ai_client._sanitize_selected_asset_ids(hallucinated_spec, fake_shortlist)
+        self.assertEqual(hallucinated_spec.assets.bark_texture_id, "pine_bark_01")
+        self.assertEqual(hallucinated_spec.assets.ruin_texture_id, "castle_wall_01")
+
+        # 2. build_candidate_shortlist() excludes forest/tree/woods/meadow HDRIs for canyon/desert/alpine prompts and boosts pure skies
+        fake_hdris = {
+            "pure_desert_sky": {
+                "name": "Pure Desert Sky",
+                "categories": ["outdoor", "skies", "pure skies", "midday"],
+                "tags": ["clear", "sunlit", "blue", "sky"],
+                "download_count": 30000,
+            },
+            "green_forest_hills": {
+                "name": "Green Forest Hills",
+                "categories": ["outdoor", "nature", "skies"],
+                "tags": ["forest", "trees", "woods", "hills", "sunlit"],
+                "download_count": 180000,
+            },
+            "meadow_park_sunny": {
+                "name": "Meadow Park Sunny",
+                "categories": ["outdoor", "nature", "skies"],
+                "tags": ["meadow", "park", "grass", "clear"],
+                "download_count": 150000,
+            },
+            "alpine_clear_dome": {
+                "name": "Alpine Clear Dome",
+                "categories": ["outdoor", "skies", "morning-afternoon"],
+                "tags": ["mountain", "clear", "sunlit", "sky"],
+                "download_count": 90000,
+            },
+        }
+        for non_forest_prompt in (
+            "Arid red sandstone canyon plateau at golden hour with towering terraced mesas",
+            "High alpine glacier ridge with jagged granite peaks and snowfields",
+            "Sun-baked Sahara sand dunes under clear blue sky",
+        ):
+            with mock.patch.object(
+                polyhaven_client,
+                "fetch_catalog",
+                side_effect=lambda asset_type, **kw: fake_hdris if asset_type == "hdris" else {},
+            ):
+                shortlist = polyhaven_client.build_candidate_shortlist(non_forest_prompt)
+            hdri_ids = [it["id"] for it in shortlist["hdris"]]
+            self.assertIn("pure_desert_sky", hdri_ids)
+            self.assertNotIn("green_forest_hills", hdri_ids, f"Forest HDRI leaked into: {non_forest_prompt}")
+            self.assertNotIn("meadow_park_sunny", hdri_ids, f"Meadow/park HDRI leaked into: {non_forest_prompt}")
+            self.assertEqual(hdri_ids[0], "pure_desert_sky", "Pure skies HDRI should rank #1")
+
+        # 3. 3-scale anti-tiling, active cliff strata with real PBR, dry water_type guard, and restrained horizon haze
+        pbr_src = (PKG_DIR / "blender/materials/pbr_sampling.py").read_text(encoding="utf-8")
+        terr_mat_src = (PKG_DIR / "blender/materials/terrain_shader.py").read_text(encoding="utf-8")
+        atmo_src = (PKG_DIR / "blender/atmosphere.py").read_text(encoding="utf-8")
+        terr_gn_src = (PKG_DIR / "blender/terrain.py").read_text(encoding="utf-8")
+        eco_gn_src = (PKG_DIR / "blender/props/ecosystem_gn.py").read_text(encoding="utf-8")
+
+        self.assertIn("scale_b = scale_val * 0.37", pbr_src)
+        self.assertIn("scale_c = scale_val * 0.13", pbr_src)
+        self.assertIn("0.045", pbr_src)
+        self.assertIn("0.014", pbr_src)
+
+        self.assertIn("(0.14, 0.14, 0.65)", terr_mat_src)
+        self.assertIn("cliff_strata_mul", terr_mat_src)
+        self.assertIn("cliff_bump_strata", terr_mat_src)
+        self.assertIn("0.68 if not is_stylized else 0.58", terr_mat_src)
+        self.assertIn("em_scale.inputs[1].default_value = 0.04", terr_mat_src)
+
+        self.assertIn('if w_type == "NONE"', atmo_src)
+        self.assertIn('hdri_haze_band.inputs["From Max"].default_value = 0.15', atmo_src)
+        self.assertIn('hdri_haze_band.inputs["To Min"].default_value = 0.88', atmo_src)
+        self.assertIn("GeometryNodeSampleNearestSurface", terr_gn_src)
+        self.assertIn("use_outcrop_clump", eco_gn_src)
+
+        # 4. score_camera_candidate() penalizes flat empty foregrounds and close perpendicular canyon walls
+        Ray = camera_scoring.CameraRaySample
+        corridor_samples = [
+            Ray(False, 400.0, 0.0, 0.0, 0.0, "", 0, 0),
+            Ray(False, 400.0, 0.0, 0.0, 0.0, "", 0, 1),
+            Ray(False, 400.0, 0.0, 0.0, 0.0, "", 0, 2),
+            Ray(False, 400.0, 0.0, 0.0, 0.0, "", 0, 3),
+            Ray(True, 180.0, 22.0, 140.0, 38.0, "AI_Biome_Distant_Horizon", 0, 4),
+            Ray(True, 52.0, -18.0, 40.0, 22.0, "AI_Biome_Terrain", 1, 0),
+            Ray(True, 68.0, -8.0, 56.0, 14.0, "AI_Biome_Terrain", 1, 1),
+            Ray(True, 95.0, 2.0, 64.0, 10.0, "AI_Biome_Terrain", 1, 2),
+            Ray(True, 64.0, 14.0, 52.0, 18.0, "AI_Biome_Terrain", 1, 3),
+            Ray(True, 220.0, 30.0, 170.0, 44.0, "AI_Biome_Distant_Horizon", 1, 4),
+            Ray(True, 12.0, -10.0, -12.0, 19.0, "AI_Biome_Terrain", 2, 0),
+            Ray(True, 15.0, -4.0, -8.0, 16.5, "AI_Biome_Terrain", 2, 1),
+            Ray(True, 21.0, 1.0, -2.0, 14.0, "AI_Biome_Terrain", 2, 2),
+            Ray(True, 16.0, 6.0, -7.0, 17.5, "AI_Biome_Terrain", 2, 3),
+            Ray(True, 13.0, 12.0, -11.0, 20.5, "AI_Biome_Terrain", 2, 4),
+        ]
+        wall_flat_fg_samples = [
+            Ray(False, 400.0, 0.0, 0.0, 0.0, "", 0, 0),
+            Ray(False, 400.0, 0.0, 0.0, 0.0, "", 0, 1),
+            Ray(False, 400.0, 0.0, 0.0, 0.0, "", 0, 2),
+            Ray(False, 400.0, 0.0, 0.0, 0.0, "", 0, 3),
+            Ray(True, 180.0, 22.0, 140.0, 38.0, "AI_Biome_Distant_Horizon", 0, 4),
+            # 4 of 5 mid-horizon rays hit a close perpendicular wall (< 28m)
+            Ray(True, 21.0, -14.0, 18.0, 22.0, "AI_Biome_Terrain", 1, 0),
+            Ray(True, 20.0, -6.0, 18.0, 22.0, "AI_Biome_Terrain", 1, 1),
+            Ray(True, 19.5, 0.0, 18.0, 22.0, "AI_Biome_Terrain", 1, 2),
+            Ray(True, 21.5, 8.0, 18.0, 22.0, "AI_Biome_Terrain", 1, 3),
+            Ray(True, 72.0, 24.0, 58.0, 26.0, "AI_Biome_Terrain", 1, 4),
+            # Empty distant flat foreground (> 18m on all row-2 rays, < 1.6m Z relief)
+            Ray(True, 24.0, -10.0, 4.0, 2.2, "AI_Biome_Terrain", 2, 0),
+            Ray(True, 23.0, -4.0, 4.0, 2.1, "AI_Biome_Terrain", 2, 1),
+            Ray(True, 22.0, 0.0, 4.0, 2.0, "AI_Biome_Terrain", 2, 2),
+            Ray(True, 23.5, 5.0, 4.0, 2.1, "AI_Biome_Terrain", 2, 3),
+            Ray(True, 25.0, 11.0, 4.0, 2.3, "AI_Biome_Terrain", 2, 4),
+        ]
+        corridor_score = camera_scoring.score_camera_candidate(
+            corridor_samples,
+            forward_xy=(0.0, 1.0),
+            sun_dir_xy=(1.0, 0.0),
+            terrain_size=180.0,
+            has_water=False,
+        )
+        wall_flat_score = camera_scoring.score_camera_candidate(
+            wall_flat_fg_samples,
+            forward_xy=(0.0, 1.0),
+            sun_dir_xy=(1.0, 0.0),
+            terrain_size=180.0,
+            has_water=False,
+        )
+        self.assertGreater(
+            corridor_score,
+            wall_flat_score + 45.0,
+            "Sweeping canyon corridor vista must strongly outscore flat foreground staring into a close wall",
+        )
 
     def test_vision_critique_spec_clamping(self):
         c = schema.VisionCritiqueSpec.from_dict({

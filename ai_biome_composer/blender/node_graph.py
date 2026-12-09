@@ -371,19 +371,17 @@ def clear_collection_objects(collection: Any) -> None:
             bpy.data.collections.remove(child_col)
 
     for obj in list(collection.objects):
-        collection.objects.unlink(obj)
-        if obj.users == 0:
-            data = obj.data
-            bpy.data.objects.remove(obj)
-            if data is not None and data.users == 0:
-                if isinstance(data, bpy.types.Mesh):
-                    bpy.data.meshes.remove(data)
-                elif isinstance(data, bpy.types.Curve):
-                    bpy.data.curves.remove(data)
-                elif isinstance(data, bpy.types.Camera):
-                    bpy.data.cameras.remove(data)
-                elif isinstance(data, bpy.types.Light):
-                    bpy.data.lights.remove(data)
+        data = obj.data
+        bpy.data.objects.remove(obj, do_unlink=True)
+        if data is not None and data.users == 0:
+            if isinstance(data, bpy.types.Mesh):
+                bpy.data.meshes.remove(data)
+            elif isinstance(data, bpy.types.Curve):
+                bpy.data.curves.remove(data)
+            elif isinstance(data, bpy.types.Camera):
+                bpy.data.cameras.remove(data)
+            elif isinstance(data, bpy.types.Light):
+                bpy.data.lights.remove(data)
 
 
 def link_object_exclusively(obj: Any, collection: Any) -> None:

@@ -275,20 +275,55 @@ def _generate_camera_candidates(
             ))
             raw_candidates.append(("Open Horizon Vista", cam_pos, target, None))
 
-    # Archetype C: Valley Overlook
+    # Archetype C: Valley / Canyon Overlook (both radial basin overlooks AND corridor-aligned longitudinal vistas!)
     overlooks = [
         (dx, dy, dz)
         for dx, dy, dz in dry_cells
-        if (basin_floor_z + 5.0) <= dz <= (basin_floor_z + 14.0)
+        if (basin_floor_z + 4.5) <= dz <= (basin_floor_z + 18.0)
     ]
     if len(overlooks) < 8 and dry_cells:
         sorted_dry = sorted(dry_cells, key=lambda p: p[2], reverse=True)
         overlooks = sorted_dry[: max(8, len(sorted_dry) // 3)]
 
+    # Estimate principal low-elevation corridor axis (defaults to Y axis along meandering canyon/river channels)
+    low_cells = water_cells if len(water_cells) >= 4 else sorted(dry_cells, key=lambda p: p[2])[: max(6, len(dry_cells) // 4)]
+    corr_ax, corr_ay = 0.0, 1.0
+    corr_cx, corr_cy = float(focal_center.x), float(focal_center.y)
+    if len(low_cells) >= 4:
+        corr_cx = sum(p[0] for p in low_cells) / len(low_cells)
+        corr_cy = sum(p[1] for p in low_cells) / len(low_cells)
+        sxx = sum((p[0] - corr_cx) ** 2 for p in low_cells)
+        syy = sum((p[1] - corr_cy) ** 2 for p in low_cells)
+        sxy = sum((p[0] - corr_cx) * (p[1] - corr_cy) for p in low_cells)
+        theta = 0.5 * math.atan2(2.0 * sxy, sxx - syy)
+        corr_ax, corr_ay = math.cos(theta), math.sin(theta)
+
+    # C1. Corridor-aligned sweeping vistas looking DOWN the length of the canyon / valley / ridge pass
+    corridor_perches = sorted(
+        overlooks,
+        key=lambda p: abs((p[0] - corr_cx) * corr_ax + (p[1] - corr_cy) * corr_ay),
+        reverse=True,
+    )
+    cp_stride = max(1, len(corridor_perches) // 8)
+    for idx in range(0, len(corridor_perches), cp_stride):
+        if len(raw_candidates) >= 32:
+            break
+        ox, oy, oz = corridor_perches[idx]
+        cam_pos = Vector((ox, oy, oz + 2.3))
+        proj = (ox - corr_cx) * corr_ax + (oy - corr_cy) * corr_ay
+        dir_sign = -1.0 if proj >= 0.0 else 1.0
+        look_ahead = terrain_spec.size * 0.36
+        tx = corr_cx + corr_ax * (proj + dir_sign * look_ahead) * 0.65
+        ty = corr_cy + corr_ay * (proj + dir_sign * look_ahead) * 0.65
+        tz = max(basin_floor_z + 1.8, min(oz - 1.2, terrain_spec.height_scale * 0.34))
+        if math.hypot(tx - ox, ty - oy) >= 12.0:
+            raw_candidates.append(("Canyon Corridor Vista" if lf_key == "CANYON_PLATEAU" else "Valley Overlook", cam_pos, Vector((tx, ty, tz)), None))
+
+    # C2. Radial basin / plateau overlooks
     overlooks.sort(key=lambda item: math.atan2(item[1] - focal_center.y, item[0] - focal_center.x))
-    ov_stride = max(1, len(overlooks) // 12)
+    ov_stride = max(1, len(overlooks) // 10)
     for idx in range(0, len(overlooks), ov_stride):
-        if len(raw_candidates) >= 36:
+        if len(raw_candidates) >= 42:
             break
         ox, oy, oz = overlooks[idx]
         cam_pos = Vector((ox, oy, oz + 2.4))
@@ -434,7 +469,7 @@ def setup_hero_camera(
         scored: list[CameraPresetSpec] = []
         half_tan_x = 18.0 / max(15.0, cinematic_lens)
 
-        for label, cam_pos, target, lm_ref in raw_candidates[:36]:
+        for label, cam_pos, target, lm_ref in raw_candidates[:42]:
             samples, rot_euler, center_hit_dist = _probe_candidate_frustum(
                 scene,
                 depsgraph,

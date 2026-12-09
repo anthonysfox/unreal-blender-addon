@@ -85,6 +85,27 @@ def _build_landform_shaping(
     edge_dist = _math("MAXIMUM", abs_nx, abs_ny, loc=(280, -1660))
     edge_rim = _smooth_map(edge_dist, 0.74, 0.96, 0.0, 1.0, (440, -1660))
 
+    # Seeded normalized 3D vector for organic centerline domain-warping & channel-width modulation
+    lf_seed_off = _math("MULTIPLY", seed_sock, 0.173, loc=(-540, -1520))
+    lf_vec = nodes.new("ShaderNodeCombineXYZ")
+    lf_vec.location = (-360, -1520)
+    links.new(_math("ADD", nx_sock, lf_seed_off, loc=(-540, -1380)), lf_vec.inputs["X"])
+    links.new(_math("ADD", ny_sock, lf_seed_off, loc=(-540, -1450)), lf_vec.inputs["Y"])
+    links.new(lf_seed_off, lf_vec.inputs["Z"])
+
+    def _lf_noise(scale: float, detail: float = 4.0, noise_type: str = "FBM", loc=(-180, -1520)):
+        n = nodes.new("ShaderNodeTexNoise")
+        n.location = loc
+        n.noise_dimensions = "3D"
+        set_enum_safe(n, "noise_type", (noise_type, "FBM"))
+        if hasattr(n, "normalize"):
+            n.normalize = True
+        n.inputs["Scale"].default_value = scale
+        n.inputs["Detail"].default_value = detail
+        n.inputs["Roughness"].default_value = 0.56
+        links.new(lf_vec.outputs["Vector"], n.inputs["Vector"])
+        return n.outputs["Fac"]
+
     if lf == "BASIN_POND":
         pond_r = _radial(sx=1.05, sy=0.92, oy=-0.08)
         basin = _smooth_map(pond_r, 0.12, 0.76, 1.0, 0.0, (640, -1240))
@@ -99,13 +120,53 @@ def _build_landform_shaping(
         return raw_h, corridor
 
     if lf == "CANYON_PLATEAU":
-        y_phase = _madd(ny_sock, 2.2, seed_sock, loc=(-160, -1240))
-        cx = _math("MULTIPLY", _math("SINE", y_phase, loc=(20, -1240)), 0.20, loc=(180, -1240))
-        d = _math("ABSOLUTE", _math("SUBTRACT", nx_sock, cx, loc=(340, -1240)), loc=(500, -1240))
-        plateau = _smooth_map(d, 0.22, 0.44, 0.0, 1.0, (680, -1240))
-        base = _madd(plateau, 0.68, 0.08, loc=(860, -1240))
-        raw_h = _madd(n_centered, 0.28, base, loc=(1040, -1100))
-        corridor = _smooth_map(d, 0.08, 0.45, 1.0, 0.0, (680, -1560))
+        # Domain-warped meandering canyon centerline + variable gorge/amphitheater width + side-alcove cliff scalloping
+        y_phase1 = _madd(ny_sock, 2.1, seed_sock, loc=(-160, -1160))
+        y_phase2 = _madd(ny_sock, 4.3, _math("MULTIPLY", seed_sock, 1.7, loc=(-320, -1260)), loc=(-160, -1260))
+        cx_sin1 = _math("MULTIPLY", _math("SINE", y_phase1, loc=(0, -1160)), 0.17, loc=(140, -1160))
+        cx_sin2 = _math("MULTIPLY", _math("SINE", y_phase2, loc=(0, -1260)), 0.06, loc=(140, -1260))
+        warp_n = _lf_noise(scale=1.15, detail=4.5, noise_type="FBM", loc=(-160, -1380))
+        cx_warp = _madd(warp_n, 0.26, -0.13, loc=(140, -1380))
+        cx = _math("ADD", _math("ADD", cx_sin1, cx_sin2, loc=(280, -1200)), cx_warp, loc=(400, -1260))
+
+        d_raw = _math("ABSOLUTE", _math("SUBTRACT", nx_sock, cx, loc=(520, -1240)), loc=(640, -1240))
+        # Side-canyon tributary & cliff-promontory scalloping so walls read as fractured rock headlands, never extruded U-pipes
+        alcove_n = _lf_noise(scale=2.35, detail=5.5, noise_type="RIDGED_MULTIFRACTAL", loc=(-160, -1520))
+        d_warped = _math("ADD", d_raw, _madd(alcove_n, 0.14, -0.07, loc=(520, -1420)), loc=(760, -1320))
+
+        # Modulate canyon floor half-width organically along length (tight 0.11 slot gorges -> 0.27 amphitheater bends)
+        width_n = _lf_noise(scale=1.35, detail=3.5, noise_type="FBM", loc=(-160, -1660))
+        floor_hw = _madd(width_n, 0.16, 0.11, loc=(520, -1560))
+        cliff_top = _math("ADD", floor_hw, _madd(alcove_n, 0.08, 0.11, loc=(520, -1660)), loc=(680, -1600))
+
+        # Crisp steep lower canyon cliff wall + secondary stepped upper mesa bench
+        wall_t = nodes.new("ShaderNodeMapRange")
+        wall_t.location = (880, -1240)
+        wall_t.clamp = True
+        wall_t.interpolation_type = "SMOOTHSTEP"
+        wall_t.inputs["To Min"].default_value = 0.0
+        wall_t.inputs["To Max"].default_value = 1.0
+        links.new(d_warped, wall_t.inputs["Value"])
+        links.new(floor_hw, wall_t.inputs["From Min"])
+        links.new(cliff_top, wall_t.inputs["From Max"])
+
+        upper_bench_top = _math("ADD", cliff_top, 0.18, loc=(820, -1460))
+        bench_t = nodes.new("ShaderNodeMapRange")
+        bench_t.location = (880, -1440)
+        bench_t.clamp = True
+        bench_t.interpolation_type = "SMOOTHSTEP"
+        bench_t.inputs["To Min"].default_value = 0.0
+        bench_t.inputs["To Max"].default_value = 1.0
+        links.new(d_warped, bench_t.inputs["Value"])
+        links.new(cliff_top, bench_t.inputs["From Min"])
+        links.new(upper_bench_top, bench_t.inputs["From Max"])
+
+        plateau = _madd(wall_t.outputs["Result"], 0.72, _math("MULTIPLY", bench_t.outputs["Result"], 0.28, loc=(1040, -1440)), loc=(1060, -1260))
+        base = _madd(plateau, 0.72, 0.06, loc=(1200, -1240))
+        # Stronger geological relief on plateau tops & cliff shoulders, cleaner flat drainage floor inside canyon bottom
+        noise_amp = _madd(wall_t.outputs["Result"], 0.20, 0.12, loc=(1060, -1080))
+        raw_h = _madd(n_centered, noise_amp, base, loc=(1340, -1100))
+        corridor = _smooth_map(d_raw, 0.08, 0.45, 1.0, 0.0, (780, -1740))
         return raw_h, corridor
 
     if lf == "CRATER_CALDERA":
@@ -150,11 +211,23 @@ def _build_landform_shaping(
         corridor = _smooth_map(abs_nx, 0.06, 0.38, 1.0, 0.0, (680, -1560))
         return raw_h, corridor
 
-    # Default: VALLEY_RIVER (meandering channel ~16-24% width + broad rolling habitable banks + sealed enclosing perimeter rim)
+    # Default: VALLEY_RIVER (domain-warped meandering channel + variable width + broad habitable banks + sealed outer rim)
     y_phase = _madd(ny_sock, 2.4, seed_sock, loc=(-160, -1240))
-    cx = _math("MULTIPLY", _math("SINE", y_phase, loc=(20, -1240)), 0.22, loc=(180, -1240))
-    d = _math("ABSOLUTE", _math("SUBTRACT", nx_sock, cx, loc=(340, -1240)), loc=(500, -1240))
-    chan_raw = _smooth_map(d, 0.0, 0.34, 1.0, 0.0, (660, -1220))
+    val_warp = _madd(_lf_noise(scale=1.2, detail=4.0, noise_type="FBM", loc=(-160, -1380)), 0.20, -0.10, loc=(40, -1380))
+    cx = _math("ADD", _math("MULTIPLY", _math("SINE", y_phase, loc=(20, -1240)), 0.20, loc=(180, -1240)), val_warp, loc=(280, -1240))
+    d = _math("ABSOLUTE", _math("SUBTRACT", nx_sock, cx, loc=(380, -1240)), loc=(500, -1240))
+    val_width_n = _lf_noise(scale=1.4, detail=3.5, noise_type="FBM", loc=(-160, -1520))
+    chan_hw = _madd(val_width_n, 0.16, 0.24, loc=(480, -1380))
+    chan_map = nodes.new("ShaderNodeMapRange")
+    chan_map.location = (660, -1220)
+    chan_map.clamp = True
+    chan_map.interpolation_type = "SMOOTHSTEP"
+    chan_map.inputs["From Min"].default_value = 0.0
+    chan_map.inputs["To Min"].default_value = 1.0
+    chan_map.inputs["To Max"].default_value = 0.0
+    links.new(d, chan_map.inputs["Value"])
+    links.new(chan_hw, chan_map.inputs["From Max"])
+    chan_raw = chan_map.outputs["Result"]
     end_taper = _smooth_map(abs_ny, 0.72, 0.96, 1.0, 0.0, (660, -1520))
     chan = _math("MULTIPLY", chan_raw, end_taper, loc=(800, -1240))
     wall = _smooth_map(d, 0.24, 1.05, 0.0, 1.0, (660, -1400))
@@ -392,13 +465,36 @@ def create_terrain_node_group(
 
     h_floor = nodes.new("ShaderNodeMath")
     h_floor.operation = "FLOOR"
-    h_floor.location = (280, -440)
+    h_floor.location = (260, -440)
     links.new(h_mul_steps.outputs["Value"], h_floor.inputs[0])
+
+    # Crisp sedimentary bench + sharp vertical cliff riser (70% flat bench, 30% sharp rock step)
+    h_frac = nodes.new("ShaderNodeMath")
+    h_frac.operation = "SUBTRACT"
+    h_frac.location = (260, -600)
+    links.new(h_mul_steps.outputs["Value"], h_frac.inputs[0])
+    links.new(h_floor.outputs["Value"], h_frac.inputs[1])
+
+    riser_map = nodes.new("ShaderNodeMapRange")
+    riser_map.location = (400, -600)
+    riser_map.clamp = True
+    riser_map.interpolation_type = "SMOOTHSTEP"
+    riser_map.inputs["From Min"].default_value = 0.70
+    riser_map.inputs["From Max"].default_value = 0.98
+    riser_map.inputs["To Min"].default_value = 0.0
+    riser_map.inputs["To Max"].default_value = 1.0
+    links.new(h_frac.outputs["Value"], riser_map.inputs["Value"])
+
+    step_plus_riser = nodes.new("ShaderNodeMath")
+    step_plus_riser.operation = "ADD"
+    step_plus_riser.location = (400, -440)
+    links.new(h_floor.outputs["Value"], step_plus_riser.inputs[0])
+    links.new(riser_map.outputs["Result"], step_plus_riser.inputs[1])
 
     h_terraced = nodes.new("ShaderNodeMath")
     h_terraced.operation = "DIVIDE"
-    h_terraced.location = (420, -440)
-    links.new(h_floor.outputs["Value"], h_terraced.inputs[0])
+    h_terraced.location = (520, -440)
+    links.new(step_plus_riser.outputs["Value"], h_terraced.inputs[0])
     links.new(safe_steps.outputs["Value"], h_terraced.inputs[1])
 
     mix_terrace = nodes.new("ShaderNodeMix")
@@ -450,16 +546,38 @@ def create_terrain_node_group(
     links.new(h_stat.outputs["Min"], norm_h_map.inputs["From Min"])
     links.new(safe_max.outputs["Value"], norm_h_map.inputs["From Max"])
 
-    # Gentle 3-pass blur removes jagged sawtooth needle spikes while preserving macro ridges
+    # 2-pass blur removes single-vertex needle spikes while keeping canyon rims & sedimentary terraces crisp
     smooth_h = nodes.new("GeometryNodeBlurAttribute")
     smooth_h.data_type = "FLOAT"
     smooth_h.location = (2020, -680)
-    smooth_h.inputs["Iterations"].default_value = 3
+    smooth_h.inputs["Iterations"].default_value = 2
     if "Weight" in smooth_h.inputs:
-        smooth_h.inputs["Weight"].default_value = 0.80
+        smooth_h.inputs["Weight"].default_value = 0.65
     links.new(norm_h_map.outputs["Result"], get_socket(smooth_h.inputs, "Value", socket_type="VALUE"))
 
-    # Add crisp, non-spiky rocky micro-relief back on top
+    # Detect steep cliff/rim transitions (|norm_h - smooth_h|) to inject fractured rocky edge breakup along rims & cliffs
+    h_diff = nodes.new("ShaderNodeMath")
+    h_diff.operation = "SUBTRACT"
+    h_diff.location = (2020, -860)
+    links.new(norm_h_map.outputs["Result"], h_diff.inputs[0])
+    links.new(get_socket(smooth_h.outputs, "Value", socket_type="VALUE"), h_diff.inputs[1])
+
+    h_diff_abs = nodes.new("ShaderNodeMath")
+    h_diff_abs.operation = "ABSOLUTE"
+    h_diff_abs.location = (2160, -860)
+    links.new(h_diff.outputs["Value"], h_diff_abs.inputs[0])
+
+    cliff_edge_boost = nodes.new("ShaderNodeMapRange")
+    cliff_edge_boost.location = (2300, -860)
+    cliff_edge_boost.clamp = True
+    cliff_edge_boost.interpolation_type = "SMOOTHSTEP"
+    cliff_edge_boost.inputs["From Min"].default_value = 0.004
+    cliff_edge_boost.inputs["From Max"].default_value = 0.032
+    cliff_edge_boost.inputs["To Min"].default_value = 0.020
+    cliff_edge_boost.inputs["To Max"].default_value = 0.068
+    links.new(h_diff_abs.outputs["Value"], cliff_edge_boost.inputs["Value"])
+
+    # Add crisp, slope-boosted fractured rocky edge detail back on top
     micro_centered = nodes.new("ShaderNodeMath")
     micro_centered.operation = "SUBTRACT"
     micro_centered.location = (-200, -760)
@@ -468,15 +586,23 @@ def create_terrain_node_group(
 
     micro_scaled = nodes.new("ShaderNodeMath")
     micro_scaled.operation = "MULTIPLY"
-    micro_scaled.location = (1840, -920)
-    micro_scaled.inputs[1].default_value = 0.024
+    micro_scaled.location = (2460, -880)
     links.new(micro_centered.outputs["Value"], micro_scaled.inputs[0])
+    links.new(cliff_edge_boost.outputs["Result"], micro_scaled.inputs[1])
+
+    # Blend 30% of crisp pre-blur terrace/rim profile back so canyon rims read as sharp rock ledges
+    crisp_blend = nodes.new("ShaderNodeMix")
+    crisp_blend.data_type = "FLOAT"
+    crisp_blend.location = (2180, -660)
+    get_socket(crisp_blend.inputs, "Factor", socket_type="VALUE").default_value = 0.30
+    links.new(get_socket(smooth_h.outputs, "Value", socket_type="VALUE"), get_socket(crisp_blend.inputs, "A", socket_type="VALUE"))
+    links.new(norm_h_map.outputs["Result"], get_socket(crisp_blend.inputs, "B", socket_type="VALUE"))
 
     final_norm_h = nodes.new("ShaderNodeMath")
     final_norm_h.operation = "ADD"
     final_norm_h.use_clamp = True
-    final_norm_h.location = (2200, -680)
-    links.new(get_socket(smooth_h.outputs, "Value", socket_type="VALUE"), final_norm_h.inputs[0])
+    final_norm_h.location = (2340, -660)
+    links.new(get_socket(crisp_blend.outputs, "Result", socket_type="VALUE"), final_norm_h.inputs[0])
     links.new(micro_scaled.outputs["Value"], final_norm_h.inputs[1])
 
     # 8. Scale to exact [0 .. Height Scale] and displace Z
@@ -761,7 +887,12 @@ def create_terrain_object(
     has_liquid_water = atmo.water_type == "WATER"
     water_level_z = spec.height_scale * atmo.water_level_ratio if has_surface else -100.0
 
+    existing = bpy.data.objects.get(name)
+    if existing is not None:
+        bpy.data.objects.remove(existing, do_unlink=True)
+
     mesh = bpy.data.meshes.new(f"{name}_Mesh")
+    mesh.materials.append(material)
     obj = bpy.data.objects.new(name, mesh)
     link_object_exclusively(obj, collection)
 
@@ -796,9 +927,10 @@ def create_terrain_object(
 def create_distant_horizon_node_group(
     spec: TerrainSpec,
     material: bpy.types.Material,
+    hero_terrain: bpy.types.Object | None = None,
     group_name: str = "AI_Biome_Distant_Horizon_GN",
 ) -> bpy.types.NodeTree:
-    """Build a lightweight 96x96 non-destructive outer horizon vista ring (7x-9x hero tile) with layered mountain ranges."""
+    """Build a 160-224x224 outer horizon vista ring (7x-9x hero tile) seamlessly stitched to hero perimeter Z."""
     existing = bpy.data.node_groups.get(group_name)
     if existing is not None:
         bpy.data.node_groups.remove(existing)
@@ -812,20 +944,24 @@ def create_distant_horizon_node_group(
     if lf in {"VALLEY_RIVER", "BASIN_POND", "RIDGE_PEAKS", "CRATER_CALDERA"}:
         ridge_amp = max(48.0, float(spec.height_scale) * 4.6)
         foothill_amp = max(24.0, float(spec.height_scale) * 2.1)
-        horizon_noise_type = spec.noise_type if spec.noise_type in {"RIDGED_MULTIFRACTAL", "HYBRID_MULTIFRACTAL"} else "RIDGED_MULTIFRACTAL"
+        crag_amp = max(10.0, float(spec.height_scale) * 0.85)
+        horizon_noise_type = "RIDGED_MULTIFRACTAL"
     elif lf == "CANYON_PLATEAU":
-        ridge_amp = max(32.0, float(spec.height_scale) * 2.5)
-        foothill_amp = max(16.0, float(spec.height_scale) * 1.3)
-        horizon_noise_type = "HYBRID_MULTIFRACTAL"
+        ridge_amp = max(42.0, float(spec.height_scale) * 2.8)
+        foothill_amp = max(18.0, float(spec.height_scale) * 1.35)
+        crag_amp = max(9.0, float(spec.height_scale) * 0.65)
+        horizon_noise_type = "RIDGED_MULTIFRACTAL"
     elif lf == "COAST_ISLAND":
         ridge_amp = max(10.0, float(spec.height_scale) * 0.65)
         foothill_amp = max(4.0, float(spec.height_scale) * 0.30)
-        horizon_noise_type = "FBM"
+        crag_amp = max(2.0, float(spec.height_scale) * 0.14)
+        horizon_noise_type = "HYBRID_MULTIFRACTAL"
     else:
         # ROLLING_PLAINS
         ridge_amp = max(18.0, float(spec.height_scale) * 1.45)
         foothill_amp = max(10.0, float(spec.height_scale) * 0.85)
-        horizon_noise_type = "FBM"
+        crag_amp = max(4.0, float(spec.height_scale) * 0.35)
+        horizon_noise_type = "RIDGED_MULTIFRACTAL"
 
     add_interface_socket(ng, "Geometry", "OUTPUT", "NodeSocketGeometry")
     add_interface_socket(ng, "Hero Size", "INPUT", "NodeSocketFloat", default_value=float(spec.size), min_value=20.0, max_value=500.0)
@@ -833,21 +969,34 @@ def create_distant_horizon_node_group(
     add_interface_socket(ng, "Height Scale", "INPUT", "NodeSocketFloat", default_value=float(spec.height_scale), min_value=1.0, max_value=120.0)
     add_interface_socket(ng, "Seed", "INPUT", "NodeSocketFloat", default_value=float(spec.seed), min_value=0.0, max_value=100000.0)
     add_interface_socket(ng, "Horizon Material", "INPUT", "NodeSocketMaterial", default_value=material)
+    if hero_terrain is not None:
+        add_interface_socket(ng, "Hero Terrain", "INPUT", "NodeSocketObject", default_value=hero_terrain)
 
     nodes = ng.nodes
     links = ng.links
 
     group_in = nodes.new("NodeGroupInput")
-    group_in.location = (-1600, 0)
+    group_in.location = (-1680, 0)
 
     group_out = nodes.new("NodeGroupOutput")
-    group_out.location = (1800, 0)
+    group_out.location = (1960, 0)
 
-    # 1. Lightweight 96x96 outer vista grid
+    # 1. Higher-resolution LOD vista grid (160x160 viewport / 224x224 render) so mesas & ridges have crisp geological facets
+    is_vp = nodes.new("GeometryNodeIsViewport")
+    is_vp.location = (-1620, 420)
+
+    res_sw = nodes.new("GeometryNodeSwitch")
+    res_sw.input_type = "INT"
+    res_sw.location = (-1460, 380)
+    links.new(is_vp.outputs["Is Viewport"], res_sw.inputs["Switch"])
+    get_socket(res_sw.inputs, "False", socket_type="INT").default_value = 224
+    get_socket(res_sw.inputs, "True", socket_type="INT").default_value = 160
+    res_sock = get_socket(res_sw.outputs, "Output", socket_type="INT")
+
     grid = nodes.new("GeometryNodeMeshGrid")
-    grid.location = (-1320, 260)
-    grid.inputs["Vertices X"].default_value = 96
-    grid.inputs["Vertices Y"].default_value = 96
+    grid.location = (-1280, 260)
+    links.new(res_sock, grid.inputs["Vertices X"])
+    links.new(res_sock, grid.inputs["Vertices Y"])
     links.new(group_in.outputs["Horizon Size"], grid.inputs["Size X"])
     links.new(group_in.outputs["Horizon Size"], grid.inputs["Size Y"])
 
@@ -873,11 +1022,11 @@ def create_distant_horizon_node_group(
     links.new(abs_x.outputs["Value"], edge_d.inputs[0])
     links.new(abs_y.outputs["Value"], edge_d.inputs[1])
 
-    # 2. Cut out interior hero-tile footprint cleanly (edge_d < Hero Size * 0.455) so there is zero Z-fighting!
+    # 2. Cut out interior hero-tile footprint cleanly (edge_d < Hero Size * 0.484) so no inner shelf ever pokes across canyon floors!
     cut_thresh = nodes.new("ShaderNodeMath")
     cut_thresh.operation = "MULTIPLY"
     cut_thresh.location = (-720, 120)
-    cut_thresh.inputs[1].default_value = 0.455
+    cut_thresh.inputs[1].default_value = 0.484
     links.new(group_in.outputs["Hero Size"], cut_thresh.inputs[0])
 
     inside_hero = nodes.new("FunctionNodeCompare")
@@ -893,11 +1042,11 @@ def create_distant_horizon_node_group(
     links.new(grid.outputs["Mesh"], del_center.inputs["Geometry"])
     links.new(inside_hero.outputs["Result"], del_center.inputs["Selection"])
 
-    # 3. Seamless outward blend t_out (0 at hero perimeter rim -> 1 across outer vista ranges)
+    # 3. Seamless outward blend t_out (0 right at hero perimeter 0.50*Hero Size -> 1 across outer vista ranges)
     inner_r = nodes.new("ShaderNodeMath")
     inner_r.operation = "MULTIPLY"
     inner_r.location = (-500, -120)
-    inner_r.inputs[1].default_value = 0.48
+    inner_r.inputs[1].default_value = 0.50
     links.new(group_in.outputs["Hero Size"], inner_r.inputs[0])
 
     outer_r = nodes.new("ShaderNodeMath")
@@ -916,7 +1065,30 @@ def create_distant_horizon_node_group(
     links.new(inner_r.outputs["Value"], t_out.inputs["From Min"])
     links.new(outer_r.outputs["Value"], t_out.inputs["From Max"])
 
-    # Seeded world coordinates for multi-range distant mountain silhouettes
+    # Depress any narrow under-tile overlap vertices (0.470..0.499 * Hero Size) strictly below hero terrain (-4.5m -> 0.0m)
+    overlap_start = nodes.new("ShaderNodeMath")
+    overlap_start.operation = "MULTIPLY"
+    overlap_start.location = (-500, 320)
+    overlap_start.inputs[1].default_value = 0.470
+    links.new(group_in.outputs["Hero Size"], overlap_start.inputs[0])
+
+    overlap_end = nodes.new("ShaderNodeMath")
+    overlap_end.operation = "MULTIPLY"
+    overlap_end.location = (-500, 460)
+    overlap_end.inputs[1].default_value = 0.499
+    links.new(group_in.outputs["Hero Size"], overlap_end.inputs[0])
+
+    skirt_depress = nodes.new("ShaderNodeMapRange")
+    skirt_depress.location = (-260, 420)
+    skirt_depress.clamp = True
+    skirt_depress.interpolation_type = "SMOOTHSTEP"
+    skirt_depress.inputs["To Min"].default_value = -4.5
+    skirt_depress.inputs["To Max"].default_value = 0.0
+    links.new(edge_d.outputs["Value"], skirt_depress.inputs["Value"])
+    links.new(overlap_start.outputs["Value"], skirt_depress.inputs["From Min"])
+    links.new(overlap_end.outputs["Value"], skirt_depress.inputs["From Max"])
+
+    # Seeded world coordinates for multi-range distant mountain/mesa silhouettes
     seed_off = nodes.new("ShaderNodeCombineXYZ")
     seed_off.location = (-500, -520)
     links.new(group_in.outputs["Seed"], seed_off.inputs["X"])
@@ -928,29 +1100,46 @@ def create_distant_horizon_node_group(
     links.new(pos.outputs["Position"], seeded_pos.inputs[0])
     links.new(seed_off.outputs["Vector"], seeded_pos.inputs[1])
 
-    # Layer 1: Near-mid forested foothill ranges
+    # Layer 1: Near-mid RIDGED_MULTIFRACTAL foothill / mesa bench ranges
     n_foot = nodes.new("ShaderNodeTexNoise")
-    n_foot.location = (0, -400)
+    n_foot.location = (0, -380)
     set_enum_safe(n_foot, "noise_type", (horizon_noise_type, "FBM"))
-    n_foot.inputs["Scale"].default_value = 0.0055
-    n_foot.inputs["Detail"].default_value = 6.0
-    n_foot.inputs["Roughness"].default_value = 0.56
+    if hasattr(n_foot, "normalize"):
+        n_foot.normalize = True
+    n_foot.inputs["Scale"].default_value = 0.0062
+    n_foot.inputs["Detail"].default_value = 7.0
+    n_foot.inputs["Roughness"].default_value = 0.58
+    n_foot.inputs["Distortion"].default_value = 0.14
     links.new(seeded_pos.outputs["Vector"], n_foot.inputs["Vector"])
 
-    # Layer 2: Towering layered distant mountain backdrop
+    # Layer 2: Towering RIDGED_MULTIFRACTAL distant mountain / mesa massifs
     n_range = nodes.new("ShaderNodeTexNoise")
-    n_range.location = (0, -680)
+    n_range.location = (0, -640)
     set_enum_safe(n_range, "noise_type", (horizon_noise_type, "FBM"))
+    if hasattr(n_range, "normalize"):
+        n_range.normalize = True
     n_range.inputs["Scale"].default_value = 0.0024
-    n_range.inputs["Detail"].default_value = 7.0
-    n_range.inputs["Roughness"].default_value = 0.58
+    n_range.inputs["Detail"].default_value = 8.0
+    n_range.inputs["Roughness"].default_value = 0.60
+    n_range.inputs["Distortion"].default_value = 0.18
     links.new(seeded_pos.outputs["Vector"], n_range.inputs["Vector"])
+
+    # Layer 3: Secondary high-frequency RIDGED_MULTIFRACTAL rocky ridge/spire detail (eliminates smooth rounded mounds!)
+    n_crag = nodes.new("ShaderNodeTexNoise")
+    n_crag.location = (0, -900)
+    set_enum_safe(n_crag, "noise_type", ("RIDGED_MULTIFRACTAL", "FBM"))
+    if hasattr(n_crag, "normalize"):
+        n_crag.normalize = True
+    n_crag.inputs["Scale"].default_value = 0.016
+    n_crag.inputs["Detail"].default_value = 7.5
+    n_crag.inputs["Roughness"].default_value = 0.60
+    links.new(seeded_pos.outputs["Vector"], n_crag.inputs["Vector"])
 
     # Multi-range radial wave creates 2-3 dramatic staggered distant ridge bands
     wave_phase = nodes.new("ShaderNodeMath")
     wave_phase.operation = "MULTIPLY"
     wave_phase.location = (0, -140)
-    wave_phase.inputs[1].default_value = 7.85  # ~2.5 * pi across radius
+    wave_phase.inputs[1].default_value = 7.85
     links.new(t_out.outputs["Result"], wave_phase.inputs[0])
 
     wave_sin = nodes.new("ShaderNodeMath")
@@ -965,83 +1154,170 @@ def create_distant_horizon_node_group(
     wave_mod.inputs[2].default_value = 0.82
     links.new(wave_sin.outputs["Value"], wave_mod.inputs[0])
 
-    # Inner skirt anchor height matches each landform's perimeter cleanly (avoids basin-only seam assumptions!)
-    rim_anchor_ratios = {
-        "BASIN_POND": 0.52,
-        "VALLEY_RIVER": 0.52,
-        "RIDGE_PEAKS": 0.50,
-        "CANYON_PLATEAU": 0.48,
-        "CRATER_CALDERA": 0.38,
-        "ROLLING_PLAINS": 0.34,
-        "COAST_ISLAND": 0.02,
-    }
-    rim_anchor = nodes.new("ShaderNodeMath")
-    rim_anchor.operation = "MULTIPLY"
-    rim_anchor.location = (180, 80)
-    rim_anchor.inputs[1].default_value = rim_anchor_ratios.get(lf, 0.45)
-    links.new(group_in.outputs["Height Scale"], rim_anchor.inputs[0])
+    # Seamlessly stitch inner horizon edge to actual evaluated Hero Terrain perimeter Z via SampleNearestSurface!
+    if hero_terrain is not None:
+        hero_info = nodes.new("GeometryNodeObjectInfo")
+        hero_info.transform_space = "RELATIVE"
+        hero_info.location = (-260, 660)
+        links.new(group_in.outputs["Hero Terrain"], hero_info.inputs["Object"])
+
+        sep_comp = nodes.new("GeometryNodeSeparateComponents")
+        sep_comp.location = (-60, 660)
+        links.new(hero_info.outputs["Geometry"], sep_comp.inputs["Geometry"])
+
+        hero_p = nodes.new("GeometryNodeInputPosition")
+        hero_p.location = (-260, 820)
+        sep_hp = nodes.new("ShaderNodeSeparateXYZ")
+        sep_hp.location = (-60, 820)
+        links.new(hero_p.outputs["Position"], sep_hp.inputs["Vector"])
+
+        sample_perim = nodes.new("GeometryNodeSampleNearestSurface")
+        sample_perim.data_type = "FLOAT"
+        sample_perim.location = (160, 680)
+        links.new(sep_comp.outputs["Mesh"], sample_perim.inputs["Mesh"])
+        links.new(sep_hp.outputs["Z"], get_socket(sample_perim.inputs, "Value", socket_type="VALUE"))
+        links.new(pos.outputs["Position"], sample_perim.inputs["Sample Position"])
+        raw_anchor_sock = get_socket(sample_perim.outputs, "Value", socket_type="VALUE")
+    else:
+        rim_anchor_ratios = {
+            "BASIN_POND": 0.52,
+            "VALLEY_RIVER": 0.52,
+            "RIDGE_PEAKS": 0.50,
+            "CANYON_PLATEAU": 0.48,
+            "CRATER_CALDERA": 0.38,
+            "ROLLING_PLAINS": 0.34,
+            "COAST_ISLAND": 0.02,
+        }
+        rim_anchor = nodes.new("ShaderNodeMath")
+        rim_anchor.operation = "MULTIPLY"
+        rim_anchor.location = (180, 80)
+        rim_anchor.inputs[1].default_value = rim_anchor_ratios.get(lf, 0.45)
+        links.new(group_in.outputs["Height Scale"], rim_anchor.inputs[0])
+        raw_anchor_sock = rim_anchor.outputs["Value"]
+
+    stitched_anchor = nodes.new("ShaderNodeMath")
+    stitched_anchor.operation = "ADD"
+    stitched_anchor.location = (380, 320)
+    links.new(raw_anchor_sock, stitched_anchor.inputs[0])
+    links.new(skirt_depress.outputs["Result"], stitched_anchor.inputs[1])
+
+    # Shape macro noise tailored to landform_type (stepped flat-topped mesas/buttes for CANYON_PLATEAU, sharp peaks for mountains)
+    if lf == "CANYON_PLATEAU":
+        # Quantize macro range into stepped sedimentary mesa/butte plateaus with flat tops & steep cliff walls
+        mesa_scaled = nodes.new("ShaderNodeMath")
+        mesa_scaled.operation = "MULTIPLY"
+        mesa_scaled.location = (200, -640)
+        mesa_scaled.inputs[1].default_value = 5.0
+        links.new(n_range.outputs["Fac"], mesa_scaled.inputs[0])
+
+        mesa_flr = nodes.new("ShaderNodeMath")
+        mesa_flr.operation = "FLOOR"
+        mesa_flr.location = (340, -640)
+        links.new(mesa_scaled.outputs["Value"], mesa_flr.inputs[0])
+
+        mesa_frac = nodes.new("ShaderNodeMath")
+        mesa_frac.operation = "SUBTRACT"
+        mesa_frac.location = (340, -780)
+        links.new(mesa_scaled.outputs["Value"], mesa_frac.inputs[0])
+        links.new(mesa_flr.outputs["Value"], mesa_frac.inputs[1])
+
+        mesa_riser = nodes.new("ShaderNodeMapRange")
+        mesa_riser.location = (480, -780)
+        mesa_riser.clamp = True
+        mesa_riser.interpolation_type = "SMOOTHSTEP"
+        mesa_riser.inputs["From Min"].default_value = 0.62
+        mesa_riser.inputs["From Max"].default_value = 0.94
+        links.new(mesa_frac.outputs["Value"], mesa_riser.inputs["Value"])
+
+        mesa_step = nodes.new("ShaderNodeMath")
+        mesa_step.operation = "ADD"
+        mesa_step.location = (480, -640)
+        links.new(mesa_flr.outputs["Value"], mesa_step.inputs[0])
+        links.new(mesa_riser.outputs["Result"], mesa_step.inputs[1])
+
+        mesa_norm = nodes.new("ShaderNodeMath")
+        mesa_norm.operation = "DIVIDE"
+        mesa_norm.location = (620, -640)
+        mesa_norm.inputs[1].default_value = 5.0
+        links.new(mesa_step.outputs["Value"], mesa_norm.inputs[0])
+        range_fac_sock = mesa_norm.outputs["Value"]
+    else:
+        range_fac_sock = n_range.outputs["Fac"]
 
     foot_h = nodes.new("ShaderNodeMath")
     foot_h.operation = "MULTIPLY"
-    foot_h.location = (240, -400)
+    foot_h.location = (240, -380)
     foot_h.inputs[1].default_value = foothill_amp
     links.new(n_foot.outputs["Fac"], foot_h.inputs[0])
 
     range_h = nodes.new("ShaderNodeMath")
     range_h.operation = "MULTIPLY"
-    range_h.location = (240, -660)
+    range_h.location = (740, -640)
     range_h.inputs[1].default_value = ridge_amp
-    links.new(n_range.outputs["Fac"], range_h.inputs[0])
+    links.new(range_fac_sock, range_h.inputs[0])
 
-    # Combine foothill + distant ranges modulated by radial wave and gated cleanly by t_out (0 at hero seam!)
+    crag_h = nodes.new("ShaderNodeMath")
+    crag_h.operation = "MULTIPLY_ADD"
+    crag_h.location = (480, -900)
+    crag_h.inputs[1].default_value = crag_amp
+    crag_h.inputs[2].default_value = -crag_amp * 0.35
+    links.new(n_crag.outputs["Fac"], crag_h.inputs[0])
+
+    # Combine foothill + distant ranges + secondary crag detail gated cleanly by t_out (0 at hero seam!)
     range_waved = nodes.new("ShaderNodeMath")
     range_waved.operation = "MULTIPLY"
-    range_waved.location = (480, -560)
+    range_waved.location = (900, -560)
     links.new(range_h.outputs["Value"], range_waved.inputs[0])
     links.new(wave_mod.outputs["Value"], range_waved.inputs[1])
 
+    foot_plus_crag = nodes.new("ShaderNodeMath")
+    foot_plus_crag.operation = "ADD"
+    foot_plus_crag.location = (740, -420)
+    links.new(foot_h.outputs["Value"], foot_plus_crag.inputs[0])
+    links.new(crag_h.outputs["Value"], foot_plus_crag.inputs[1])
+
     mountain_sum = nodes.new("ShaderNodeMath")
     mountain_sum.operation = "ADD"
-    mountain_sum.location = (660, -460)
-    links.new(foot_h.outputs["Value"], mountain_sum.inputs[0])
+    mountain_sum.location = (1060, -460)
+    links.new(foot_plus_crag.outputs["Value"], mountain_sum.inputs[0])
     links.new(range_waved.outputs["Value"], mountain_sum.inputs[1])
 
-    # Gentle progressive rise outward from seam
+    # Progressive rise outward from stitched hero perimeter seam (smooth zero-slope tangent near seam!)
     t_rise = nodes.new("ShaderNodeMath")
     t_rise.operation = "POWER"
-    t_rise.location = (480, -240)
-    t_rise.inputs[1].default_value = 0.72
+    t_rise.location = (680, -200)
+    t_rise.inputs[1].default_value = 1.15
     links.new(t_out.outputs["Result"], t_rise.inputs[0])
 
     outer_disp = nodes.new("ShaderNodeMath")
     outer_disp.operation = "MULTIPLY"
-    outer_disp.location = (840, -340)
+    outer_disp.location = (1220, -340)
     links.new(mountain_sum.outputs["Value"], outer_disp.inputs[0])
     links.new(t_rise.outputs["Value"], outer_disp.inputs[1])
 
     final_z = nodes.new("ShaderNodeMath")
     final_z.operation = "ADD"
-    final_z.location = (1020, -140)
-    links.new(rim_anchor.outputs["Value"], final_z.inputs[0])
+    final_z.location = (1380, -140)
+    links.new(stitched_anchor.outputs["Value"], final_z.inputs[0])
     links.new(outer_disp.outputs["Value"], final_z.inputs[1])
 
     disp_vec = nodes.new("ShaderNodeCombineXYZ")
-    disp_vec.location = (1180, -140)
+    disp_vec.location = (1520, -140)
     links.new(final_z.outputs["Value"], disp_vec.inputs["Z"])
 
     set_pos = nodes.new("GeometryNodeSetPosition")
-    set_pos.location = (1320, 220)
+    set_pos.location = (1640, 220)
     links.new(del_center.outputs["Geometry"], set_pos.inputs["Geometry"])
     links.new(disp_vec.outputs["Vector"], set_pos.inputs["Offset"])
 
     smooth = nodes.new("GeometryNodeSetShadeSmooth")
-    smooth.location = (1480, 220)
+    smooth.location = (1780, 220)
     if "Shade Smooth" in smooth.inputs:
         smooth.inputs["Shade Smooth"].default_value = True
     links.new(set_pos.outputs["Geometry"], smooth.inputs["Geometry"])
 
     set_mat = nodes.new("GeometryNodeSetMaterial")
-    set_mat.location = (1640, 220)
+    set_mat.location = (1900, 220)
     links.new(smooth.outputs["Geometry"], set_mat.inputs["Geometry"])
     links.new(group_in.outputs["Horizon Material"], set_mat.inputs["Material"])
 
@@ -1053,18 +1329,20 @@ def create_distant_horizon_object(
     spec: TerrainSpec,
     material: bpy.types.Material,
     collection: bpy.types.Collection,
+    hero_terrain: bpy.types.Object | None = None,
     name: str = "AI_Biome_Distant_Horizon",
 ) -> bpy.types.Object:
-    """Create the seamless non-destructive outer horizon mountain vista skirt surrounding the hero terrain tile."""
+    """Create the seamless non-destructive outer horizon mountain vista skirt stitched to the hero terrain tile."""
     existing = bpy.data.objects.get(name)
     if existing is not None:
         bpy.data.objects.remove(existing, do_unlink=True)
 
     mesh = bpy.data.meshes.new(f"{name}_Mesh")
+    mesh.materials.append(material)
     obj = bpy.data.objects.new(name, mesh)
     link_object_exclusively(obj, collection)
 
-    ng = create_distant_horizon_node_group(spec, material, group_name=f"{name}_GN")
+    ng = create_distant_horizon_node_group(spec, material, hero_terrain=hero_terrain, group_name=f"{name}_GN")
     mod = obj.modifiers.new(name="AI_Distant_Horizon", type="NODES")
     mod.node_group = ng
 
@@ -1074,4 +1352,6 @@ def create_distant_horizon_object(
     set_modifier_input(mod, "Height Scale", float(spec.height_scale))
     set_modifier_input(mod, "Seed", float(spec.seed))
     set_modifier_input(mod, "Horizon Material", material)
+    if hero_terrain is not None:
+        set_modifier_input(mod, "Hero Terrain", hero_terrain)
     return obj

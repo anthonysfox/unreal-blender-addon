@@ -55,7 +55,7 @@ def _build_box_pbr_sample(
     use_normal_map: bool = True,
     dual_scale: bool = False,
 ) -> tuple[Any | None, Any | None, Any | None, Any | None]:
-    """Create a triplanar (BOX-projected) real PBR sample with optional dual-scale anti-tiling."""
+    """Create a triplanar (BOX-projected) real PBR sample with optional 3-scale anti-tiling."""
     if not pbr_maps or not pbr_maps.get("diffuse"):
         return None, None, None, None
 
@@ -68,45 +68,56 @@ def _build_box_pbr_sample(
     if dual_scale:
         # Subtle organic coordinate warp breaks up straight vertical/horizontal PBR box stripes on bare slopes
         warp_noise = nodes.new("ShaderNodeTexNoise")
-        warp_noise.location = (x_base - 920, y_base - 120)
+        warp_noise.location = (x_base - 980, y_base - 120)
         warp_noise.inputs["Scale"].default_value = 0.09
         warp_noise.inputs["Detail"].default_value = 3.0
         links.new(pos_sock, warp_noise.inputs["Vector"])
 
         warp_mix = nodes.new("ShaderNodeMix")
         warp_mix.data_type = "VECTOR"
-        warp_mix.location = (x_base - 720, y_base)
+        warp_mix.location = (x_base - 780, y_base)
         get_socket(warp_mix.inputs, "Factor", socket_type="VALUE").default_value = 0.035
         links.new(pos_sock, get_socket(warp_mix.inputs, "A", socket_type="VECTOR"))
         links.new(warp_noise.outputs["Color"], get_socket(warp_mix.inputs, "B", socket_type="VECTOR"))
         sample_coord_sock = get_socket(warp_mix.outputs, "Result", socket_type="VECTOR")
 
     mapping = nodes.new("ShaderNodeMapping")
-    mapping.location = (x_base - 520, y_base)
+    mapping.location = (x_base - 560, y_base)
     mapping.inputs["Scale"].default_value = (scale_val, scale_val, scale_val)
     links.new(sample_coord_sock, mapping.inputs["Vector"])
 
-    # Secondary 0.37x rotated (~38 deg) + offset tile scale blended via smoothstepped low-freq world noise (Scale=0.045)
+    # 3-scale anti-tiling blend: 1.0x, rotated 0.37x (~38 deg), and macro rotated 0.13x (~74 deg)
+    # blended by two staggered low-frequency world noises (Scale = 0.045 and Scale = 0.014)
     mapping_b = None
+    mapping_c = None
     blend_fac = None
+    macro_blend_fac = None
     if dual_scale:
         scale_b = scale_val * 0.37
         mapping_b = nodes.new("ShaderNodeMapping")
-        mapping_b.location = (x_base - 520, y_base - 240)
+        mapping_b.location = (x_base - 560, y_base - 220)
         mapping_b.inputs["Location"].default_value = (17.3, -29.1, 11.7)
         mapping_b.inputs["Rotation"].default_value = (0.0, 0.0, 0.663)  # ~38 deg anti-stripe rotation
         mapping_b.inputs["Scale"].default_value = (scale_b, scale_b, scale_b)
         links.new(sample_coord_sock, mapping_b.inputs["Vector"])
 
+        scale_c = scale_val * 0.13
+        mapping_c = nodes.new("ShaderNodeMapping")
+        mapping_c.location = (x_base - 560, y_base - 440)
+        mapping_c.inputs["Location"].default_value = (-43.7, 31.9, -19.3)
+        mapping_c.inputs["Rotation"].default_value = (0.0, 0.0, 1.292)  # ~74 deg macro anti-stripe rotation
+        mapping_c.inputs["Scale"].default_value = (scale_c, scale_c, scale_c)
+        links.new(sample_coord_sock, mapping_c.inputs["Vector"])
+
         tile_noise = nodes.new("ShaderNodeTexNoise")
-        tile_noise.location = (x_base - 520, y_base - 480)
+        tile_noise.location = (x_base - 560, y_base - 660)
         tile_noise.inputs["Scale"].default_value = 0.045
         tile_noise.inputs["Detail"].default_value = 4.0
         tile_noise.inputs["Roughness"].default_value = 0.55
         links.new(pos_sock, tile_noise.inputs["Vector"])
 
         tile_map = nodes.new("ShaderNodeMapRange")
-        tile_map.location = (x_base - 340, y_base - 480)
+        tile_map.location = (x_base - 380, y_base - 660)
         tile_map.clamp = True
         tile_map.interpolation_type = "SMOOTHSTEP"
         tile_map.inputs["From Min"].default_value = 0.35
@@ -116,12 +127,30 @@ def _build_box_pbr_sample(
         links.new(tile_noise.outputs["Fac"], tile_map.inputs["Value"])
         blend_fac = tile_map.outputs["Result"]
 
+        macro_tile_noise = nodes.new("ShaderNodeTexNoise")
+        macro_tile_noise.location = (x_base - 560, y_base - 880)
+        macro_tile_noise.inputs["Scale"].default_value = 0.014
+        macro_tile_noise.inputs["Detail"].default_value = 4.0
+        macro_tile_noise.inputs["Roughness"].default_value = 0.55
+        links.new(pos_sock, macro_tile_noise.inputs["Vector"])
+
+        macro_tile_map = nodes.new("ShaderNodeMapRange")
+        macro_tile_map.location = (x_base - 380, y_base - 880)
+        macro_tile_map.clamp = True
+        macro_tile_map.interpolation_type = "SMOOTHSTEP"
+        macro_tile_map.inputs["From Min"].default_value = 0.36
+        macro_tile_map.inputs["From Max"].default_value = 0.66
+        macro_tile_map.inputs["To Min"].default_value = 0.0
+        macro_tile_map.inputs["To Max"].default_value = 0.65
+        links.new(macro_tile_noise.outputs["Fac"], macro_tile_map.inputs["Value"])
+        macro_blend_fac = macro_tile_map.outputs["Result"]
+
     def _sample_box(img, loc_y: float):
         n1 = nodes.new("ShaderNodeTexImage")
         n1.image = img
         n1.projection = "BOX"
         n1.projection_blend = 0.28
-        n1.location = (x_base - 240, loc_y)
+        n1.location = (x_base - 280, loc_y)
         links.new(mapping.outputs["Vector"], n1.inputs["Vector"])
         if not dual_scale or mapping_b is None or blend_fac is None:
             return n1.outputs["Color"]
@@ -129,15 +158,30 @@ def _build_box_pbr_sample(
         n2.image = img
         n2.projection = "BOX"
         n2.projection_blend = 0.28
-        n2.location = (x_base - 240, loc_y - 120)
+        n2.location = (x_base - 280, loc_y - 110)
         links.new(mapping_b.outputs["Vector"], n2.inputs["Vector"])
         bmix = nodes.new("ShaderNodeMix")
         bmix.data_type = "RGBA"
-        bmix.location = (x_base - 40, loc_y - 40)
+        bmix.location = (x_base - 110, loc_y - 40)
         links.new(blend_fac, get_socket(bmix.inputs, "Factor", socket_type="VALUE"))
         links.new(n1.outputs["Color"], get_socket(bmix.inputs, "A", socket_type="RGBA"))
         links.new(n2.outputs["Color"], get_socket(bmix.inputs, "B", socket_type="RGBA"))
-        return get_socket(bmix.outputs, "Result", socket_type="RGBA")
+        ab_out = get_socket(bmix.outputs, "Result", socket_type="RGBA")
+        if mapping_c is None or macro_blend_fac is None:
+            return ab_out
+        n3 = nodes.new("ShaderNodeTexImage")
+        n3.image = img
+        n3.projection = "BOX"
+        n3.projection_blend = 0.32
+        n3.location = (x_base - 280, loc_y - 220)
+        links.new(mapping_c.outputs["Vector"], n3.inputs["Vector"])
+        cmix = nodes.new("ShaderNodeMix")
+        cmix.data_type = "RGBA"
+        cmix.location = (x_base + 20, loc_y - 80)
+        links.new(macro_blend_fac, get_socket(cmix.inputs, "Factor", socket_type="VALUE"))
+        links.new(ab_out, get_socket(cmix.inputs, "A", socket_type="RGBA"))
+        links.new(n3.outputs["Color"], get_socket(cmix.inputs, "B", socket_type="RGBA"))
+        return get_socket(cmix.outputs, "Result", socket_type="RGBA")
 
     diff_out = _sample_box(diff_img, y_base + 160)
 

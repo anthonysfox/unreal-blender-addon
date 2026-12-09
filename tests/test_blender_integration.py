@@ -93,6 +93,12 @@ def run_integration_suite() -> None:
             _assert(scene.world is not None and scene.world.node_tree is not None, f"{preset_id}: world node_tree missing")
 
             # Preset-specific structural checks
+            if spec.atmosphere.water_type == "NONE":
+                _assert(
+                    bpy.data.objects.get("AI_Biome_Surface_Plane") is None,
+                    f"{preset_id}: dry biome must never create AI_Biome_Surface_Plane",
+                )
+
             if preset_id == "DESERT_RUINS":
                 ruin_col = bpy.data.collections.get("AI_Biome_Props_Ancient_Pillars")
                 _assert(ruin_col is not None and len(ruin_col.objects) >= 2, "DESERT_RUINS: Ancient_Pillars missing")
@@ -119,6 +125,50 @@ def run_integration_suite() -> None:
             # Seed shuffle works live via Blender 5.3 RNA modifier inputs
             ok_seed = randomize_active_biome_seeds(scene, 777)
             _assert(ok_seed, f"{preset_id}: randomize_active_biome_seeds failed")
+
+        # 2b. Explicitly verify dry CANYON_PLATEAU landform + stitched Distant Horizon + zero surface plane
+        from ai_biome_composer.core.schema import BiomeSpec
+
+        canyon_spec = BiomeSpec.from_dict(
+            {
+                "biome_name": "Terraced Red Canyon Plateau",
+                "groundcover_style": "ARID_SCRUB_PEBBLES",
+                "terrain": {
+                    "landform_type": "CANYON_PLATEAU",
+                    "size": 190.0,
+                    "height_scale": 36.0,
+                    "terrace_steps": 8,
+                    "terrace_strength": 0.55,
+                },
+                "atmosphere": {"water_type": "NONE", "water_level_ratio": 0.0},
+                "props": [
+                    {"name": "Rim_Outcrops", "archetype": "BOULDER", "scatter_order": 1, "min_scale": 1.4, "max_scale": 3.4},
+                    {"name": "Canyon_Scrub", "archetype": "SHRUB", "scatter_order": 3},
+                ],
+            }
+        )
+        canyon_col = build_biome_in_scene(
+            scene=scene,
+            spec=canyon_spec,
+            style_mode="PHOTOREAL",
+            performance_tier="FAST",
+            optimize_render=True,
+            create_camera=True,
+            replace_existing=True,
+        )
+        bpy.context.view_layer.update()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        canyon_warnings = _log_gn_modifier_warnings(canyon_col)
+        _assert(len(canyon_warnings) == 0, f"Dry CANYON_PLATEAU produced GN warnings: {canyon_warnings}")
+        _assert(bpy.data.objects.get("AI_Biome_Surface_Plane") is None, "Dry CANYON_PLATEAU created AI_Biome_Surface_Plane!")
+        hor_obj = bpy.data.objects.get("AI_Biome_Distant_Horizon")
+        _assert(hor_obj is not None and len(hor_obj.data.materials) >= 1, "AI_Biome_Distant_Horizon missing material slot")
+        eval_hor = hor_obj.evaluated_get(depsgraph)
+        hor_mesh = eval_hor.to_mesh()
+        try:
+            _assert(len(hor_mesh.polygons) > 10000, f"Distant horizon mesh resolution too low ({len(hor_mesh.polygons)} faces)")
+        finally:
+            eval_hor.to_mesh_clear()
 
         # 3. Clean teardown removes biome objects without error
         clear_active_biome(scene)

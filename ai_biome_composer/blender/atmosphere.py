@@ -112,8 +112,8 @@ def setup_world_sky(
         hdri_haze_band.clamp = True
         hdri_haze_band.interpolation_type = "SMOOTHSTEP"
         hdri_haze_band.inputs["From Min"].default_value = -0.02
-        hdri_haze_band.inputs["From Max"].default_value = 0.06
-        hdri_haze_band.inputs["To Min"].default_value = 0.68
+        hdri_haze_band.inputs["From Max"].default_value = 0.15
+        hdri_haze_band.inputs["To Min"].default_value = 0.88
         hdri_haze_band.inputs["To Max"].default_value = 0.0
         links.new(sep_hdri.outputs["Z"], hdri_haze_band.inputs["Value"])
 
@@ -470,7 +470,8 @@ def build_water_plane(
     if existing is not None:
         bpy.data.objects.remove(existing, do_unlink=True)
 
-    if atmo.water_type == "NONE":
+    w_type = (atmo.water_type or "NONE").strip().upper()
+    if w_type == "NONE" or w_type not in {"WATER", "LAVA", "ICE"}:
         return None
 
     water_z = terrain_spec.height_scale * atmo.water_level_ratio

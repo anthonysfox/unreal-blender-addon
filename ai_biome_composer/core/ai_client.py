@@ -45,7 +45,7 @@ Before finalizing numeric values, fill `art_direction_notes` with a brief sanity
   * COAST_ISLAND: rocky island headland or coastal cliffs rising out of surrounding water
 - Match `noise_type` & strata: RIDGED_MULTIFRACTAL (alpine/canyons), FBM (hills/dunes/meadows), HYBRID_MULTIFRACTAL (volcanic/craggy cliffs), HETERO_TERRAIN (eroded valleys/badlands). Use `terrace_steps` (5-12) & `terrace_strength` (0.3-0.7) for sedimentary canyons/basalt; 0 for smooth dunes/alpine slopes.
 - Only include water/lava/ice when the prompt calls for it (`water_type: "NONE"` and `water_level_ratio: 0.0` for dry biomes; `water_level_ratio` 0.16..0.28 for lakes/rivers/lava pools so 72-84% of the tile remains dry land; up to 0.35 for coastal islands).
-- Keep terrain monumental and true-to-life (`size` 160..220m, `height_scale` 24..42m, `ground_tile_meters` 2.5..4.5m so surface details stay true scale; set `peak_roughness` 0.25..0.45 for glossy snow/glacier ice or volcanic obsidian, 0.75..0.95 for rock/soil/sand).
+- Keep terrain monumental and true-to-life (`size` 160..220m, `height_scale` 24..42m, `ground_tile_meters` 5.0..10.0m, `cliff_tile_meters` 6.5..14.0m so large terrains never micro-tile; set `peak_roughness` 0.25..0.45 for glossy snow/glacier ice or volcanic obsidian, 0.75..0.95 for rock/soil/sand).
 - Choose `camera_focal_length` to match the biome's drama (20-28mm for sweeping canyons/peaks/coasts, 35-45mm for natural eye-level scenes, 55-75mm for telephoto compression).
 
 2. DATA-DRIVEN ECOLOGICAL LAYERING & PALETTES:
@@ -57,6 +57,7 @@ Before finalizing numeric values, fill `art_direction_notes` with a brief sanity
   * `scale_with_terrain`: `true` on vegetation that grows sturdier in lowlands and stunted on steep upper slopes; `false` on monuments/spires/crystals.
   * `min_water_clearance`: `0.45+` for dry landmarks, `0.20` for terrestrial plants, `-0.2` for `"SHORELINE"` rocks.
   * Set `align_to_normal <= 0.05` on upright pillars, spires, crystals, and tall trees; `0.4-0.8` on boulders/shrubs.
+- When geological outcrops (`BOULDER`, `ROCK_SPIRE`) anchor open canyons, deserts, or alpine slopes, vary scale heroically (`min_scale` 1.2..2.0, `max_scale` 2.6..4.5 for order-1/order-2 rock outcrops) so foreground and midground formations read as commanding rock masses rather than tiny uniform pebbles.
 - When architectural ruins (`RUIN_PILLAR`) are requested, keep them sparse & proportional (`density` 0.002..0.005, `min_distance` 12..20m, `min_scale` 0.75..0.90, `max_scale` 1.05..1.20, `max_slope_deg <= 26`).
 - When trees (`BROADLEAF_TREE`, `CONIFER_TREE`, `DEAD_TREE`) are requested, remember prototypes are already 10.5-15.5m mature height (`min_scale` 0.55..0.72, `max_scale` 1.08..1.25, `min_distance` 4.8..7.0m), select the matching `crown_shape` (`BROADLEAF_DOME`, `JAPANESE_MAPLE`, `CONIFER_SPIRE`, `WEEPING`, `GNARLED_ANCIENT`, `DEAD_SNAG`), and use vivid non-muddy foliage `secondary_color` matching the species/season. For forested hills, set `max_height_ratio` 0.88..0.98 so trees crest ridges naturally; for alpine treelines, cap `max_height_ratio` below snowlines (0.45..0.68).
 - Pick `groundcover_style` faithfully (`FOREST_MOSS_FERNS`, `MEADOW_GRASS`, `AUTUMN_LEAF_LITTER`, `ARID_SCRUB_PEBBLES`, `SNOW_ICE_SHARDS`, `VOLCANIC_RUBBLE`, or `NONE`).
@@ -384,9 +385,9 @@ def _sanitize_selected_asset_ids(spec: BiomeSpec, candidates: dict[str, list[dic
         spec.assets.cliff_texture_id = candidates.get("cliff_textures", [{}])[0].get("id", "") if candidates.get("cliff_textures") else ""
     if spec.assets.peak_texture_id and spec.assets.peak_texture_id not in valid_tex:
         spec.assets.peak_texture_id = ""
-    if spec.assets.bark_texture_id not in valid_tex:
+    if spec.assets.bark_texture_id and spec.assets.bark_texture_id not in valid_tex:
         spec.assets.bark_texture_id = candidates.get("bark_textures", [{}])[0].get("id", "") if candidates.get("bark_textures") else ""
-    if spec.assets.ruin_texture_id not in valid_tex:
+    if spec.assets.ruin_texture_id and spec.assets.ruin_texture_id not in valid_tex:
         spec.assets.ruin_texture_id = candidates.get("ruin_textures", [{}])[0].get("id", "") if candidates.get("ruin_textures") else ""
     if spec.assets.hdri_id not in valid_hdris:
         spec.assets.hdri_id = candidates.get("hdris", [{}])[0].get("id", "") if candidates.get("hdris") else ""
@@ -437,7 +438,7 @@ def generate_biome_spec(
     else:
         user_prompt += (
             "\nArt Direction: PHOTOREAL (pick the exact landform_type, groundcover_style, and prop archetypes matching the prompt; "
-            "physically plausible linear-sRGB albedos; monumental terrain scale 160..220m, height_scale 24..42m, ground_tile_meters 2.5..4.5m; "
+            "physically plausible linear-sRGB albedos; monumental terrain scale 160..220m, height_scale 24..42m, ground_tile_meters 5.0..10.0m, cliff_tile_meters 6.5..14.0m; "
             "use water_type 'NONE' & water_level_ratio 0.0 when dry, or 0.16..0.28 for lakes/rivers/lava pools; "
             "only include trees, shrubs, or ruins when appropriate for the requested biome)."
         )
