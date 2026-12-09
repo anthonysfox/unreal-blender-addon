@@ -19,7 +19,13 @@ from .atmosphere_builder import (
     setup_world_sky,
 )
 from .material_builder import build_distant_horizon_material, build_terrain_material
-from .node_utils import clear_collection_objects, get_or_create_collection, set_modifier_input
+from .node_utils import (
+    clear_collection_objects,
+    get_or_create_collection,
+    logger,
+    set_modifier_input,
+    sweep_orphaned_biome_datablocks,
+)
 from .polyhaven_client import get_cache_root
 from .prop_builder import attach_prop_layers
 from .schema import AtmosphereSpec, BiomeSpec, VisionCritiqueSpec
@@ -74,7 +80,7 @@ def _log_gn_modifier_warnings(collection: bpy.types.Collection) -> list[str]:
                     msg = getattr(warn, "message", str(warn))
                     wtype = getattr(warn, "type", "WARNING")
                     entry = f"[AI Biome Composer] GN {wtype} on {obj.name}.{mod.name}: {msg}"
-                    print(entry)
+                    logger.warning("GN %s on %s.%s: %s", wtype, obj.name, mod.name, msg)
                     logged.append(entry)
         for child in getattr(col, "children", ()):
             _walk(child)
@@ -102,6 +108,7 @@ def build_biome_in_scene(
     col = get_or_create_collection(BIOME_COLLECTION_NAME)
     if replace_existing:
         clear_collection_objects(col)
+        sweep_orphaned_biome_datablocks()
 
     # 1. Terrain material (real triplanar Poly Haven PBR in Photoreal or painterly in Stylized) + LOD Terrain
     terrain_mat = build_terrain_material(
@@ -200,8 +207,8 @@ def build_biome_in_scene(
     try:
         bpy.context.view_layer.update()
         _log_gn_modifier_warnings(col)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Skipping post-build GN warning scan: %s", exc)
 
     return col
 
@@ -430,18 +437,19 @@ def randomize_active_biome_seeds(scene: bpy.types.Scene, new_seed: int) -> bool:
             for idx, layer in enumerate(spec.props):
                 layer.seed = new_seed + (idx + 1) * 53
             props.last_spec_json = json.dumps(spec.to_dict(), indent=2)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not update seed in last_spec_json: %s", exc)
 
     return updated
 
 
 def clear_active_biome(scene: bpy.types.Scene) -> bool:
-    """Delete all generated biome objects from the AI_Biome collection."""
+    """Delete all generated biome objects from the AI_Biome collection and sweep orphaned datablocks."""
     col = bpy.data.collections.get(BIOME_COLLECTION_NAME)
     if col is None:
         return False
     clear_collection_objects(col)
+    sweep_orphaned_biome_datablocks()
     props = getattr(scene, "ai_biome", None)
     if props is not None:
         props.last_biome_name = ""

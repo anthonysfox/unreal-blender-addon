@@ -30,6 +30,7 @@ from .biome_assembler import (
     render_preview_for_critique,
     sync_camera_keepout,
 )
+from .node_utils import logger
 from .polyhaven_client import build_candidate_shortlist
 from .schema import AtmosphereSpec, BiomeSpec, CameraPresetSpec, VisionCritiqueSpec, get_builtin_preset
 
@@ -211,7 +212,8 @@ class AIBIOME_OT_generate(_AsyncAIBaseOperator):
                 self._set_progress("Searching Poly Haven CC0 catalog...")
                 try:
                     candidates = build_candidate_shortlist(prompt)
-                except Exception:
+                except Exception as exc:
+                    logger.warning("Poly Haven catalog lookup failed, continuing procedurally: %s", exc)
                     candidates = None
 
             self._set_progress(f"Designing biome with {model}...")
