@@ -31,6 +31,23 @@ from .node_utils import (
 from .schema import AtmosphereSpec, PropLayerSpec, TerrainMaterialSpec, get_performance_budget
 from .tree_builder import build_hybrid_tree_prototype
 
+_VEGETATED_GROUNDCOVER_STYLES = frozenset({"FOREST_MOSS_FERNS", "MEADOW_GRASS", "AUTUMN_LEAF_LITTER"})
+
+
+def get_trunk_collar_asset_kinds(groundcover_style: str) -> tuple[str, ...]:
+    """Return the biome-appropriate asset kinds allowed in trunk_collar_col for any groundcover_style."""
+    style_key = (groundcover_style or "FOREST_MOSS_FERNS").strip().upper()
+    if style_key == "NONE":
+        return ()
+    if style_key in _VEGETATED_GROUNDCOVER_STYLES:
+        kinds = ["fern", "brush", "herb", "twig", "stone"]
+        if style_key == "AUTUMN_LEAF_LITTER":
+            kinds.append("leaf_litter")
+        return tuple(kinds)
+    # Non-forest biomes (ARID_SCRUB_PEBBLES, SNOW_ICE_SHARDS, VOLCANIC_RUBBLE): biome stones + wood/twig debris ONLY!
+    return ("stone", "twig")
+
+
 def _get_leaf_uv_layer(bm: bmesh.types.BMesh):
     """Return an explicitly named UV layer ('leaf_uv') readable by ShaderNodeUVMap on Cycles GN instances."""
     return bm.loops.layers.uv.get("leaf_uv") or bm.loops.layers.uv.new("leaf_uv")
@@ -1435,11 +1452,13 @@ def build_prop_collection(
         sprig_col.hide_viewport = True
         sprig_col.hide_render = True
         foliage_kind = "conifer" if layer.archetype == "CONIFER_TREE" else "broadleaf"
-        crown_shape = layer.crown_shape
-        if layer.archetype == "DEAD_TREE":
-            crown_shape = "DEAD_SNAG"
-        elif layer.archetype == "CONIFER_TREE" and crown_shape == "BROADLEAF_DOME":
-            crown_shape = "CONIFER_SPIRE"
+        crown_shape = (layer.crown_shape or "").strip().upper()
+        if not crown_shape:
+            crown_shape = (
+                "DEAD_SNAG"
+                if layer.archetype == "DEAD_TREE"
+                else ("CONIFER_SPIRE" if layer.archetype == "CONIFER_TREE" else "BROADLEAF_DOME")
+            )
 
         for v_idx in range(variants):
             proto_seed = layer.seed * 31 + v_idx * 97 + 7
@@ -1597,38 +1616,52 @@ def _build_aux_ecology_collections(
         bf_mesh.transform(Matrix.Diagonal((1.15, 1.15, 1.25, 1.0)))
         link_object_exclusively(bpy.data.objects.new(bf_mesh.name, bf_mesh), bank_reeds_col)
 
-    # 3b. Fuller Trunk-Base Collar Dressing (0.45-0.75m arching ferns, low woody brush sprigs, herbs, stones, twigs)
+    # 3b. Biome-gated Trunk-Base Collar Dressing:
+    #     - Vegetated styles (FOREST_MOSS_FERNS, MEADOW_GRASS, AUTUMN_LEAF_LITTER): ferns, brush, herbs, stones, twigs
+    #     - Arid / Snow / Volcanic styles: biome-matched stones & weathered twigs ONLY (no green forest ferns/herbs!)
     trunk_collar_col: bpy.types.Collection | None = None
-    if style_key != "NONE":
+    collar_kinds = get_trunk_collar_asset_kinds(style_key)
+    if collar_kinds:
         trunk_collar_col = get_or_create_collection(f"{prefix}_Trunk_Collar", parent=parent_collection)
         trunk_collar_col.hide_viewport = True
         trunk_collar_col.hide_render = True
-        fern_mat = secondary_gc_mat if style_key == "AUTUMN_LEAF_LITTER" else primary_gc_mat
-        rng_tc1 = random.Random(8801)
-        tc_fern = _build_fern_rosette_mesh(f"{prefix}_CollarFern", rng_tc1, is_stylized=is_stylized, materials=(fern_mat,))
-        tc_fern.transform(Matrix.Diagonal((1.28, 1.28, 1.38, 1.0)))  # ~0.45-0.65m taller trunk-hugging ferns
-        link_object_exclusively(bpy.data.objects.new(tc_fern.name, tc_fern), trunk_collar_col)
-        rng_tc_br = random.Random(8829)
-        tc_brush = _build_shrub_mesh(f"{prefix}_CollarBrush", rng_tc_br, is_stylized=is_stylized, materials=(twig_mat, fern_mat))
-        tc_brush.transform(Matrix.Diagonal((0.46, 0.46, 0.44, 1.0)))  # ~0.45-0.72m low woody brush sprig
-        link_object_exclusively(bpy.data.objects.new(tc_brush.name, tc_brush), trunk_collar_col)
-        rng_tc2 = random.Random(8843)
-        tc_herb = _build_herb_cluster_mesh(f"{prefix}_CollarHerb", rng_tc2, materials=(herb_mat,))
-        link_object_exclusively(bpy.data.objects.new(tc_herb.name, tc_herb), trunk_collar_col)
-        rng_tw = random.Random(8911)
-        tw_mesh = _build_fallen_twig_mesh(f"{prefix}_CollarTwig", rng_tw, materials=(twig_mat,))
-        link_object_exclusively(bpy.data.objects.new(tw_mesh.name, tw_mesh), trunk_collar_col)
-        rng_st = random.Random(8953)
-        st_mesh = _build_shore_rock_mesh(
-            f"{prefix}_CollarStone",
-            rng_st,
-            is_stylized=is_stylized,
-            variant=2,
-            materials=(dry_stone_mat,),
-        )
-        st_mesh.transform(Matrix.Diagonal((0.55, 0.55, 0.50, 1.0)))
-        link_object_exclusively(bpy.data.objects.new(st_mesh.name, st_mesh), trunk_collar_col)
-        if style_key == "AUTUMN_LEAF_LITTER":
+        if "fern" in collar_kinds:
+            fern_mat = secondary_gc_mat if style_key == "AUTUMN_LEAF_LITTER" else primary_gc_mat
+            rng_tc1 = random.Random(8801)
+            tc_fern = _build_fern_rosette_mesh(f"{prefix}_CollarFern", rng_tc1, is_stylized=is_stylized, materials=(fern_mat,))
+            tc_fern.transform(Matrix.Diagonal((1.28, 1.28, 1.38, 1.0)))
+            link_object_exclusively(bpy.data.objects.new(tc_fern.name, tc_fern), trunk_collar_col)
+        if "brush" in collar_kinds:
+            fern_mat = secondary_gc_mat if style_key == "AUTUMN_LEAF_LITTER" else primary_gc_mat
+            rng_tc_br = random.Random(8829)
+            tc_brush = _build_shrub_mesh(f"{prefix}_CollarBrush", rng_tc_br, is_stylized=is_stylized, materials=(twig_mat, fern_mat))
+            tc_brush.transform(Matrix.Diagonal((0.46, 0.46, 0.44, 1.0)))
+            link_object_exclusively(bpy.data.objects.new(tc_brush.name, tc_brush), trunk_collar_col)
+        if "herb" in collar_kinds:
+            rng_tc2 = random.Random(8843)
+            tc_herb = _build_herb_cluster_mesh(f"{prefix}_CollarHerb", rng_tc2, materials=(herb_mat,))
+            link_object_exclusively(bpy.data.objects.new(tc_herb.name, tc_herb), trunk_collar_col)
+        if "twig" in collar_kinds:
+            rng_tw = random.Random(8911)
+            tw_mesh = _build_fallen_twig_mesh(f"{prefix}_CollarTwig", rng_tw, materials=(twig_mat,))
+            link_object_exclusively(bpy.data.objects.new(tw_mesh.name, tw_mesh), trunk_collar_col)
+        if "stone" in collar_kinds:
+            collar_stone_mat = (
+                primary_gc_mat
+                if style_key in {"ARID_SCRUB_PEBBLES", "VOLCANIC_RUBBLE"}
+                else (secondary_gc_mat if style_key == "SNOW_ICE_SHARDS" else dry_stone_mat)
+            )
+            rng_st = random.Random(8953)
+            st_mesh = _build_shore_rock_mesh(
+                f"{prefix}_CollarStone",
+                rng_st,
+                is_stylized=is_stylized,
+                variant=2,
+                materials=(collar_stone_mat,),
+            )
+            st_mesh.transform(Matrix.Diagonal((0.55, 0.55, 0.50, 1.0)))
+            link_object_exclusively(bpy.data.objects.new(st_mesh.name, st_mesh), trunk_collar_col)
+        if "leaf_litter" in collar_kinds:
             rng_al = random.Random(8977)
             al_mesh = _build_leaf_litter_mesh(f"{prefix}_CollarLeaves", rng_al, materials=(primary_gc_mat,))
             link_object_exclusively(bpy.data.objects.new(al_mesh.name, al_mesh), trunk_collar_col)
@@ -2496,8 +2529,6 @@ def create_ecosystem_node_group(
         # Guarantee practical bank placement for order-1 hero landmarks on hilly basins (reliable 3-6 anchors)
         eff_max_slope = max(layer.max_slope_deg, 30.0) if layer.scatter_order == 1 else layer.max_slope_deg
         eff_density = max(layer.density, 0.004) if (layer.scatter_order == 1 and eff_min_dist >= 10.0) else layer.density
-        # Let forested canopy trees crest surrounding hill rims organically instead of stopping on a bare berm!
-        eff_max_h = max(layer.max_height_ratio, 0.92) if (layer.scatter_order == 2 and layer.max_height_ratio >= 0.75) else layer.max_height_ratio
 
         inst_out, pts_out = _build_scatter_branch(
             prop_col=col,
@@ -2506,7 +2537,7 @@ def create_ecosystem_node_group(
             min_scale=layer.min_scale,
             max_scale=layer.max_scale,
             min_h=layer.min_height_ratio,
-            max_h=eff_max_h,
+            max_h=layer.max_height_ratio,
             max_slope=eff_max_slope,
             align_to_normal=layer.align_to_normal,
             seed_offset=seed_step,
