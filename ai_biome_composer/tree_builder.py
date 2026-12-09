@@ -658,8 +658,6 @@ def _get_or_create_sprig_prototype(
 
     obj = bpy.data.objects.new(obj_name, mesh)
     link_object_exclusively(obj, collection)
-    obj.hide_viewport = True
-    obj.hide_render = True
     return obj
 
 
@@ -815,12 +813,18 @@ def create_tree_skin_node_group(
     # ------------------------------------------------------------------
     # 2. CurveToMesh + Store Continuous "bark_uv" + Fluted Radial Bark Disp
     # ------------------------------------------------------------------
+    c2m_rad = nodes.new("GeometryNodeInputRadius")
+    c2m_rad.location = (-240, 40)
+
     c2m = nodes.new("GeometryNodeCurveToMesh")
     c2m.location = (20, 220)
     if "Fill Caps" in c2m.inputs:
-        c2m.inputs["Fill Caps"].default_value = True
+        c2m.inputs["Fill Caps"].default_value = False
     links.new(store_v.outputs["Geometry"], c2m.inputs["Curve"])
     links.new(store_u.outputs["Geometry"], c2m.inputs["Profile Curve"])
+    # Blender 5.0+ GeometryNodeCurveToMesh uses an explicit Scale socket (default 1.0) rather than implicit curve radius!
+    if "Scale" in c2m.inputs:
+        links.new(c2m_rad.outputs["Radius"], c2m.inputs["Scale"])
 
     read_u = nodes.new("GeometryNodeInputNamedAttribute")
     read_u.data_type = "FLOAT"
@@ -945,14 +949,15 @@ def create_tree_skin_node_group(
     links.new(set_rad.outputs["Curve"], c2p.inputs["Curve"])
     links.new(pt_spacing.outputs["Value"], c2p.inputs["Length"])
 
-    # Keep only outer branches & terminal twigs (Radius <= 0.105m AND Z > 2.2m)
+    # Keep only outer branches & terminal twigs (Radius <= 0.105m AND Z > 2.0m)
     pt_rad = nodes.new("GeometryNodeInputRadius")
     pt_rad.location = (-40, -760)
-    rad_too_thick = nodes.new("ShaderNodeMath")
+    rad_too_thick = nodes.new("FunctionNodeCompare")
+    rad_too_thick.data_type = "FLOAT"
     rad_too_thick.operation = "GREATER_THAN"
     rad_too_thick.location = (180, -760)
-    rad_too_thick.inputs[1].default_value = 0.105
-    links.new(pt_rad.outputs["Radius"], rad_too_thick.inputs[0])
+    links.new(pt_rad.outputs["Radius"], get_socket(rad_too_thick.inputs, "A", socket_type="VALUE"))
+    get_socket(rad_too_thick.inputs, "B", socket_type="VALUE").default_value = 0.105
 
     pt_pos = nodes.new("GeometryNodeInputPosition")
     pt_pos.location = (-40, -920)
@@ -960,17 +965,18 @@ def create_tree_skin_node_group(
     pt_sep.location = (140, -920)
     links.new(pt_pos.outputs["Position"], pt_sep.inputs["Vector"])
 
-    too_low = nodes.new("ShaderNodeMath")
+    too_low = nodes.new("FunctionNodeCompare")
+    too_low.data_type = "FLOAT"
     too_low.operation = "LESS_THAN"
     too_low.location = (320, -920)
-    too_low.inputs[1].default_value = 2.0
-    links.new(pt_sep.outputs["Z"], too_low.inputs[0])
+    links.new(pt_sep.outputs["Z"], get_socket(too_low.inputs, "A", socket_type="VALUE"))
+    get_socket(too_low.inputs, "B", socket_type="VALUE").default_value = 2.0
 
     del_branch = nodes.new("FunctionNodeBooleanMath")
     del_branch.operation = "OR"
     del_branch.location = (480, -820)
-    links.new(rad_too_thick.outputs["Value"], del_branch.inputs[0])
-    links.new(too_low.outputs["Value"], del_branch.inputs[1])
+    links.new(rad_too_thick.outputs["Result"], del_branch.inputs[0])
+    links.new(too_low.outputs["Result"], del_branch.inputs[1])
 
     twig_pts = nodes.new("GeometryNodeDeleteGeometry")
     twig_pts.location = (660, -500)
@@ -1022,16 +1028,20 @@ def create_tree_skin_node_group(
 
     rand_rot = nodes.new("FunctionNodeRandomValue")
     rand_rot.data_type = "FLOAT_VECTOR"
-    rand_rot.location = (660, -1300)
+    rand_rot.location = (480, -1300)
     get_socket(rand_rot.inputs, "Min", socket_type="VECTOR").default_value = (-1.15, -0.75, -1.65)
     get_socket(rand_rot.inputs, "Max", socket_type="VECTOR").default_value = (1.15, 0.75, 1.65)
     links.new(group_in.outputs["Seed"], rand_rot.inputs["Seed"])
+
+    rand_rot_euler = nodes.new("FunctionNodeEulerToRotation")
+    rand_rot_euler.location = (680, -1300)
+    links.new(get_socket(rand_rot.outputs, "Value", socket_type="VECTOR"), rand_rot_euler.inputs["Euler"])
 
     comb_rot = nodes.new("FunctionNodeRotateRotation")
     comb_rot.rotation_space = "LOCAL"
     comb_rot.location = (880, -1120)
     links.new(align_rot.outputs["Rotation"], comb_rot.inputs["Rotation"])
-    links.new(get_socket(rand_rot.outputs, "Value", socket_type="VECTOR"), comb_rot.inputs["Rotate By"])
+    links.new(rand_rot_euler.outputs["Rotation"], comb_rot.inputs["Rotate By"])
 
     # Randomized sprig scale (0.72..1.28 * Leaf Size -> ~0.40..0.72m sprig clusters)
     rand_sc = nodes.new("FunctionNodeRandomValue")
@@ -1095,12 +1105,13 @@ def create_tree_skin_node_group(
     links.new(store_canopy_nrm.outputs["Geometry"], leaf_mat.inputs["Geometry"])
     links.new(group_in.outputs["Foliage Material"], leaf_mat.inputs["Material"])
 
-    # Gate foliage completely off when Leaf Density <= 0.01 (e.g. DEAD_SNAG)
-    has_leaves = nodes.new("ShaderNodeMath")
+    # Gate foliage completely off when Leaf Density <= 0.01 (e.g. DEAD_SNAG) using strict BOOLEAN Compare
+    has_leaves = nodes.new("FunctionNodeCompare")
+    has_leaves.data_type = "FLOAT"
     has_leaves.operation = "GREATER_THAN"
     has_leaves.location = (1720, -140)
-    has_leaves.inputs[1].default_value = 0.01
-    links.new(group_in.outputs["Leaf Density"], has_leaves.inputs[0])
+    links.new(group_in.outputs["Leaf Density"], get_socket(has_leaves.inputs, "A", socket_type="VALUE"))
+    get_socket(has_leaves.inputs, "B", socket_type="VALUE").default_value = 0.01
 
     join_all = nodes.new("GeometryNodeJoinGeometry")
     join_all.location = (1940, 120)
@@ -1110,7 +1121,7 @@ def create_tree_skin_node_group(
     out_switch = nodes.new("GeometryNodeSwitch")
     out_switch.input_type = "GEOMETRY"
     out_switch.location = (2060, 0)
-    links.new(has_leaves.outputs["Value"], out_switch.inputs["Switch"])
+    links.new(has_leaves.outputs["Result"], out_switch.inputs["Switch"])
     links.new(bark_mat.outputs["Geometry"], get_socket(out_switch.inputs, "False", socket_type="GEOMETRY"))
     links.new(join_all.outputs["Geometry"], get_socket(out_switch.inputs, "True", socket_type="GEOMETRY"))
 
@@ -1146,8 +1157,6 @@ def build_hybrid_tree_prototype(
 
     obj = bpy.data.objects.new(name, curve_data)
     link_object_exclusively(obj, collection)
-    obj.hide_viewport = True
-    obj.hide_render = True
     # Store footprint metadata directly on prototype for fast collision-radius lookup in prop_builder
     obj["ai_tree_trunk_radius"] = float(skeleton.root_radius)
     obj["ai_tree_crown_radius"] = float(skeleton.bounds_xy_radius)
