@@ -1879,6 +1879,8 @@ def create_ecosystem_node_group(
     add_interface_socket(ng, "Density Multiplier", "INPUT", "NodeSocketFloat", default_value=1.0, min_value=0.1, max_value=3.0)
     add_interface_socket(ng, "Scale Multiplier", "INPUT", "NodeSocketFloat", default_value=1.0, min_value=0.2, max_value=2.5)
     add_interface_socket(ng, "Seed", "INPUT", "NodeSocketInt", default_value=int(base_seed), min_value=0, max_value=100000)
+    add_interface_socket(ng, "Camera Position", "INPUT", "NodeSocketVector", default_value=(0.0, -40.0, 4.0))
+    add_interface_socket(ng, "Camera Keepout Radius", "INPUT", "NodeSocketFloat", default_value=4.5, min_value=0.0, max_value=20.0)
 
     nodes = ng.nodes
     links = ng.links
@@ -1997,6 +1999,7 @@ def create_ecosystem_node_group(
         clump_from_max: float = 0.62,
         clump_to_min: float = 0.02,
         clump_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        apply_camera_keepout: bool = False,
     ) -> tuple[Any, Any]:
         """Build one complete ecologically-aware scatter branch returning (instances_geo, placed_points_geo)."""
         # 1. Selection mask
@@ -2135,6 +2138,44 @@ def create_ecosystem_node_group(
         links.new(dist.outputs["Points"], store_norm.inputs["Geometry"])
         links.new(dist.outputs["Normal"], get_socket(store_norm.inputs, "Value", socket_type="VECTOR"))
         pts_geo = store_norm.outputs["Geometry"]
+
+        # 3b. Camera Keepout Bubble (deletes tall/mid props within Camera Keepout Radius of Camera Position)
+        if apply_camera_keepout:
+            cam_pt_pos = nodes.new("GeometryNodeInputPosition")
+            cam_pt_pos.location = (60, y_row - 360)
+
+            cam_dist = nodes.new("ShaderNodeVectorMath")
+            cam_dist.operation = "DISTANCE"
+            cam_dist.location = (240, y_row - 360)
+            links.new(cam_pt_pos.outputs["Position"], cam_dist.inputs[0])
+            links.new(group_in.outputs["Camera Position"], cam_dist.inputs[1])
+
+            cam_too_close = nodes.new("FunctionNodeCompare")
+            cam_too_close.data_type = "FLOAT"
+            cam_too_close.operation = "LESS_THAN"
+            cam_too_close.location = (440, y_row - 360)
+            links.new(cam_dist.outputs["Value"], get_socket(cam_too_close.inputs, "A", socket_type="VALUE"))
+            links.new(group_in.outputs["Camera Keepout Radius"], get_socket(cam_too_close.inputs, "B", socket_type="VALUE"))
+
+            cam_rad_active = nodes.new("FunctionNodeCompare")
+            cam_rad_active.data_type = "FLOAT"
+            cam_rad_active.operation = "GREATER_THAN"
+            cam_rad_active.location = (440, y_row - 520)
+            links.new(group_in.outputs["Camera Keepout Radius"], get_socket(cam_rad_active.inputs, "A", socket_type="VALUE"))
+            get_socket(cam_rad_active.inputs, "B", socket_type="VALUE").default_value = 0.01
+
+            cam_del_cond = nodes.new("FunctionNodeBooleanMath")
+            cam_del_cond.operation = "AND"
+            cam_del_cond.location = (620, y_row - 420)
+            links.new(cam_too_close.outputs["Result"], cam_del_cond.inputs[0])
+            links.new(cam_rad_active.outputs["Result"], cam_del_cond.inputs[1])
+
+            del_cam_keepout = nodes.new("GeometryNodeDeleteGeometry")
+            del_cam_keepout.domain = "POINT"
+            del_cam_keepout.location = (760, y_row - 360)
+            links.new(pts_geo, del_cam_keepout.inputs["Geometry"])
+            links.new(cam_del_cond.outputs["Boolean"], del_cam_keepout.inputs["Selection"])
+            pts_geo = del_cam_keepout.outputs["Geometry"]
 
         # 4. Anti-overlap deletion against upstream obstacle points
         if avoid_points is not None:
@@ -2470,6 +2511,7 @@ def create_ecosystem_node_group(
             attract_max_dist=max(3.8, footprint_clearance * 2.6),
             moisture_or_canopy_affinity=canopy_ref if rule == "UNDER_CANOPY" else None,
             moisture_only=(rule == "MOIST_HOLLOWS"),
+            apply_camera_keepout=(layer.scatter_order in {1, 2, 3}),
         )
         all_instances.append(inst_out)
         if layer.scatter_order == 1:
@@ -2797,4 +2839,6 @@ def attach_prop_layers(
     set_modifier_input(mod, "Density Multiplier", 1.0)
     set_modifier_input(mod, "Scale Multiplier", 1.0)
     set_modifier_input(mod, "Seed", int(base_seed))
+    set_modifier_input(mod, "Camera Position", (0.0, -40.0, 4.0))
+    set_modifier_input(mod, "Camera Keepout Radius", 4.5)
     return [mod]

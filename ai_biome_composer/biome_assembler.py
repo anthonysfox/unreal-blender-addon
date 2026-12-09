@@ -29,6 +29,34 @@ BIOME_COLLECTION_NAME = "AI_Biome"
 TERRAIN_OBJECT_NAME = "AI_Biome_Terrain"
 
 
+def sync_camera_keepout(
+    scene: bpy.types.Scene | None = None,
+    camera_location: tuple[float, float, float] | None = None,
+    keepout_radius: float | None = None,
+) -> bool:
+    """Update Camera Position (and optional keepout radius) on AI_Biome_Ecosystem via Blender 5.x-safe set_modifier_input."""
+    terrain_obj = bpy.data.objects.get(TERRAIN_OBJECT_NAME)
+    if terrain_obj is None:
+        return False
+    eco_mod = terrain_obj.modifiers.get("AI_Biome_Ecosystem")
+    if eco_mod is None:
+        return False
+
+    loc = camera_location
+    if loc is None:
+        cam = bpy.data.objects.get("AI_Biome_Camera") or (getattr(scene, "camera", None) if scene else None)
+        if cam is None:
+            return False
+        loc = (float(cam.location.x), float(cam.location.y), float(cam.location.z))
+    else:
+        loc = (float(loc[0]), float(loc[1]), float(loc[2]))
+
+    ok = set_modifier_input(eco_mod, "Camera Position", loc)
+    if keepout_radius is not None:
+        set_modifier_input(eco_mod, "Camera Keepout Radius", float(keepout_radius))
+    return ok
+
+
 def _log_gn_modifier_warnings(collection: bpy.types.Collection) -> list[str]:
     """Inspect Blender 5.2+/5.3 node_warnings on generated Geometry Nodes modifiers for instant console diagnostics."""
     logged: list[str] = []
@@ -321,13 +349,14 @@ def apply_vision_critique(
                 set_modifier_input(mod, "Max Scale", layer.max_scale)
         terrain_obj.update_tag()
 
-    # 4. Camera framing adjustments
+    # 4. Camera framing adjustments + sync Camera Keepout Bubble
     cam = bpy.data.objects.get("AI_Biome_Camera") or scene.camera
     if cam is not None and cam.type == "CAMERA":
         if abs(critique.camera_height_delta) > 0.05:
             cam.location.z += critique.camera_height_delta
         if abs(critique.camera_pitch_delta_deg) > 0.2:
             cam.rotation_euler.x += math.radians(critique.camera_pitch_delta_deg)
+        sync_camera_keepout(scene, tuple(cam.location))
 
     props = getattr(scene, "ai_biome", None)
     if props is not None:
