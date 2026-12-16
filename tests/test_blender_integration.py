@@ -172,6 +172,144 @@ def run_integration_suite() -> None:
         finally:
             eval_hor.to_mesh_clear()
 
+        # 2c. Verify 360-degree procedural rock_builder produces 100% watertight manifold meshes across all 5 ROCK_GEOLOGIES
+        import random
+        import bmesh
+        from ai_biome_composer.blender.props.rock_builder import (
+            build_geology_boulder_mesh,
+            build_geology_spire_mesh,
+        )
+        from ai_biome_composer.blender.props.scan_importer import _is_open_backed_shell
+        from ai_biome_composer.core.schema import ROCK_GEOLOGIES
+
+        for idx, geol in enumerate(ROCK_GEOLOGIES):
+            for kind, fn in (("boulder", build_geology_boulder_mesh), ("spire", build_geology_spire_mesh)):
+                rng = random.Random(500 + idx * 31 + (0 if kind == "boulder" else 17))
+                rock_mesh = fn(
+                    f"Test_{geol}_{kind}",
+                    rng,
+                    rock_geology=geol,
+                    angularity=0.75 if geol in {"VOLCANIC_BASALT", "SHARP_SLATE"} else 0.45,
+                    stratification=0.80 if geol == "SEDIMENTARY_LAYERED" else 0.30,
+                    is_stylized=False,
+                    performance_tier="BALANCED",
+                )
+                _assert(len(rock_mesh.polygons) > 20, f"{geol} {kind} has too few faces ({len(rock_mesh.polygons)})")
+                bm_chk = bmesh.new()
+                bm_chk.from_mesh(rock_mesh)
+                open_edges = sum(1 for e in bm_chk.edges if e.is_boundary)
+                zs = [v.co.z for v in bm_chk.verts]
+                bm_chk.free()
+                _assert(open_edges == 0, f"{geol} {kind} is NOT watertight: {open_edges} open boundary edges!")
+                _assert(min(zs) < -0.10, f"{geol} {kind} not slope-grounded below Z=0 (min_z={min(zs):.3f})")
+                _assert(max(zs) > 0.35, f"{geol} {kind} too flat above ground (max_z={max(zs):.3f})")
+                _assert(not _is_open_backed_shell(rock_mesh), f"Closed {geol} {kind} falsely flagged as open-backed shell")
+                bpy.data.meshes.remove(rock_mesh)
+
+        # Verify _is_open_backed_shell detects a synthetic hollow 2.5D half-sphere shell
+        bm_shell = bmesh.new()
+        bmesh.ops.create_icosphere(bm_shell, subdivisions=3, radius=1.5)
+        bmesh.ops.delete(bm_shell, geom=[f for f in bm_shell.faces if f.calc_center_median().y < 0.0], context="FACES")
+        shell_mesh = bpy.data.meshes.new("Test_Hollow_Cliff_Shell")
+        bm_shell.to_mesh(shell_mesh)
+        bm_shell.free()
+        _assert(_is_open_backed_shell(shell_mesh, obj_name="cliff_scan_01"), "Hollow half-sphere shell was NOT rejected!")
+        bpy.data.meshes.remove(shell_mesh)
+
+        # 2d. Verify spatial composition: PATH spline, HERO_CLEARING zone, SINGLE_HERO placement, and zero GN warnings
+        composed_spec = BiomeSpec.from_dict(
+            {
+                "biome_name": "Forest Trail Shrine",
+                "groundcover_style": "FOREST_MOSS_FERNS",
+                "terrain": {"landform_type": "ROLLING_PLAINS", "size": 160.0, "height_scale": 18.0},
+                "atmosphere": {"water_type": "NONE", "water_level_ratio": 0.0},
+                "splines": [
+                    {"role": "PATH", "points_xy": [[0.0, -0.75], [0.06, -0.35], [0.0, 0.05]], "width_m": 4.0, "carve_depth": 0.35},
+                ],
+                "zones": [
+                    {"role": "HERO_CLEARING", "center_xy": [0.0, 0.05], "radius_m": 13.0, "flatten_strength": 0.65},
+                ],
+                "composition": {
+                    "focal_point_xy": [0.0, 0.05],
+                    "camera_approach_xy": [0.0, -0.60],
+                    "camera_style": "LOW_ANGLE_HERO",
+                    "lighting_relation": "SIDE_RAKING",
+                },
+                "props": [
+                    {"name": "HeroShrine", "archetype": "RUIN_PILLAR", "scatter_order": 1, "placement_rule": "SINGLE_HERO"},
+                    {"name": "ForestTrees", "archetype": "BROADLEAF_TREE", "scatter_order": 2, "density": 0.015},
+                ],
+            }
+        )
+        comp_col = build_biome_in_scene(
+            scene=scene,
+            spec=composed_spec,
+            style_mode="PHOTOREAL",
+            performance_tier="FAST",
+            optimize_render=True,
+            create_camera=True,
+            replace_existing=True,
+        )
+        bpy.context.view_layer.update()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        comp_warnings = _log_gn_modifier_warnings(comp_col)
+        _assert(len(comp_warnings) == 0, f"Composed spline/SINGLE_HERO biome produced GN warnings: {comp_warnings}")
+        _assert(bpy.data.objects.get("AI_Biome_Spline_Path") is not None, "AI_Biome_Spline_Path curve missing")
+        _assert(bpy.data.objects.get("AI_Biome_Hero_Clearing") is not None, "AI_Biome_Hero_Clearing empty missing")
+        t_eval = bpy.data.objects["AI_Biome_Terrain"].evaluated_get(depsgraph)
+        t_mesh = t_eval.to_mesh()
+        try:
+            _assert("biome_path_mask" in t_mesh.attributes, "Missing evaluated biome_path_mask attribute")
+            _assert("biome_clearing_mask" in t_mesh.attributes, "Missing evaluated biome_clearing_mask attribute")
+        finally:
+            t_eval.to_mesh_clear()
+
+        # 2e. Verify surface_story GN sockets + UE5 Pack Export (16-bit PNG, masks, layout.json)
+        import struct
+        from ai_biome_composer.blender.node_graph import get_modifier_input
+        from ai_biome_composer.export.ue5_exporter import export_ue5_pack
+
+        eco_mod = bpy.data.objects["AI_Biome_Terrain"].modifiers.get("AI_Biome_Ecosystem")
+        _assert(eco_mod is not None and eco_mod.node_group is not None, "AI_Biome_Ecosystem modifier missing")
+        iface_names = {
+            item.name
+            for item in eco_mod.node_group.interface.items_tree
+            if getattr(item, "item_type", "") == "SOCKET"
+        }
+        for sock_name in ("Wind Direction Deg", "Wind Strength", "Patch Dryness", "Decay Ratio"):
+            _assert(sock_name in iface_names, f"Missing surface_story GN socket: {sock_name}")
+            _assert(get_modifier_input(eco_mod, sock_name) is not None, f"Unreadable surface_story GN socket: {sock_name}")
+
+        ue5_out = Path(_TMP_CACHE.name) / "ue5_pack_smoke"
+        ue5_summary = export_ue5_pack(output_dir=str(ue5_out), resolution=505, spec=composed_spec)
+        expected_files = (
+            "heightmap.png",
+            "mask_path.png",
+            "mask_shoreline.png",
+            "mask_clearing.png",
+            "mask_slope.png",
+            "mask_moisture.png",
+            "layout.json",
+            "biome_spec.json",
+            "import_to_unreal.py",
+            "ue5_landscape_material.py",
+        )
+        for fname in expected_files:
+            fpath = ue5_out / fname
+            _assert(fpath.is_file() and fpath.stat().st_size > 0, f"UE5 export missing or empty file: {fname}")
+
+        png_bytes = (ue5_out / "heightmap.png").read_bytes()
+        _assert(png_bytes[:8] == b"\x89PNG\r\n\x1a\n", "heightmap.png invalid PNG signature")
+        _assert(png_bytes[12:16] == b"IHDR", "heightmap.png missing IHDR chunk")
+        w, h, bit_depth, color_type = struct.unpack(">IIBB", png_bytes[16:26])
+        _assert((w, h, bit_depth, color_type) == (505, 505, 16, 0), f"Unexpected heightmap IHDR: {(w, h, bit_depth, color_type)}")
+
+        layout = json.loads(Path(ue5_summary["layout_path"]).read_text(encoding="utf-8"))
+        _assert(layout["format"] == "ai_biome_composer.ue5_landscape_pack", f"Unexpected UE5 layout format: {layout.get('format')}")
+        _assert(layout["landscape"]["scale_z_cm"] > 0.0, "UE5 layout scale_z_cm must be positive")
+        _assert(len(layout.get("splines") or []) >= 1, "UE5 layout missing exported PATH spline")
+        _assert(layout.get("hero_clearing") is not None, "UE5 layout missing exported hero_clearing")
+
         # 3. Clean teardown removes biome objects without error
         clear_active_biome(scene)
         _assert(bpy.data.objects.get("AI_Biome_Terrain") is None, "AI_Biome_Terrain survived clear_active_biome()")

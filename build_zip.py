@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 PKG_DIR = ROOT / "ai_biome_composer"
 OUT_DIR = ROOT / "dist"
-OUT_ZIP = OUT_DIR / "ai_biome_composer-1.3.0-blender5.zip"
+OUT_ZIP = OUT_DIR / "ai_biome_composer-1.4.0-blender5.zip"
 
 
 def build_extension_zip() -> Path:

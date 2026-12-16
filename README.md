@@ -43,6 +43,13 @@ Every generated biome is 100% native, editable Blender data organized inside an 
   - Optional procedural **Water / Lava / Ice** surface plane + auto-framed **Hero Camera** raycasted safely above the terrain.
 - **Relight Only Mode**:
   - Keep your terrain and props while asking Vercel AI (with text or a reference photo) to transform the time of day, weather, fog, and lighting mood.
+- **Geology-Driven 360° Procedural Rocks & ambientCG / Wikimedia References**:
+  - Generates 100% watertight 360° procedural rock boulders, spires, and cliff ledges across 5 geological profiles (`SEDIMENTARY_LAYERED`, `VOLCANIC_BASALT`, `GRANITE_ROUNDED`, `SHARP_SLATE`, `LIMESTONE_KARST`) with real PBR maps (Poly Haven + ambientCG) and up to 3 mood/style reference images (or fetched Wikimedia Commons references).
+- **Spatial Composition & Micro-Environment `surface_story`**:
+  - Supports live `PATH` / `RIVER` / `RIDGE` splines, `HERO_CLEARING` zones with `SINGLE_HERO` landmark placement, pure-Python hydraulic & thermal terrain erosion, sapling/mature/veteran tree age classes, shared directional wind lean, patchy dry groundcover breaks, decay pockets, and directional shaded moss.
+- **Unreal Engine 5 Bridge & NAS Asset Pipeline**:
+  - Exports true 16-bit grayscale `heightmap.png`, 8-bit linear `mask_*.png` maps (`path`, `shoreline`, `clearing`, `slope`, `moisture`), exact UE5 landscape scale/location transforms in `layout.json`, `biome_spec.json`, and self-contained UE5 Python importers (`import_to_unreal.py` + `ue5_landscape_material.py`) via the N-Panel or headless `ue5_bridge_worker.py`.
+  - Includes a read-only Fab/Megascans NAS indexer (`core/index_nas_assets.py`) and UE5 catalog/PCG scatter wirer (`export/ue5_catalog_wirer.py`).
 
 ---
 
@@ -52,11 +59,11 @@ Every generated biome is 100% native, editable Blender data organized inside an 
    ```powershell
    python build_zip.py
    ```
-   This outputs `dist/ai_biome_composer-1.3.0-blender5.zip`.
+   This outputs `dist/ai_biome_composer-1.4.0-blender5.zip`.
 2. In **Blender 5.0–5.3+**:
    - Open **Edit → Preferences → Get Extensions**.
    - Click the top-right dropdown (`⌄`) and choose **Install from Disk...**.
-   - Select `dist/ai_biome_composer-1.3.0-blender5.zip`.
+   - Select `dist/ai_biome_composer-1.4.0-blender5.zip`.
 3. Enable online access (needed for Vercel AI Gateway calls):
    - Go to **Edit → Preferences → System → Network** and check **Allow Online Access**.
 4. Configure your Vercel AI Gateway API key:
@@ -86,3 +93,31 @@ Every generated biome is 100% native, editable Blender data organized inside an 
    - Click **New Seed** to shuffle terrain & scatter layouts instantaneously.
    - Tweak the terrain or scatter sliders directly in the **Modifiers** tab on `AI_Biome_Terrain`.
    - Use **Export JSON** / **Import JSON** to save and share biome recipes.
+
+---
+
+## Unreal Engine 5 Export & Import Workflow
+
+1. **Export a Pack from Blender (UI or Headless):**
+   - **In Blender N-Panel:** Expand **Unreal Engine 5 Export**, choose `Resolution` (`505×505`, `1009×1009`, or `2017×2017`), set `Export Directory`, and click **Export UE5 Pack**.
+   - **Headless CLI:**
+     ```powershell
+     blender --background --python ai_biome_composer/export/ue5_bridge_worker.py -- --prompt "misty fjord coast" --out "C:/ue5_exports/fjord" --res 1009
+     blender --background --python ai_biome_composer/export/ue5_bridge_worker.py -- --spec "C:/ue5_exports/fjord/biome_spec.json" --out "C:/ue5_exports/fjord_rebake"
+     blender --background --python ai_biome_composer/export/ue5_bridge_worker.py -- --preset ALPINE_LAKE --out "C:/ue5_exports/alpine" --res 505
+     ```
+2. **One-Click Import in Unreal Engine 5:**
+   - Ensure the **Python Editor Script Plugin** is enabled in your UE5 project.
+   - Run **Tools → Execute Python Script...** and select `<pack>/import_to_unreal.py` (or run `py "C:/path/to/pack/import_to_unreal.py"` in the UE5 Output Log `Cmd` box).
+   - This creates the exact-scale Landscape (`MI_AIBiome_Landscape_Active` wired to your exported masks), water plane, CineCamera, and spline/clearing `TargetPoint` markers.
+3. **Optional — Auto-Wire a NAS Fab/Megascans Library & PCG Scatter:**
+   - Scan your read-only NAS library once to generate `catalog/asset_catalog.json`:
+     ```powershell
+     python ai_biome_composer/core/index_nas_assets.py --root Z:\Megascans
+     ```
+   - In the UE5 Output Log (`Cmd`), preview with `--dry-run` or wire surfaces & PCG scatter directly:
+     ```text
+     py "C:/path/to/blender-addon/ai_biome_composer/export/ue5_catalog_wirer.py" --biome woodland --dry-run
+     py "C:/path/to/blender-addon/ai_biome_composer/export/ue5_catalog_wirer.py" --biome woodland
+     ```
+   - Drop baked tree Static Meshes into `/Game/BiomeLibrary/<domain>/<biome>/Trees/` and re-run `ue5_catalog_wirer.py` to swap them in for placeholder cones.

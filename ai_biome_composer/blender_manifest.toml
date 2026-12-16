@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "ai_biome_composer"
-version = "1.3.0"
+version = "1.4.0"
 name = "AI Biome Composer"
 tagline = "Generate photoreal or stylized terrains, real Poly Haven PBR/3D/HDRI environments, and AI Vision polish"
 maintainer = "AI Biome Composer Contributors"
@@ -16,5 +16,5 @@ license = [
 tags = ["Add Mesh", "Lighting", "Nodes", "Scene"]
 
 [permissions]
-network = "Call Vercel AI Gateway for biome design and critique, and download free CC0 PBR textures, HDRIs, and 3D models from Poly Haven"
-files = "Cache downloaded Poly Haven assets and botanical textures, read reference images, and import or export biome JSON"
+network = "Call Vercel AI Gateway for biome design and critique, download free CC0 PBR textures, HDRIs, and 3D models from Poly Haven and CC0 PBR materials from ambientCG, and optionally fetch Wikimedia Commons reference photos"
+files = "Cache downloaded Poly Haven and ambientCG assets, Wikimedia reference photos, and botanical textures, read reference images, import or export biome JSON, and write Unreal Engine 5 landscape packs (heightmap, masks, layout)"
