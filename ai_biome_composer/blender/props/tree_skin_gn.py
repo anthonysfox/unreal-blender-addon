@@ -8,7 +8,7 @@ import bmesh
 import bpy
 from mathutils import Matrix, Vector
 
-from ...core.tree_skeleton import TreeSkeleton, generate_tree_skeleton
+from ...core.tree_skeleton import TreeSkeleton, generate_tree_skeleton, normalize_age_class, tree_age_root_flare
 from ..node_graph import (
     add_interface_socket,
     get_socket,
@@ -111,6 +111,7 @@ def create_tree_skin_node_group(
     add_interface_socket(ng, "Geometry", "INPUT", "NodeSocketGeometry")
     add_interface_socket(ng, "Geometry", "OUTPUT", "NodeSocketGeometry")
     add_interface_socket(ng, "Bark Thickness", "INPUT", "NodeSocketFloat", default_value=1.0, min_value=0.4, max_value=2.0)
+    add_interface_socket(ng, "Root Flare", "INPUT", "NodeSocketFloat", default_value=1.68, min_value=1.0, max_value=3.0)
     add_interface_socket(ng, "Bark Roughness Disp", "INPUT", "NodeSocketFloat", default_value=0.035, min_value=0.0, max_value=0.15)
     add_interface_socket(ng, "Leaf Density", "INPUT", "NodeSocketFloat", default_value=1.0, min_value=0.0, max_value=3.0)
     add_interface_socket(ng, "Leaf Size", "INPUT", "NodeSocketFloat", default_value=1.0, min_value=0.3, max_value=2.2)
@@ -174,7 +175,8 @@ def create_tree_skin_node_group(
     links.new(group_in.outputs["Geometry"], set_curve_pos.inputs["Geometry"])
     links.new(gnarl_scale.outputs["Vector"], set_curve_pos.inputs["Offset"])
 
-    # Root-base exponential buttress flare (Z = -0.55..1.35m -> 1.68..1.0) * Bark Thickness * spline Radius
+    # Root-base exponential buttress flare (Z = -0.55..1.35m -> Root Flare..1.0) * Bark Thickness * spline Radius
+    # (Root Flare: ~1.40 saplings, 1.68 mature, ~2.15 buttressed old-growth veterans)
     in_rad = nodes.new("GeometryNodeInputRadius")
     in_rad.location = (-1140, 140)
 
@@ -187,6 +189,7 @@ def create_tree_skin_node_group(
     flare_map.inputs["To Min"].default_value = 1.68
     flare_map.inputs["To Max"].default_value = 1.0
     links.new(sep_pos.outputs["Z"], flare_map.inputs["Value"])
+    links.new(group_in.outputs["Root Flare"], flare_map.inputs["To Min"])
 
     rad_thick = nodes.new("ShaderNodeMath")
     rad_thick.operation = "MULTIPLY"
@@ -572,9 +575,11 @@ def build_hybrid_tree_prototype(
     sprig_collection: "bpy.types.Collection",
     foliage_kind: str = "broadleaf",
     is_stylized: bool = False,
+    age_class: str = "MATURE",
 ) -> "bpy.types.Object":
     """Create a hybrid Curve prototype object with Space Colonization skeleton + live AI_Tree_Skin_GN modifier."""
-    skeleton = generate_tree_skeleton(crown_shape=crown_shape, seed=seed)
+    age_key = normalize_age_class(age_class)
+    skeleton = generate_tree_skeleton(crown_shape=crown_shape, seed=seed, age_class=age_key)
 
     curve_data = bpy.data.curves.new(name=f"{name}_Curve", type="CURVE")
     curve_data.dimensions = "3D"
@@ -605,6 +610,10 @@ def build_hybrid_tree_prototype(
     ng = bpy.data.node_groups.get(group_name)
     # Rebuild shared node group if missing or if its sprig ObjectInfo reference went stale after Clear Biome
     needs_rebuild = ng is None
+    if ng is not None and "Root Flare" not in {
+        getattr(item, "name", "") for item in ng.interface.items_tree if getattr(item, "in_out", "") == "INPUT"
+    }:
+        needs_rebuild = True  # group saved by an older add-on version without the per-age root flare input
     if ng is not None and sprig_obj is not None:
         obj_info_nodes = [n for n in ng.nodes if n.bl_idname == "GeometryNodeObjectInfo"]
         if not obj_info_nodes or obj_info_nodes[0].inputs["Object"].default_value != sprig_obj:
@@ -620,8 +629,11 @@ def build_hybrid_tree_prototype(
     leaf_size = 0.92 if crown_shape == "JAPANESE_MAPLE" else (0.85 if crown_shape == "CONIFER_SPIRE" else 1.05)
     droop = 0.52 if crown_shape == "WEEPING" else (0.35 if crown_shape == "CONIFER_SPIRE" else 0.18)
 
-    set_modifier_input(mod, "Bark Thickness", 1.0)
-    set_modifier_input(mod, "Bark Roughness Disp", 0.015 if is_stylized else 0.038)
+    bark_thick = 1.08 if age_key == "VETERAN" else (0.94 if age_key == "SAPLING" else 1.0)
+    bark_disp = 0.015 if is_stylized else (0.052 if age_key == "VETERAN" else 0.038)
+    set_modifier_input(mod, "Bark Thickness", bark_thick)
+    set_modifier_input(mod, "Root Flare", tree_age_root_flare(age_key))
+    set_modifier_input(mod, "Bark Roughness Disp", bark_disp)
     set_modifier_input(mod, "Leaf Density", leaf_density)
     set_modifier_input(mod, "Leaf Size", leaf_size)
     set_modifier_input(mod, "Twig Droop", droop)

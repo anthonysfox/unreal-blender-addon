@@ -15,7 +15,7 @@ from ..core.camera_scoring import (
     score_camera_candidate,
     select_top_distinct_cameras,
 )
-from ..core.schema import AtmosphereSpec, CameraPresetSpec, PropLayerSpec, TerrainSpec
+from ..core.schema import AtmosphereSpec, CameraPresetSpec, CompositionSpec, PropLayerSpec, TerrainSpec
 from .node_graph import link_object_exclusively
 
 logger = logging.getLogger("ai_biome_composer")
@@ -171,10 +171,62 @@ def _generate_camera_candidates(
     has_surface: bool,
     water_z: float,
     sample_ground_fn: Any,
+    composition: CompositionSpec | None = None,
 ) -> list[tuple[str, "Vector", "Vector", "Vector | None"]]:
-    """Generate 24-36 candidate viewpoints across Hero Landmark, Shoreline/Coastal/Open Vista, and Valley Overlook."""
+    """Generate 24-36 candidate viewpoints across Composition Intent, Hero Landmark, Shoreline, and Valley Overlook."""
     raw_candidates: list[tuple[str, Vector, Vector, Vector | None]] = []
     interior_lim = terrain_spec.size * 0.38
+
+    # Archetype 0: AI Spatial Composition Intent (camera_approach_xy -> focal_point_xy honoring camera_style)
+    if composition is not None:
+        half_t = float(terrain_spec.size) * 0.5
+        fx = float(composition.focal_point_xy[0]) * half_t
+        fy = float(composition.focal_point_xy[1]) * half_t
+        ax = float(composition.camera_approach_xy[0]) * half_t
+        ay = float(composition.camera_approach_xy[1]) * half_t
+        ok_f, fz, _ = sample_ground_fn(fx, fy)
+        focal_pt = Vector((fx, fy, (fz if ok_f else focal_center.z) + 1.8))
+
+        base_vec = Vector((fx - ax, fy - ay, 0.0))
+        if base_vec.length >= 4.0:
+            fwd_c = base_vec.normalized()
+            right_c = Vector((fwd_c.y, -fwd_c.x, 0.0))
+            c_style = (composition.camera_style or "EYE_LEVEL").strip().upper()
+            if c_style == "LOW_ANGLE_HERO":
+                eye_heights = (1.15, 1.35, 1.50)
+                shot_label = "Composed Hero Low-Angle"
+            elif c_style == "OVERLOOK":
+                eye_heights = (6.5, 9.0, 11.5)
+                shot_label = "Composed Overlook"
+            else:
+                eye_heights = (1.85, 2.15, 2.40)
+                shot_label = "Composed Approach"
+
+            offsets = (
+                (0.0, 0.0),
+                (-6.0, 0.0),
+                (6.0, 0.0),
+                (-11.0, 5.0),
+                (11.0, 5.0),
+                (0.0, -7.0),
+                (0.0, 7.0),
+            )
+            for idx_o, (lat_o, fwd_o) in enumerate(offsets):
+                cx = ax + right_c.x * lat_o + fwd_c.x * fwd_o
+                cy = ay + right_c.y * lat_o + fwd_c.y * fwd_o
+                if abs(cx) > terrain_spec.size * 0.43 or abs(cy) > terrain_spec.size * 0.43:
+                    continue
+                ok_c, gz, is_w = sample_ground_fn(cx, cy)
+                if not ok_c or is_w or (has_surface and gz <= water_z + 0.8):
+                    continue
+                eye_h = eye_heights[idx_o % len(eye_heights)]
+                cam_pos = Vector((cx, cy, max(gz + eye_h, water_z + 1.5 if has_surface else gz + eye_h)))
+                target = Vector((
+                    fx + fwd_c.x * 12.0,
+                    fy + fwd_c.y * 12.0,
+                    focal_pt.z + (0.6 if c_style == "LOW_ANGLE_HERO" else -0.4 if c_style == "OVERLOOK" else 0.0),
+                ))
+                raw_candidates.append((shot_label, cam_pos, target, focal_pt))
 
     # Archetype A: Hero Landmark (Rule of Thirds)
     for lm_idx, lm in enumerate(landmarks[:4]):
@@ -204,25 +256,48 @@ def _generate_camera_candidates(
     # Archetype B: Coastal Cliff Vista / Shoreline Eye-Level / Open Horizon Vista
     lf_key = (terrain_spec.landform_type or "VALLEY_RIVER").strip().upper()
     if lf_key == "COAST_ISLAND" and dry_cells:
-        sorted_high = sorted(dry_cells, key=lambda p: p[2], reverse=True)
-        coastal_perches = sorted_high[: max(8, len(sorted_high) // 4)]
-        coastal_perches.sort(key=lambda item: math.atan2(item[1], item[0]))
-        c_stride = max(1, len(coastal_perches) // 10)
-        for idx in range(0, len(coastal_perches), c_stride):
-            if len(raw_candidates) >= 24:
+        # One-sided coastline (ocean on -X, beach around X~=0, cliffs rising on +X):
+        # Place beach & lower-bluff candidates aimed diagonally ALONG the coastline curve slightly inland (+X)
+        # so the sea cliffs & black-sand beach occupy ~45-55% of frame while open ocean swells fill the rest!
+        beach_cells = [
+            (dx, dy, dz)
+            for dx, dy, dz in dry_cells
+            if (water_z + 0.5 <= dz <= water_z + 6.5 if has_surface else True)
+            and abs(dx) <= terrain_spec.size * 0.34
+        ]
+        if not beach_cells:
+            beach_cells = sorted(dry_cells, key=lambda p: p[2])[: max(8, len(dry_cells) // 3)]
+        beach_cells.sort(key=lambda item: item[1])
+        b_stride = max(1, len(beach_cells) // 8)
+        for step_i, idx in enumerate(range(0, len(beach_cells), b_stride)):
+            if len(raw_candidates) >= 22:
                 break
-            cx, cy, cz = coastal_perches[idx]
-            outward = Vector((cx, cy, 0.0))
-            if outward.length < 3.0:
-                outward = Vector((0.0, 1.0, 0.0))
-            outward.normalize()
-            tangent = Vector((-outward.y, outward.x, 0.0))
-            look_dir = (outward * 0.72 + tangent * 0.69).normalized()
-            cam_pos = Vector((cx, cy, max(cz + 2.2, water_z + 2.0 if has_surface else cz + 2.2)))
+            cx, cy, cz = beach_cells[idx]
+            along_y = 1.0 if cy < 0.0 else -1.0
+            # Diagonal coastal sweep: strongly along the beach/headland curve (±Y) + slightly inland (+X) toward the sea cliffs
+            look_dir = Vector((0.46 if step_i % 2 == 0 else 0.32, along_y * (0.89 if step_i % 2 == 0 else 0.95), 0.0)).normalized()
+            cam_pos = Vector((cx, cy, max(cz + 2.1, water_z + 1.8 if has_surface else cz + 2.1)))
             target = Vector((
-                cx + look_dir.x * (terrain_spec.size * 0.30),
-                cy + look_dir.y * (terrain_spec.size * 0.30),
-                max(water_z + 0.5, cz - 1.5),
+                cx + look_dir.x * (terrain_spec.size * 0.36),
+                cy + look_dir.y * (terrain_spec.size * 0.36),
+                max(water_z + 3.2, cz + terrain_spec.height_scale * 0.16),
+            ))
+            raw_candidates.append(("Coastal Cliff Sweep", cam_pos, target, None))
+
+        # Plus 3-4 elevated headland overlooks looking diagonally back down the beach & sea cliffs
+        sorted_high = sorted(dry_cells, key=lambda p: p[2], reverse=True)[: max(6, len(dry_cells) // 5)]
+        h_stride = max(1, len(sorted_high) // 4)
+        for idx in range(0, len(sorted_high), h_stride):
+            if len(raw_candidates) >= 26:
+                break
+            cx, cy, cz = sorted_high[idx]
+            along_y = 1.0 if cy < 0.0 else -1.0
+            look_dir = Vector((-0.38, along_y * 0.92, 0.0)).normalized()
+            cam_pos = Vector((cx, cy, max(cz + 2.4, water_z + 3.0 if has_surface else cz + 2.4)))
+            target = Vector((
+                cx + look_dir.x * (terrain_spec.size * 0.34),
+                cy + look_dir.y * (terrain_spec.size * 0.34),
+                max(water_z + 1.4, cz - terrain_spec.height_scale * 0.22),
             ))
             raw_candidates.append(("Coastal Cliff Vista", cam_pos, target, None))
     elif has_water and water_cells:
@@ -234,9 +309,9 @@ def _generate_camera_candidates(
             if 3.0 <= d_water <= 12.0:
                 shore_banks.append((dx, dy, dz, d_water))
         shore_banks.sort(key=lambda item: math.atan2(item[1] - focal_center.y, item[0] - focal_center.x))
-        stride = max(1, len(shore_banks) // 12)
-        for idx in range(0, len(shore_banks), stride):
-            if len(raw_candidates) >= 24:
+        stride = max(1, len(shore_banks) // 10)
+        for step_i, idx in enumerate(range(0, len(shore_banks), stride)):
+            if len(raw_candidates) >= 26:
                 break
             sx, sy, sz, _dw = shore_banks[idx]
             eye_z = max(sz + 2.1, water_z + 1.65)
@@ -245,12 +320,27 @@ def _generate_camera_candidates(
             if across.length < 2.0:
                 continue
             across.normalize()
-            target = Vector((
-                focal_center.x + across.x * (terrain_spec.size * 0.14),
-                focal_center.y + across.y * (terrain_spec.size * 0.14),
-                max(water_z + 1.5, terrain_spec.height_scale * 0.28),
-            ))
-            raw_candidates.append(("Shoreline Eye-Level", cam_pos, target, None))
+            # Alternate between across-water views and sweeping diagonal shoreline / river-corridor shots toward the distant horizon!
+            if step_i % 2 == 1:
+                tangent = Vector((-across.y, across.x, 0.0)) * (1.0 if (step_i % 4 == 1) else -1.0)
+                if lf_key == "VALLEY_RIVER":
+                    river_dir = Vector((0.0, 1.0 if sy < 0.0 else -1.0, 0.0))
+                    sweep_dir = (river_dir * 0.78 + across * 0.22).normalized()
+                else:
+                    sweep_dir = (tangent * 0.72 + across * 0.69).normalized()
+                target = Vector((
+                    sx + sweep_dir.x * (terrain_spec.size * 0.42),
+                    sy + sweep_dir.y * (terrain_spec.size * 0.42),
+                    max(water_z + 1.8, terrain_spec.height_scale * 0.24),
+                ))
+                raw_candidates.append(("Shoreline Sweep", cam_pos, target, None))
+            else:
+                target = Vector((
+                    focal_center.x + across.x * (terrain_spec.size * 0.14),
+                    focal_center.y + across.y * (terrain_spec.size * 0.14),
+                    max(water_z + 1.5, terrain_spec.height_scale * 0.28),
+                ))
+                raw_candidates.append(("Shoreline Eye-Level", cam_pos, target, None))
     elif dry_cells:
         outer_dry = [
             (dx, dy, dz)
@@ -360,6 +450,7 @@ def setup_hero_camera(
     collection: "bpy.types.Collection",
     atmosphere: AtmosphereSpec | None = None,
     prop_layers: list[PropLayerSpec] | None = None,
+    composition: CompositionSpec | None = None,
     name: str = "AI_Biome_Camera",
 ) -> "bpy.types.Object":
     """Evaluate 24-36 depsgraph candidates across 3 shot archetypes, apply #1, and store Top 3 presets."""
@@ -464,6 +555,7 @@ def setup_hero_camera(
             has_surface=has_surface,
             water_z=water_z,
             sample_ground_fn=_sample_ground_z,
+            composition=composition,
         )
 
         scored: list[CameraPresetSpec] = []

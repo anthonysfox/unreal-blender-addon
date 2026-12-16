@@ -13,6 +13,59 @@ from ..node_graph import link_object_exclusively, logger
 from ...core.schema import TerrainMaterialSpec
 
 
+_FOLIAGE_SCAN_HINTS = ("fern", "grass", "leaf", "plant", "shrub", "bush", "moss", "clover", "herb", "weed", "branch", "ivy")
+
+
+def _is_open_backed_shell(mesh: bpy.types.Mesh, obj_name: str = "") -> bool:
+    """Return True if a bulky 3D scan mesh is a hollow / open-backed 2.5D shell rather than a closed solid.
+
+    Intentionally thin botanical leaf/fern cards (which are open flat sheets by design) are exempted.
+    """
+    if mesh is None or not hasattr(mesh, "polygons") or not hasattr(mesh, "vertices"):
+        return False
+    n_polys = len(mesh.polygons)
+    if n_polys < 40:
+        return False
+    low_name = f"{getattr(mesh, 'name', '')} {obj_name}".lower()
+    if any(hint in low_name for hint in _FOLIAGE_SCAN_HINTS):
+        return False
+
+    edge_counts: dict[tuple[int, int], int] = {}
+    avg_nx = avg_ny = avg_nz = 0.0
+    for poly in mesh.polygons:
+        n = poly.normal
+        avg_nx += float(n.x)
+        avg_ny += float(n.y)
+        avg_nz += float(n.z)
+        verts = poly.vertices
+        nv = len(verts)
+        for i in range(nv):
+            a = int(verts[i])
+            b = int(verts[(i + 1) % nv])
+            key = (a, b) if a < b else (b, a)
+            edge_counts[key] = edge_counts.get(key, 0) + 1
+
+    total_edges = len(edge_counts)
+    if total_edges == 0:
+        return False
+    boundary_edges = sum(1 for c in edge_counts.values() if c == 1)
+    if boundary_edges < 10:
+        return False
+
+    xs = [float(v.co.x) for v in mesh.vertices]
+    ys = [float(v.co.y) for v in mesh.vertices]
+    zs = [float(v.co.z) for v in mesh.vertices]
+    dims = sorted((max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)))
+    max_dim = max(dims[2], 1e-4)
+    thickness_ratio = dims[0] / max_dim
+    if thickness_ratio < 0.14:
+        return False
+
+    boundary_ratio = boundary_edges / float(total_edges)
+    mean_normal_len = ((avg_nx / n_polys) ** 2 + (avg_ny / n_polys) ** 2 + (avg_nz / n_polys) ** 2) ** 0.5
+    return (boundary_ratio >= 0.04 and mean_normal_len >= 0.42) or (boundary_ratio >= 0.12 and boundary_edges >= 24)
+
+
 def import_polyhaven_model_into_collection(
     model_info: tuple[str, Path],
     prop_col: bpy.types.Collection,
@@ -57,6 +110,21 @@ def import_polyhaven_model_into_collection(
             logger.warning("Failed importing .gltf model %s: %s", model_path, exc)
             return False
 
+    if not imported_meshes:
+        return False
+
+    # Guard against hollow / open-backed 2.5D cliff shells on non-rock scans
+    valid_meshes: list[bpy.types.Object] = []
+    for obj in imported_meshes:
+        if _is_open_backed_shell(getattr(obj, "data", None), obj_name=getattr(obj, "name", "")):
+            logger.info("Rejected open-backed 2.5D scan shell '%s' (%s)", getattr(obj, "name", ""), model_path.name)
+            try:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            except Exception:
+                pass
+        else:
+            valid_meshes.append(obj)
+    imported_meshes = valid_meshes
     if not imported_meshes:
         return False
 

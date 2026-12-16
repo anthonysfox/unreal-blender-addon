@@ -435,10 +435,24 @@ def _build_shrub_mesh(
                     twig_tip=f_tip,
                     twig_dir=f_dir,
                     rng=rng,
-                    pair_count=2,
-                    spread_radius=0.22,
-                    sprig_len=rng.uniform(0.24, 0.36),
-                    sprig_width=rng.uniform(0.22, 0.32),
+                    pair_count=4,
+                    spread_radius=0.28,
+                    sprig_len=rng.uniform(0.32, 0.46),
+                    sprig_width=rng.uniform(0.28, 0.42),
+                    mat_idx=1,
+                    uv_layer=uv_layer,
+                )
+            # Mid-stem foliage fill so shrubs read as lush organic bushes rather than bare black spider-brooms
+            if len(spine) >= 3:
+                _add_twig_foliage_cluster(
+                    bm,
+                    twig_tip=spine[len(spine) // 2],
+                    twig_dir=s_dir,
+                    rng=rng,
+                    pair_count=3,
+                    spread_radius=0.26,
+                    sprig_len=rng.uniform(0.28, 0.42),
+                    sprig_width=rng.uniform(0.26, 0.38),
                     mat_idx=1,
                     uv_layer=uv_layer,
                 )
@@ -447,10 +461,10 @@ def _build_shrub_mesh(
                 twig_tip=tip,
                 twig_dir=s_dir,
                 rng=rng,
-                pair_count=2,
-                spread_radius=0.24,
-                sprig_len=rng.uniform(0.26, 0.38),
-                sprig_width=rng.uniform(0.22, 0.34),
+                pair_count=4,
+                spread_radius=0.30,
+                sprig_len=rng.uniform(0.34, 0.48),
+                sprig_width=rng.uniform(0.30, 0.44),
                 mat_idx=1,
                 uv_layer=uv_layer,
             )
@@ -572,6 +586,44 @@ def _build_grass_tuft_mesh(
             mat_idx=0,
             uv_layer=uv_layer,
         )
+    return _finalize_prop_mesh(bm, name, smooth=True, has_leaf_uv=True, materials=materials)
+
+
+def _build_meadow_grass_patch_mesh(
+    name: str,
+    rng: random.Random,
+    is_stylized: bool = False,
+    materials: tuple[bpy.types.Material, ...] | None = None,
+) -> bpy.types.Mesh:
+    """Wide (1.1-1.45m) multi-tuft meadow grass carpet patch for dense, continuous rolling grass fields."""
+    bm = bmesh.new()
+    uv_layer = _get_leaf_uv_layer(bm)
+    tuft_count = 8 if not is_stylized else 5
+    for t_idx in range(tuft_count):
+        if t_idx == 0:
+            tx, ty = 0.0, 0.0
+        else:
+            r = rng.uniform(0.18, 0.58)
+            th = (math.tau * (t_idx - 1)) / max(1, tuft_count - 1) + rng.uniform(-0.42, 0.42)
+            tx = math.cos(th) * r
+            ty = math.sin(th) * r
+        cards_per_tuft = 4 if not is_stylized else 3
+        height_bias = rng.uniform(0.82, 1.24)
+        for c_idx in range(cards_per_tuft):
+            ang = (math.tau * c_idx) / cards_per_tuft + rng.uniform(-0.45, 0.45)
+            orig = Vector((tx + rng.uniform(-0.05, 0.05), ty + rng.uniform(-0.05, 0.05), -0.12))
+            _add_arching_frond(
+                bm,
+                origin=orig,
+                azimuth=ang,
+                length=rng.uniform(0.28, 0.48) * height_bias,
+                width=rng.uniform(0.22, 0.36),
+                arch_height=rng.uniform(0.24, 0.46) * height_bias,
+                droop=rng.uniform(0.06, 0.18),
+                roll=rng.uniform(-0.35, 0.35),
+                mat_idx=0,
+                uv_layer=uv_layer,
+            )
     return _finalize_prop_mesh(bm, name, smooth=True, has_leaf_uv=True, materials=materials)
 
 

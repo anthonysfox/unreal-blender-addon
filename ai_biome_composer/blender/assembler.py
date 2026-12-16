@@ -18,7 +18,7 @@ from .atmosphere import (
     setup_hero_camera,
     setup_world_sky,
 )
-from .materials import build_distant_horizon_material, build_terrain_material
+from .materials import build_distant_horizon_material, build_terrain_material, update_moss_shade_direction
 from .node_graph import (
     clear_collection_objects,
     get_or_create_collection,
@@ -27,9 +27,15 @@ from .node_graph import (
     sweep_orphaned_biome_datablocks,
 )
 from ..core.polyhaven_client import get_cache_root
-from .props import attach_prop_layers
+from .props import attach_horizon_midring_scatter, attach_prop_layers
 from ..core.schema import AtmosphereSpec, BiomeSpec, VisionCritiqueSpec
-from .terrain import bake_terrain_erosion, create_distant_horizon_object, create_terrain_object
+from ..core.spec_validator import compute_camera_relative_sun_azimuth
+from .terrain import (
+    bake_terrain_erosion,
+    create_distant_horizon_object,
+    create_layout_spline_objects,
+    create_terrain_object,
+)
 
 BIOME_COLLECTION_NAME = "AI_Biome"
 TERRAIN_OBJECT_NAME = "AI_Biome_Terrain"
@@ -66,7 +72,7 @@ def sync_camera_keepout(
 def _log_gn_modifier_warnings(collection: bpy.types.Collection) -> list[str]:
     """Inspect Blender 5.2+/5.3 node_warnings on generated Geometry Nodes modifiers for instant console diagnostics."""
     logged: list[str] = []
-    target_names = {"AI_Terrain", "AI_Biome_Ecosystem", "AI_Tree_Skin", "AI_Distant_Horizon"}
+    target_names = {"AI_Terrain", "AI_Biome_Ecosystem", "AI_Tree_Skin", "AI_Distant_Horizon", "AI_Biome_Horizon_Props"}
 
     def _walk(col: bpy.types.Collection) -> None:
         for obj in getattr(col, "objects", ()):
@@ -89,6 +95,30 @@ def _log_gn_modifier_warnings(collection: bpy.types.Collection) -> list[str]:
     return logged
 
 
+def _cleanup_default_startup_objects(biome_col: bpy.types.Collection) -> None:
+    """Remove/hide Blender's default startup Cube (8-vert cube at origin) and default Light outside AI_Biome."""
+    biome_objs = set(biome_col.all_objects) if hasattr(biome_col, "all_objects") else set()
+    cube = bpy.data.objects.get("Cube")
+    if (
+        cube is not None
+        and cube not in biome_objs
+        and cube.type == "MESH"
+        and getattr(cube, "data", None) is not None
+        and len(cube.data.vertices) == 8
+        and (abs(cube.location.x) < 1e-4 and abs(cube.location.y) < 1e-4 and abs(cube.location.z) < 1e-4)
+    ):
+        try:
+            bpy.data.objects.remove(cube, do_unlink=True)
+        except Exception:
+            cube.hide_viewport = True
+            cube.hide_render = True
+
+    default_light = bpy.data.objects.get("Light")
+    if default_light is not None and default_light not in biome_objs and default_light.type == "LIGHT":
+        default_light.hide_viewport = True
+        default_light.hide_render = True
+
+
 def build_biome_in_scene(
     scene: bpy.types.Scene,
     spec: BiomeSpec,
@@ -109,6 +139,24 @@ def build_biome_in_scene(
     if replace_existing:
         clear_collection_objects(col)
         sweep_orphaned_biome_datablocks()
+        _cleanup_default_startup_objects(col)
+
+    # 0. Create live selectable spatial layout splines (PATH/RIVER) & HERO_CLEARING empty
+    layout_info = create_layout_spline_objects(spec, col)
+
+    # 0b. Camera-relative lighting alignment BEFORE any material is built, so directional shaded moss on terrain
+    # and rock props is aimed at the final key sun (pure composition math; no scene state needed).
+    if spec.composition and (spec.composition.lighting_relation or "FREE").strip().upper() != "FREE":
+        rel_az = compute_camera_relative_sun_azimuth(
+            focal_xy=spec.composition.focal_point_xy,
+            approach_xy=spec.composition.camera_approach_xy,
+            lighting_relation=spec.composition.lighting_relation,
+            fallback_deg=spec.atmosphere.sun_rotation_deg,
+        )
+        spec.atmosphere.sun_rotation_deg = rel_az
+        spec.assets.hdri_rotation_deg = rel_az
+        if spec.composition.lighting_relation.strip().upper() == "GOLDEN_CROSS":
+            spec.atmosphere.sun_elevation_deg = min(float(spec.atmosphere.sun_elevation_deg), 14.0)
 
     # 1. Terrain material (real triplanar Poly Haven PBR in Photoreal or painterly in Stylized) + LOD Terrain
     terrain_mat = build_terrain_material(
@@ -118,7 +166,9 @@ def build_biome_in_scene(
         assets=spec.assets,
         downloaded_pbr=bundle.pbr,
         groundcover_style=spec.groundcover_style,
+        landform_type=spec.terrain.landform_type,
         name="AI_Biome_Terrain_Mat",
+        surface_story=spec.surface_story,
     )
     terrain_obj = create_terrain_object(
         spec=spec.terrain,
@@ -126,10 +176,11 @@ def build_biome_in_scene(
         collection=col,
         atmosphere=spec.atmosphere,
         performance_tier=performance_tier,
+        layout_info=layout_info,
         name=TERRAIN_OBJECT_NAME,
     )
 
-    # 1b. Seamless Distant Horizon Vista Skirt (7x-9x hero tile layered backdrop stitched to hero perimeter!)
+    # 1b. Seamless Distant Horizon Vista Skirt (zero-gap stitched to hero perimeter, sharing real biome PBR maps!)
     horizon_mat = build_distant_horizon_material(
         spec.material,
         terrain_size=spec.terrain.size,
@@ -138,9 +189,12 @@ def build_biome_in_scene(
         style_mode=active_style,
         height_scale=spec.terrain.height_scale,
         landform_type=spec.terrain.landform_type,
+        downloaded_pbr=bundle.pbr,
+        assets=spec.assets,
+        groundcover_style=spec.groundcover_style,
         name="AI_Biome_Distant_Horizon_Mat",
     )
-    create_distant_horizon_object(
+    horizon_obj = create_distant_horizon_object(
         spec=spec.terrain,
         material=horizon_mat,
         collection=col,
@@ -153,6 +207,7 @@ def build_biome_in_scene(
         terrain_obj=terrain_obj,
         layers=spec.props,
         parent_collection=col,
+        terrain_spec=spec.terrain,
         terrain_mat_spec=spec.material,
         atmosphere=spec.atmosphere,
         groundcover_style=spec.groundcover_style,
@@ -162,13 +217,27 @@ def build_biome_in_scene(
         downloaded_models=bundle.models,
         groundcover_model_ids=spec.assets.groundcover_model_ids,
         base_seed=spec.terrain.seed,
+        composition=spec.composition,
+        hero_clearing_xy=layout_info["clearing_center_xy"] if layout_info.get("clearing_obj") is not None else None,
+        path_half_width=(float(layout_info.get("path_width", 0.0)) * 0.5) if layout_info.get("path_obj") is not None else 0.0,
+        prefix="AI_Biome",
+        surface_story=spec.surface_story,
+    )
+
+    # 2b. Populate surrounding mid-ring (0.505..1.55 * Hero Size) on Distant Horizon with unrealized hero rocks/trees
+    attach_horizon_midring_scatter(
+        horizon_obj=horizon_obj,
+        layers=spec.props,
+        terrain_spec=spec.terrain,
+        atmosphere=spec.atmosphere,
+        performance_tier=performance_tier,
         prefix="AI_Biome",
     )
 
     # 3. Water / lava / ice surface plane
     build_water_plane(spec.terrain, spec.atmosphere, collection=col, style_mode=active_style)
 
-    # 4. Real 360 HDRI (paired with warm raking key sun!) or Physical Sky + volumetric valley fog + cloud gobo
+    # 4. Real 360 HDRI (paired with warm raking key sun!) or Physical Sky (sun already camera-aligned in step 0b)
     using_hdri = use_hdri and active_style != "STYLIZED" and bundle.hdri_path is not None
     setup_world_sky(
         scene,
@@ -179,6 +248,7 @@ def build_biome_in_scene(
         has_key_sun=using_hdri,
     )
     build_key_sun_light(spec.atmosphere, collection=col, enabled=using_hdri)
+    update_moss_shade_direction(spec.atmosphere.sun_elevation_deg, spec.atmosphere.sun_rotation_deg)
     build_fog_domain(spec.terrain, spec.atmosphere, collection=col)
     build_cloud_gobo(spec.terrain, spec.atmosphere, collection=col)
 
@@ -195,6 +265,7 @@ def build_biome_in_scene(
             collection=col,
             atmosphere=spec.atmosphere,
             prop_layers=spec.props,
+            composition=spec.composition,
         )
         sync_camera_keepout(scene, tuple(cam_obj.location))
 
@@ -250,8 +321,12 @@ def apply_atmosphere_only(
         assets=spec.assets,
         downloaded_pbr=bundle.pbr,
         groundcover_style=spec.groundcover_style,
+        landform_type=spec.terrain.landform_type,
         name="AI_Biome_Terrain_Mat",
+        surface_story=spec.surface_story,
     )
+    # Re-aim directional shaded moss on rock/ruin props (and the rebuilt terrain) at the relit key sun
+    update_moss_shade_direction(atmo.sun_elevation_deg, atmo.sun_rotation_deg)
     build_distant_horizon_material(
         spec.material,
         terrain_size=spec.terrain.size,
@@ -260,6 +335,9 @@ def apply_atmosphere_only(
         style_mode=active_style,
         height_scale=spec.terrain.height_scale,
         landform_type=spec.terrain.landform_type,
+        downloaded_pbr=bundle.pbr,
+        assets=spec.assets,
+        groundcover_style=spec.groundcover_style,
         name="AI_Biome_Distant_Horizon_Mat",
     )
 

@@ -76,7 +76,7 @@ def _build_box_pbr_sample(
         warp_mix = nodes.new("ShaderNodeMix")
         warp_mix.data_type = "VECTOR"
         warp_mix.location = (x_base - 780, y_base)
-        get_socket(warp_mix.inputs, "Factor", socket_type="VALUE").default_value = 0.035
+        get_socket(warp_mix.inputs, "Factor", socket_type="VALUE").default_value = 0.015
         links.new(pos_sock, get_socket(warp_mix.inputs, "A", socket_type="VECTOR"))
         links.new(warp_noise.outputs["Color"], get_socket(warp_mix.inputs, "B", socket_type="VECTOR"))
         sample_coord_sock = get_socket(warp_mix.outputs, "Result", socket_type="VECTOR")
@@ -86,14 +86,14 @@ def _build_box_pbr_sample(
     mapping.inputs["Scale"].default_value = (scale_val, scale_val, scale_val)
     links.new(sample_coord_sock, mapping.inputs["Vector"])
 
-    # 3-scale anti-tiling blend: 1.0x, rotated 0.37x (~38 deg), and macro rotated 0.13x (~74 deg)
-    # blended by two staggered low-frequency world noises (Scale = 0.045 and Scale = 0.014)
+    # Crisp 3-angle anti-tiling blend at near-1.0x texel density (1.0x, rotated 0.83x @ ~38 deg, rotated 1.17x @ ~74 deg)
+    # Eliminates repeating grids on large open terrain WITHOUT stretching/blurring PBR detail into clay!
     mapping_b = None
     mapping_c = None
     blend_fac = None
     macro_blend_fac = None
     if dual_scale:
-        scale_b = scale_val * 0.37
+        scale_b = scale_val * 0.83
         mapping_b = nodes.new("ShaderNodeMapping")
         mapping_b.location = (x_base - 560, y_base - 220)
         mapping_b.inputs["Location"].default_value = (17.3, -29.1, 11.7)
@@ -101,27 +101,27 @@ def _build_box_pbr_sample(
         mapping_b.inputs["Scale"].default_value = (scale_b, scale_b, scale_b)
         links.new(sample_coord_sock, mapping_b.inputs["Vector"])
 
-        scale_c = scale_val * 0.13
+        scale_c = scale_val * 1.17
         mapping_c = nodes.new("ShaderNodeMapping")
         mapping_c.location = (x_base - 560, y_base - 440)
         mapping_c.inputs["Location"].default_value = (-43.7, 31.9, -19.3)
-        mapping_c.inputs["Rotation"].default_value = (0.0, 0.0, 1.292)  # ~74 deg macro anti-stripe rotation
+        mapping_c.inputs["Rotation"].default_value = (0.0, 0.0, 1.292)  # ~74 deg anti-stripe rotation
         mapping_c.inputs["Scale"].default_value = (scale_c, scale_c, scale_c)
         links.new(sample_coord_sock, mapping_c.inputs["Vector"])
 
         tile_noise = nodes.new("ShaderNodeTexNoise")
         tile_noise.location = (x_base - 560, y_base - 660)
-        tile_noise.inputs["Scale"].default_value = 0.045
+        tile_noise.inputs["Scale"].default_value = 0.055
         tile_noise.inputs["Detail"].default_value = 4.0
-        tile_noise.inputs["Roughness"].default_value = 0.55
+        tile_noise.inputs["Roughness"].default_value = 0.58
         links.new(pos_sock, tile_noise.inputs["Vector"])
 
         tile_map = nodes.new("ShaderNodeMapRange")
         tile_map.location = (x_base - 380, y_base - 660)
         tile_map.clamp = True
         tile_map.interpolation_type = "SMOOTHSTEP"
-        tile_map.inputs["From Min"].default_value = 0.35
-        tile_map.inputs["From Max"].default_value = 0.65
+        tile_map.inputs["From Min"].default_value = 0.34
+        tile_map.inputs["From Max"].default_value = 0.66
         tile_map.inputs["To Min"].default_value = 0.0
         tile_map.inputs["To Max"].default_value = 1.0
         links.new(tile_noise.outputs["Fac"], tile_map.inputs["Value"])
@@ -129,30 +129,30 @@ def _build_box_pbr_sample(
 
         macro_tile_noise = nodes.new("ShaderNodeTexNoise")
         macro_tile_noise.location = (x_base - 560, y_base - 880)
-        macro_tile_noise.inputs["Scale"].default_value = 0.014
+        macro_tile_noise.inputs["Scale"].default_value = 0.024
         macro_tile_noise.inputs["Detail"].default_value = 4.0
-        macro_tile_noise.inputs["Roughness"].default_value = 0.55
+        macro_tile_noise.inputs["Roughness"].default_value = 0.58
         links.new(pos_sock, macro_tile_noise.inputs["Vector"])
 
         macro_tile_map = nodes.new("ShaderNodeMapRange")
         macro_tile_map.location = (x_base - 380, y_base - 880)
         macro_tile_map.clamp = True
         macro_tile_map.interpolation_type = "SMOOTHSTEP"
-        macro_tile_map.inputs["From Min"].default_value = 0.36
-        macro_tile_map.inputs["From Max"].default_value = 0.66
+        macro_tile_map.inputs["From Min"].default_value = 0.35
+        macro_tile_map.inputs["From Max"].default_value = 0.65
         macro_tile_map.inputs["To Min"].default_value = 0.0
-        macro_tile_map.inputs["To Max"].default_value = 0.65
+        macro_tile_map.inputs["To Max"].default_value = 0.85
         links.new(macro_tile_noise.outputs["Fac"], macro_tile_map.inputs["Value"])
         macro_blend_fac = macro_tile_map.outputs["Result"]
 
-    def _sample_box(img, loc_y: float):
+    def _sample_box(img, loc_y: float, include_macro: bool = True, crisp_only: bool = False):
         n1 = nodes.new("ShaderNodeTexImage")
         n1.image = img
         n1.projection = "BOX"
         n1.projection_blend = 0.28
         n1.location = (x_base - 280, loc_y)
         links.new(mapping.outputs["Vector"], n1.inputs["Vector"])
-        if not dual_scale or mapping_b is None or blend_fac is None:
+        if crisp_only or not dual_scale or mapping_b is None or blend_fac is None:
             return n1.outputs["Color"]
         n2 = nodes.new("ShaderNodeTexImage")
         n2.image = img
@@ -167,7 +167,7 @@ def _build_box_pbr_sample(
         links.new(n1.outputs["Color"], get_socket(bmix.inputs, "A", socket_type="RGBA"))
         links.new(n2.outputs["Color"], get_socket(bmix.inputs, "B", socket_type="RGBA"))
         ab_out = get_socket(bmix.outputs, "Result", socket_type="RGBA")
-        if mapping_c is None or macro_blend_fac is None:
+        if not include_macro or mapping_c is None or macro_blend_fac is None:
             return ab_out
         n3 = nodes.new("ShaderNodeTexImage")
         n3.image = img
@@ -183,26 +183,45 @@ def _build_box_pbr_sample(
         links.new(n3.outputs["Color"], get_socket(cmix.inputs, "B", socket_type="RGBA"))
         return get_socket(cmix.outputs, "Result", socket_type="RGBA")
 
-    diff_out = _sample_box(diff_img, y_base + 160)
+    diff_out = _sample_box(diff_img, y_base + 160, include_macro=True)
 
     if tint_strength > 0.01:
-        tint_mix = nodes.new("ShaderNodeMix")
-        tint_mix.data_type = "RGBA"
-        tint_mix.blend_type = "MULTIPLY"
-        tint_mix.location = (x_base + 140, y_base + 160)
-        get_socket(tint_mix.inputs, "Factor", socket_type="VALUE").default_value = tint_strength
-        links.new(diff_out, get_socket(tint_mix.inputs, "A", socket_type="RGBA"))
-        lifted = tuple(min(1.0, c * 1.45 + 0.25) for c in tint_color)
-        get_socket(tint_mix.inputs, "B", socket_type="RGBA").default_value = rgba(lifted)
-        color_sock = get_socket(tint_mix.outputs, "Result", socket_type="RGBA")
+        tint_lum = 0.2126 * float(tint_color[0]) + 0.7152 * float(tint_color[1]) + 0.0722 * float(tint_color[2])
+        if tint_lum < 0.08:
+            # Preserve true dark volcanic / black-sand / obsidian linear albedos (0.015..0.05) without lifting to tan!
+            dark_hsv = nodes.new("ShaderNodeHueSaturation")
+            dark_hsv.location = (x_base + 40, y_base + 160)
+            dark_hsv.inputs["Saturation"].default_value = 0.22
+            dark_hsv.inputs["Value"].default_value = 0.42
+            links.new(diff_out, dark_hsv.inputs["Color"])
+
+            tint_mix = nodes.new("ShaderNodeMix")
+            tint_mix.data_type = "RGBA"
+            tint_mix.blend_type = "MULTIPLY"
+            tint_mix.location = (x_base + 200, y_base + 160)
+            get_socket(tint_mix.inputs, "Factor", socket_type="VALUE").default_value = 0.90
+            links.new(dark_hsv.outputs["Color"], get_socket(tint_mix.inputs, "A", socket_type="RGBA"))
+            dark_target = tuple(max(0.015, min(0.18, c * 2.2 + 0.015)) for c in tint_color)
+            get_socket(tint_mix.inputs, "B", socket_type="RGBA").default_value = rgba(dark_target)
+            color_sock = get_socket(tint_mix.outputs, "Result", socket_type="RGBA")
+        else:
+            tint_mix = nodes.new("ShaderNodeMix")
+            tint_mix.data_type = "RGBA"
+            tint_mix.blend_type = "MULTIPLY"
+            tint_mix.location = (x_base + 140, y_base + 160)
+            get_socket(tint_mix.inputs, "Factor", socket_type="VALUE").default_value = tint_strength
+            links.new(diff_out, get_socket(tint_mix.inputs, "A", socket_type="RGBA"))
+            lifted = tuple(min(1.0, c * 1.45 + 0.25) for c in tint_color)
+            get_socket(tint_mix.inputs, "B", socket_type="RGBA").default_value = rgba(lifted)
+            color_sock = get_socket(tint_mix.outputs, "Result", socket_type="RGBA")
     else:
         color_sock = diff_out
 
-    # Roughness (strict Non-Color; ARM-packed splits Green channel cleanly via SeparateColor)
+    # Roughness (strict Non-Color; uses crisp 3-angle anti-tiling so roughness never tiles!)
     rough_sock = None
     rough_img = _load_image_cached(pbr_maps.get("roughness"), colorspace="Non-Color")
     if rough_img is not None:
-        r_out = _sample_box(rough_img, y_base - 100)
+        r_out = _sample_box(rough_img, y_base - 100, include_macro=True)
         if pbr_maps.get("is_arm_packed"):
             sep_arm = nodes.new("ShaderNodeSeparateColor")
             sep_arm.location = (x_base + 140, y_base - 100)
@@ -211,18 +230,18 @@ def _build_box_pbr_sample(
         else:
             rough_sock = r_out
 
-    # OpenGL Normal Map (strict Non-Color)
+    # OpenGL Normal Map (strict Non-Color; keep crisp_only=True so rotated normal vectors never cancel out!)
     normal_col_sock = None
     if use_normal_map and pbr_maps.get("normal"):
         nor_img = _load_image_cached(pbr_maps.get("normal"), colorspace="Non-Color")
         if nor_img is not None:
-            normal_col_sock = _sample_box(nor_img, y_base - 360)
+            normal_col_sock = _sample_box(nor_img, y_base - 360, include_macro=False, crisp_only=True)
 
-    # Displacement / micro-bump height (strict Non-Color)
+    # Displacement / micro-bump height (strict Non-Color; crisp 3-angle anti-tiling prevents visible bump grid!)
     bump_sock = None
     disp_img = _load_image_cached(pbr_maps.get("displacement"), colorspace="Non-Color")
     if disp_img is not None:
-        bump_sock = _sample_box(disp_img, y_base - 620)
+        bump_sock = _sample_box(disp_img, y_base - 620, include_macro=True)
     elif rough_sock is not None:
         bump_sock = rough_sock
     else:

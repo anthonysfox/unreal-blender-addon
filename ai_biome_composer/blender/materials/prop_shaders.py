@@ -2,15 +2,46 @@
 
 from __future__ import annotations
 
+import colorsys
 from pathlib import Path
 
 import bpy
 
 from ...core.botanical_textures import ensure_botanical_texture_pair
-from ...core.ecology_rules import get_biome_weathering_profile
+from ...core.ecology_rules import VEGETATED_GROUNDCOVER_STYLES, get_biome_weathering_profile
 from ..node_graph import ensure_node_tree, get_socket, rgba, set_enum_safe
+from .moss_mask import build_crevice_darkened_moss_color, build_directional_moss_mask
 from .pbr_sampling import _build_box_pbr_sample, _build_uv_pbr_sample, _load_image_cached
-from ...core.schema import PropLayerSpec, TerrainMaterialSpec
+from ...core.schema import AtmosphereSpec, PropLayerSpec, SurfaceStorySpec, TerrainMaterialSpec
+from ...core.spec_validator import compute_moss_shade_direction
+
+
+def _cool_woodland_rock_color(
+    color: tuple[float, float, float],
+    groundcover_style: str,
+) -> tuple[tuple[float, float, float], bool]:
+    """Desaturate and ground woodland rock colors toward cool damp slate/granite (preserving explicit red sandstone)."""
+    style_key = (groundcover_style or "FOREST_MOSS_FERNS").strip().upper()
+    if style_key not in VEGETATED_GROUNDCOVER_STYLES:
+        return color, False
+    r, g, b = float(color[0]), float(color[1]), float(color[2])
+    # Preserve explicit sandstone / red-rock palettes when strongly red-dominant
+    if r > g * 1.48 and r > b * 1.85:
+        return color, False
+    h, s, v = colorsys.rgb_to_hsv(max(0.0, min(1.0, r)), max(0.0, min(1.0, g)), max(0.0, min(1.0, b)))
+    # Preserve very dark charcoal / volcanic basalt rocks untouched (never lift or tint them)
+    if v <= 0.14:
+        s = min(s, 0.12)
+        cr, cg, cb = colorsys.hsv_to_rgb(h, s, v)
+        return (cr, cg, cb), False
+    v = min(v, 0.32)
+    s = min(s, 0.18)
+    # Shift warm peach/cream/orange stone hues toward cool damp slate/granite
+    if h < 0.22 or h > 0.85:
+        h = 0.58
+        s = min(s, 0.10)
+    cr, cg, cb = colorsys.hsv_to_rgb(h, s, v)
+    return (max(0.025, cr), max(0.028, cg), max(0.032, cb)), True
 
 
 def build_prop_materials(
@@ -20,11 +51,15 @@ def build_prop_materials(
     downloaded_pbr: dict[str, dict[str, Path]] | None = None,
     groundcover_style: str = "FOREST_MOSS_FERNS",
     terrain_mat_spec: TerrainMaterialSpec | None = None,
+    rock_stratification: float = 0.0,
+    atmosphere: AtmosphereSpec | None = None,
+    surface_story: SurfaceStorySpec | None = None,
 ) -> tuple[bpy.types.Material, bpy.types.Material]:
     """Create primary (real bark/stone PBR + biome-matched weathering) and secondary (botanical cutout foliage) materials."""
     is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
     pbr = downloaded_pbr or {}
     weathering = get_biome_weathering_profile(groundcover_style, terrain_mat_spec)
+    directional_moss = build_directional_moss_config(groundcover_style, style_mode, atmosphere, surface_story)
 
     primary_name = f"{prefix}_{layer.name}_Primary"
     secondary_name = f"{prefix}_{layer.name}_Secondary"
@@ -36,16 +71,34 @@ def build_prop_materials(
     is_crystal = layer.archetype == "ICE_CRYSTAL"
 
     primary_mode = "BARK" if (is_tree or is_shrub) else ("CRYSTAL" if is_crystal else ("RUIN" if is_ruin else "ROCK"))
-    primary_pbr = pbr.get("bark") if (is_tree or is_shrub) else (pbr.get("ruin") if is_ruin else (pbr.get("cliff") if is_rock else None))
+    rock_pbr = pbr.get("rock") or pbr.get("cliff")
+    primary_pbr = pbr.get("bark") if (is_tree or is_shrub) else (pbr.get("ruin") if is_ruin else (rock_pbr if is_rock else None))
 
     foliage_kind = "conifer" if layer.archetype == "CONIFER_TREE" else "broadleaf"
-    weather_col = weathering["bark_base_color"] if primary_mode == "BARK" else weathering["ruin_accent_color"]
-    weather_str = weathering["bark_base_strength"] if primary_mode == "BARK" else weathering["ruin_accent_strength"]
+    if primary_mode == "BARK":
+        weather_col = weathering["bark_base_color"]
+        weather_str = weathering["bark_base_strength"]
+    elif primary_mode == "ROCK":
+        raw_top = weathering["stone_top_color"]
+        weather_col = (
+            max(0.02, raw_top[0] * 0.72),
+            max(0.02, raw_top[1] * 0.72),
+            max(0.02, raw_top[2] * 0.72),
+        )
+        weather_str = 0.40 if weathering["stone_top_accent"] else 0.26
+    else:
+        weather_col = weathering["ruin_accent_color"]
+        weather_str = weathering["ruin_accent_strength"]
+
+    primary_col = layer.primary_color
+    cool_rock = False
+    if is_rock:
+        primary_col, cool_rock = _cool_woodland_rock_color(primary_col, groundcover_style)
 
     mat_primary = _make_prop_shader(
         name=primary_name,
-        color=layer.primary_color,
-        accent_color=layer.secondary_color,
+        color=primary_col,
+        accent_color=weather_col if is_rock else layer.secondary_color,
         roughness=layer.roughness,
         mode=primary_mode,
         is_stylized=is_stylized,
@@ -54,6 +107,9 @@ def build_prop_materials(
         use_bark_uv=is_tree and not is_stylized,
         weathering_color=weather_col,
         weathering_strength=weather_str,
+        rock_stratification=rock_stratification if is_rock else 0.0,
+        cool_woodland_rock=cool_rock,
+        directional_moss=directional_moss if (is_rock or is_ruin) else None,
     )
     mat_secondary = _make_prop_shader(
         name=secondary_name,
@@ -64,8 +120,29 @@ def build_prop_materials(
         is_stylized=is_stylized,
         top_accent=False,
         foliage_kind=foliage_kind,
+        is_autumn=(groundcover_style or "").strip().upper() == "AUTUMN_LEAF_LITTER",
     )
     return mat_primary, mat_secondary
+
+
+def build_directional_moss_config(
+    groundcover_style: str,
+    style_mode: str = "PHOTOREAL",
+    atmosphere: AtmosphereSpec | None = None,
+    surface_story: SurfaceStorySpec | None = None,
+) -> dict[str, object] | None:
+    """Directional shaded-moss settings for vegetated photoreal biomes (None = keep classic top-cap weathering)."""
+    if (style_mode or "PHOTOREAL").upper() == "STYLIZED":
+        return None
+    if (groundcover_style or "FOREST_MOSS_FERNS").strip().upper() not in VEGETATED_GROUNDCOVER_STYLES:
+        return None
+    atmo = atmosphere or AtmosphereSpec()
+    story = surface_story or SurfaceStorySpec()
+    return {
+        "shade_dir": compute_moss_shade_direction(atmo.sun_elevation_deg, atmo.sun_rotation_deg),
+        "moisture_bias": float(story.moisture_bias),
+    }
+
 
 def _make_prop_shader(
     name: str,
@@ -82,6 +159,10 @@ def _make_prop_shader(
     use_bark_uv: bool = False,
     weathering_color: tuple[float, float, float] | None = None,
     weathering_strength: float | None = None,
+    rock_stratification: float = 0.0,
+    is_autumn: bool = False,
+    cool_woodland_rock: bool = False,
+    directional_moss: dict[str, object] | None = None,
 ) -> bpy.types.Material:
     mat = bpy.data.materials.get(name) or bpy.data.materials.new(name=name)
     tree = ensure_node_tree(mat)
@@ -121,7 +202,7 @@ def _make_prop_shader(
                 tint_strength=0.18,
             )
         else:
-            tile_m = 0.72 if mode == "BARK" else (1.8 if mode == "RUIN" else 2.6)
+            tile_m = 0.72 if mode == "BARK" else (1.8 if mode == "RUIN" else 1.45)
             pbr_col, pbr_rough, pbr_bump, _ = _build_box_pbr_sample(
                 nodes,
                 links,
@@ -134,6 +215,7 @@ def _make_prop_shader(
                 y_base=-420,
                 tint_strength=0.20,
                 use_normal_map=False,
+                dual_scale=(mode == "ROCK"),
             )
 
     mapping = nodes.new("ShaderNodeMapping")
@@ -154,6 +236,46 @@ def _make_prop_shader(
         noise.inputs["Detail"].default_value = 8.0 if not is_stylized else 3.0
         noise.inputs["Roughness"].default_value = 0.68 if not is_stylized else 0.42
     links.new(mapping.outputs["Vector"], noise.inputs["Vector"])
+
+    # Horizontal geological strata variation for stratified procedural rocks (rock_stratification > 0.25)
+    rock_strata_bump_sock = None
+    rock_base_col_sock = pbr_col
+    if mode == "ROCK" and rock_stratification > 0.25 and not is_stylized:
+        strata_map = nodes.new("ShaderNodeMapping")
+        strata_map.location = (-720, -280)
+        strata_map.inputs["Scale"].default_value = (0.45, 0.45, 3.6)
+        links.new(tex_coord.outputs["Object"], strata_map.inputs["Vector"])
+
+        strata_noise = nodes.new("ShaderNodeTexNoise")
+        strata_noise.location = (-500, -280)
+        set_enum_safe(strata_noise, "noise_type", ("RIDGED_MULTIFRACTAL", "FBM"))
+        strata_noise.inputs["Scale"].default_value = 1.65
+        strata_noise.inputs["Detail"].default_value = 6.0
+        strata_noise.inputs["Roughness"].default_value = 0.62
+        strata_noise.inputs["Distortion"].default_value = 0.18
+        links.new(strata_map.outputs["Vector"], strata_noise.inputs["Vector"])
+        rock_strata_bump_sock = strata_noise.outputs["Fac"]
+
+        strata_shade = nodes.new("ShaderNodeMapRange")
+        strata_shade.location = (-300, -260)
+        strata_shade.clamp = True
+        strata_shade.inputs["From Min"].default_value = 0.15
+        strata_shade.inputs["From Max"].default_value = 0.85
+        strata_shade.inputs["To Min"].default_value = 0.68
+        strata_shade.inputs["To Max"].default_value = 1.24
+        links.new(strata_noise.outputs["Fac"], strata_shade.inputs["Value"])
+
+        strata_mul = nodes.new("ShaderNodeMix")
+        strata_mul.data_type = "RGBA"
+        strata_mul.blend_type = "MULTIPLY"
+        strata_mul.location = (-120, -220)
+        get_socket(strata_mul.inputs, "Factor", socket_type="VALUE").default_value = min(0.75, 0.28 + rock_stratification * 0.48)
+        if pbr_col is not None:
+            links.new(pbr_col, get_socket(strata_mul.inputs, "A", socket_type="RGBA"))
+        else:
+            get_socket(strata_mul.inputs, "A", socket_type="RGBA").default_value = rgba(color)
+        links.new(strata_shade.outputs["Result"], get_socket(strata_mul.inputs, "B", socket_type="RGBA"))
+        rock_base_col_sock = get_socket(strata_mul.outputs, "Result", socket_type="RGBA")
 
     mix_col = nodes.new("ShaderNodeMix")
     mix_col.data_type = "RGBA"
@@ -197,6 +319,61 @@ def _make_prop_shader(
         get_socket(mix_col.inputs, "A", socket_type="RGBA").default_value = rgba(dark_leaf)
         get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = rgba(bright_leaf)
         links.new(get_socket(leaf_mix_fac.outputs, "Result", socket_type="VALUE"), get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
+
+        # World-space macro meadow variation + darker earthy base thatch on grass (breaks up uniform neon AstroTurf look!)
+        if foliage_kind == "grass" and not is_stylized:
+            macro_patch = nodes.new("ShaderNodeTexNoise")
+            macro_patch.location = (-520, -140)
+            macro_patch.inputs["Scale"].default_value = 0.055
+            macro_patch.inputs["Detail"].default_value = 4.5
+            macro_patch.inputs["Roughness"].default_value = 0.58
+            links.new(geom.outputs["Position"], macro_patch.inputs["Vector"])
+
+            patch_map = nodes.new("ShaderNodeMapRange")
+            patch_map.location = (-320, -140)
+            patch_map.clamp = True
+            patch_map.interpolation_type = "SMOOTHSTEP"
+            patch_map.inputs["From Min"].default_value = 0.36
+            patch_map.inputs["From Max"].default_value = 0.72
+            patch_map.inputs["To Min"].default_value = 0.0
+            patch_map.inputs["To Max"].default_value = 0.48
+            links.new(macro_patch.outputs["Fac"], patch_map.inputs["Value"])
+
+            # Muted olive / pale straw-ochre dry tips (low saturation, never rust-orange!)
+            dry_straw = (
+                min(0.32, color[0] * 1.45 + 0.04),
+                min(0.34, color[1] * 1.15 + 0.04),
+                max(0.020, color[2] * 0.72 + 0.015),
+            )
+            straw_mix = nodes.new("ShaderNodeMix")
+            straw_mix.data_type = "RGBA"
+            straw_mix.location = (120, 260)
+            links.new(patch_map.outputs["Result"], get_socket(straw_mix.inputs, "Factor", socket_type="VALUE"))
+            links.new(get_socket(mix_col.outputs, "Result", socket_type="RGBA"), get_socket(straw_mix.inputs, "A", socket_type="RGBA"))
+            get_socket(straw_mix.inputs, "B", socket_type="RGBA").default_value = rgba(dry_straw)
+
+            # Vertical blade self-shadowing: darker earthy thatch near ground (Object Z < 0.08) -> sunlit tips
+            sep_obj_g = nodes.new("ShaderNodeSeparateXYZ")
+            sep_obj_g.location = (-320, -300)
+            links.new(tex_coord.outputs["Object"], sep_obj_g.inputs["Vector"])
+
+            thatch_map = nodes.new("ShaderNodeMapRange")
+            thatch_map.location = (-120, -300)
+            thatch_map.clamp = True
+            thatch_map.inputs["From Min"].default_value = -0.05
+            thatch_map.inputs["From Max"].default_value = 0.24
+            thatch_map.inputs["To Min"].default_value = 0.42
+            thatch_map.inputs["To Max"].default_value = 1.0
+            links.new(sep_obj_g.outputs["Z"], thatch_map.inputs["Value"])
+
+            thatch_mul = nodes.new("ShaderNodeMix")
+            thatch_mul.data_type = "RGBA"
+            thatch_mul.blend_type = "MULTIPLY"
+            thatch_mul.location = (180, 200)
+            get_socket(thatch_mul.inputs, "Factor", socket_type="VALUE").default_value = 0.85
+            links.new(get_socket(straw_mix.outputs, "Result", socket_type="RGBA"), get_socket(thatch_mul.inputs, "A", socket_type="RGBA"))
+            links.new(thatch_map.outputs["Result"], get_socket(thatch_mul.inputs, "B", socket_type="RGBA"))
+            mix_col = thatch_mul
 
         # Photoreal 768x768 botanical RGBA cutout + paired Non-Color roughness/bump map!
         if not is_stylized:
@@ -254,10 +431,14 @@ def _make_prop_shader(
                 else:
                     foliage_bump_sock = bot_tex.outputs["Color"]
 
-        if "Subsurface Weight" in bsdf.inputs:
-            bsdf.inputs["Subsurface Weight"].default_value = 0.24 if not is_stylized else 0.16
+        # Never leave Principled Subsurface Radius at Blender's red-heavy skin default (1.0, 0.2, 0.1)!
+        # Photoreal thin leaf cards use Translucent BSDF (Subsurface Weight = 0.0) to prevent red/orange Random Walk SSS spots.
+        if "Subsurface Radius" in bsdf.inputs:
+            bsdf.inputs["Subsurface Radius"].default_value = (0.35, 0.85, 0.25)
         if "Subsurface Scale" in bsdf.inputs:
-            bsdf.inputs["Subsurface Scale"].default_value = 0.08
+            bsdf.inputs["Subsurface Scale"].default_value = 0.006
+        if "Subsurface Weight" in bsdf.inputs:
+            bsdf.inputs["Subsurface Weight"].default_value = 0.0 if not is_stylized else 0.12
 
     elif mode == "BARK":
         # Rich weathered wood bark with vertical fissure darkening + biome-matched base weathering (moss/frost/dust)
@@ -364,6 +545,42 @@ def _make_prop_shader(
         links.new(base_moss.outputs["Result"], moss_max.inputs[0])
         links.new(top_moss.outputs["Result"], moss_max.inputs[1])
 
+        ruin_moss_col_sock = None
+        if directional_moss is not None:
+            # Directional shaded moss: sunlit faces show clean stone, shade-side faces & cracks hold damp moss
+            ruin_dir = build_directional_moss_mask(
+                nodes,
+                links,
+                geom.outputs["Normal"],
+                shade_dir=directional_moss["shade_dir"],  # type: ignore[arg-type]
+                moisture_bias=float(directional_moss["moisture_bias"]),  # type: ignore[arg-type]
+                up_range=(0.60, 0.94),
+                x=-1300,
+                y=900,
+            )
+            ruin_gated = nodes.new("ShaderNodeMath")
+            ruin_gated.operation = "MULTIPLY"
+            ruin_gated.use_clamp = True
+            ruin_gated.location = (40, 260)
+            links.new(moss_max.outputs["Value"], ruin_gated.inputs[0])
+            links.new(ruin_dir["gate"], ruin_gated.inputs[1])
+
+            ruin_dir_max = nodes.new("ShaderNodeMath")
+            ruin_dir_max.operation = "MAXIMUM"
+            ruin_dir_max.use_clamp = True
+            ruin_dir_max.location = (160, 260)
+            links.new(ruin_gated.outputs["Value"], ruin_dir_max.inputs[0])
+            links.new(ruin_dir["mask"], ruin_dir_max.inputs[1])
+            moss_max = ruin_dir_max
+            ruin_moss_col_sock = build_crevice_darkened_moss_color(
+                nodes,
+                links,
+                weathering_color if weathering_color is not None else (0.035, 0.062, 0.022),
+                ruin_dir["crevice"],
+                x=-80,
+                y=900,
+            )
+
         moss_broken = nodes.new("ShaderNodeMath")
         moss_broken.operation = "MULTIPLY"
         moss_broken.use_clamp = True
@@ -379,6 +596,8 @@ def _make_prop_shader(
         # Biome-matched weathering accent (olive moss in forests, sand in deserts, frost in snow, ash in calderas)
         ruin_accent_col = weathering_color if weathering_color is not None else (0.035, 0.062, 0.022)
         get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = rgba(ruin_accent_col)
+        if ruin_moss_col_sock is not None:
+            links.new(ruin_moss_col_sock, get_socket(mix_col.inputs, "B", socket_type="RGBA"))
         links.new(moss_broken.outputs["Value"], get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
 
     elif top_accent:
@@ -391,27 +610,75 @@ def _make_prop_shader(
         top_map = nodes.new("ShaderNodeMapRange")
         top_map.location = (-260, 220)
         top_map.clamp = True
-        top_map.inputs["From Min"].default_value = 0.62
-        top_map.inputs["From Max"].default_value = 0.90
+        # Restrict rock top moss/weathering strictly to flat upward-facing caps (normal.Z > 0.85) so sides stay pure cliff_color!
+        top_map.inputs["From Min"].default_value = 0.85 if mode == "ROCK" else 0.60
+        top_map.inputs["From Max"].default_value = 0.96 if mode == "ROCK" else 0.90
         links.new(sep.outputs["Z"], top_map.inputs["Value"])
+
+        rock_dir = None
+        if directional_moss is not None and mode == "ROCK":
+            # Directional shaded moss replaces the flat cap-only mask: caps + shade-side faces, packed into cracks
+            rock_dir = build_directional_moss_mask(
+                nodes,
+                links,
+                geom.outputs["Normal"],
+                shade_dir=directional_moss["shade_dir"],  # type: ignore[arg-type]
+                moisture_bias=float(directional_moss["moisture_bias"]),  # type: ignore[arg-type]
+                up_range=(0.55, 0.92),
+                x=-1300,
+                y=900,
+            )
+
+        breakup_sock = noise.outputs["Fac"]
+        if rock_dir is not None:
+            # Noise only breaks the directional moss up (0.45..1.0) instead of halving it
+            mul_n = nodes.new("ShaderNodeMath")
+            mul_n.operation = "MULTIPLY_ADD"
+            mul_n.use_clamp = True
+            mul_n.location = (-300, -80)
+            links.new(noise.outputs["Fac"], mul_n.inputs[0])
+            mul_n.inputs[1].default_value = 0.55
+            mul_n.inputs[2].default_value = 0.45
+            breakup_sock = mul_n.outputs["Value"]
 
         mul = nodes.new("ShaderNodeMath")
         mul.operation = "MULTIPLY"
         mul.use_clamp = True
         mul.location = (-160, 20)
-        links.new(top_map.outputs["Result"], mul.inputs[0])
-        links.new(noise.outputs["Fac"], mul.inputs[1])
+        links.new(rock_dir["mask"] if rock_dir is not None else top_map.outputs["Result"], mul.inputs[0])
+        links.new(breakup_sock, mul.inputs[1])
 
-        if pbr_col is not None:
-            links.new(pbr_col, get_socket(mix_col.inputs, "A", socket_type="RGBA"))
+        top_fac_sock = mul.outputs["Value"]
+        if weathering_strength is not None:
+            w_scale = nodes.new("ShaderNodeMath")
+            w_scale.operation = "MULTIPLY"
+            w_scale.use_clamp = True
+            w_scale.location = (-40, 20)
+            w_scale.inputs[1].default_value = max(0.0, min(1.0, float(weathering_strength)))
+            links.new(top_fac_sock, w_scale.inputs[0])
+            top_fac_sock = w_scale.outputs["Value"]
+
+        if rock_base_col_sock is not None:
+            links.new(rock_base_col_sock, get_socket(mix_col.inputs, "A", socket_type="RGBA"))
         else:
             get_socket(mix_col.inputs, "A", socket_type="RGBA").default_value = rgba(color)
-        get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = rgba(accent_color)
-        links.new(mul.outputs["Value"], get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
+        raw_top_col = weathering_color if weathering_color is not None else accent_color
+        if mode == "ROCK":
+            # Keep rock moss/top caps muted and low-saturation (never neon olive-yellow!)
+            lum = raw_top_col[0] * 0.2126 + raw_top_col[1] * 0.7152 + raw_top_col[2] * 0.0722
+            top_col = tuple(c * 0.58 + lum * 0.42 for c in raw_top_col)
+        else:
+            top_col = raw_top_col
+        get_socket(mix_col.inputs, "B", socket_type="RGBA").default_value = rgba(top_col)
+        if rock_dir is not None:
+            dark_moss_sock = build_crevice_darkened_moss_color(nodes, links, top_col, rock_dir["crevice"], x=-80, y=900)
+            if dark_moss_sock is not None:
+                links.new(dark_moss_sock, get_socket(mix_col.inputs, "B", socket_type="RGBA"))
+        links.new(top_fac_sock, get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
     else:
-        if pbr_col is not None:
-            links.new(pbr_col, get_socket(mix_col.inputs, "A", socket_type="RGBA"))
-            links.new(pbr_col, get_socket(mix_col.inputs, "B", socket_type="RGBA"))
+        if rock_base_col_sock is not None:
+            links.new(rock_base_col_sock, get_socket(mix_col.inputs, "A", socket_type="RGBA"))
+            links.new(rock_base_col_sock, get_socket(mix_col.inputs, "B", socket_type="RGBA"))
             get_socket(mix_col.inputs, "Factor", socket_type="VALUE").default_value = 0.0
         else:
             dark_col = tuple(max(0.01, c * 0.72) for c in color)
@@ -421,11 +688,12 @@ def _make_prop_shader(
             links.new(noise.outputs["Fac"], get_socket(mix_col.inputs, "Factor", socket_type="VALUE"))
 
     # Per-instance Hue, Value & Saturation jitter:
-    # - Red-dominant autumn foliage uses 0.490..0.545 (shifts crimson -> scarlet/gold without wrapping into magenta!)
-    # - Green/blossom/other foliage uses symmetric 0.478..0.522 so greens never skew cyan!
+    # - Reserve warm orange-red leaf ramps strictly for AUTUMN_LEAF_LITTER or explicitly red-dominant autumn foliage.
+    # - Keep non-autumn green canopies tightly within olive / yellow-green / muted ochre (Hue 0.476..0.524).
     is_red_foliage = mode == "FOLIAGE" and color[0] > color[1] * 1.45 and color[0] > color[2] * 1.60
-    hue_lo = 0.490 if is_red_foliage else (0.478 if mode == "FOLIAGE" else 0.485)
-    hue_hi = 0.545 if is_red_foliage else (0.522 if mode == "FOLIAGE" else 0.515)
+    allow_autumn_ramp = mode == "FOLIAGE" and (is_autumn or is_red_foliage)
+    hue_lo = 0.490 if allow_autumn_ramp else (0.476 if mode == "FOLIAGE" else 0.485)
+    hue_hi = 0.545 if allow_autumn_ramp else (0.524 if mode == "FOLIAGE" else 0.515)
     hue_map = nodes.new("ShaderNodeMapRange")
     hue_map.location = (-200, 460)
     hue_map.inputs["To Min"].default_value = hue_lo
@@ -454,8 +722,8 @@ def _make_prop_shader(
 
         sat_map = nodes.new("ShaderNodeMapRange")
         sat_map.location = (0, 820)
-        sat_map.inputs["To Min"].default_value = 0.85
-        sat_map.inputs["To Max"].default_value = 1.12
+        sat_map.inputs["To Min"].default_value = 0.85 if allow_autumn_ramp else 0.78
+        sat_map.inputs["To Max"].default_value = 1.12 if allow_autumn_ramp else 1.05
         links.new(sat_fract.outputs["Value"], sat_map.inputs["Value"])
         links.new(sat_map.outputs["Result"], hsv.inputs["Saturation"])
     else:
@@ -465,11 +733,28 @@ def _make_prop_shader(
     links.new(get_socket(mix_col.outputs, "Result", socket_type="RGBA"), hsv.inputs["Color"])
 
     prop_albedo_out = hsv.outputs["Color"]
+    if cool_woodland_rock and mode == "ROCK" and not is_stylized:
+        # Ground sunlit woodland boulders & pebbles toward cool damp slate/granite even when PBR maps are warm/bright
+        cool_hsv = nodes.new("ShaderNodeHueSaturation")
+        cool_hsv.location = (380, 260)
+        cool_hsv.inputs["Saturation"].default_value = 0.45
+        cool_hsv.inputs["Value"].default_value = 0.72
+        links.new(prop_albedo_out, cool_hsv.inputs["Color"])
+
+        slate_mul = nodes.new("ShaderNodeMix")
+        slate_mul.data_type = "RGBA"
+        slate_mul.blend_type = "MULTIPLY"
+        slate_mul.location = (430, 320)
+        get_socket(slate_mul.inputs, "Factor", socket_type="VALUE").default_value = 0.38
+        links.new(cool_hsv.outputs["Color"], get_socket(slate_mul.inputs, "A", socket_type="RGBA"))
+        get_socket(slate_mul.inputs, "B", socket_type="RGBA").default_value = (0.86, 0.90, 0.95, 1.0)
+        prop_albedo_out = get_socket(slate_mul.outputs, "Result", socket_type="RGBA")
+
     if mode in {"RUIN", "ROCK", "BARK"} and not is_stylized:
         ao_prop = nodes.new("ShaderNodeAmbientOcclusion")
         ao_prop.samples = 8
         ao_prop.location = (360, 420)
-        ao_prop.inputs["Distance"].default_value = 0.90
+        ao_prop.inputs["Distance"].default_value = 0.85 if mode == "ROCK" else 0.90
         links.new(prop_albedo_out, ao_prop.inputs["Color"])
 
         ao_prop_mix = nodes.new("ShaderNodeMix")
@@ -523,27 +808,47 @@ def _make_prop_shader(
         links.new(noise.outputs["Fac"], rough_map.inputs["Value"])
         links.new(rough_map.outputs["Result"], bsdf.inputs["Roughness"])
 
-    # Layered Normal + Displacement + procedural micro-noise Bump (spline nor_gl on hybrid BARK, canopy_normal on FOLIAGE!)
+    # Layered Normal + Displacement + procedural micro-noise/Voronoi Bump (spline nor_gl on hybrid BARK, canopy_normal on FOLIAGE!)
+    rock_micro_height_sock = noise.outputs["Fac"]
+    if mode == "ROCK" and not is_stylized:
+        rock_vor = nodes.new("ShaderNodeTexVoronoi")
+        rock_vor.location = (-200, -560)
+        set_enum_safe(rock_vor, "feature", ("F1",))
+        rock_vor.inputs["Scale"].default_value = 6.5
+        if "Randomness" in rock_vor.inputs:
+            rock_vor.inputs["Randomness"].default_value = 0.92
+        links.new(mapping.outputs["Vector"], rock_vor.inputs["Vector"])
+
+        rock_grain_mix = nodes.new("ShaderNodeMix")
+        rock_grain_mix.data_type = "FLOAT"
+        rock_grain_mix.location = (0, -520)
+        get_socket(rock_grain_mix.inputs, "Factor", socket_type="VALUE").default_value = 0.42
+        links.new(noise.outputs["Fac"], get_socket(rock_grain_mix.inputs, "A", socket_type="VALUE"))
+        links.new(rock_vor.outputs["Distance"], get_socket(rock_grain_mix.inputs, "B", socket_type="VALUE"))
+        rock_micro_height_sock = get_socket(rock_grain_mix.outputs, "Result", socket_type="VALUE")
+
     final_normal_sock = None
     if pbr_bump is not None and not is_stylized:
         micro_bump = nodes.new("ShaderNodeBump")
         micro_bump.location = (180, -440)
-        micro_bump.inputs["Strength"].default_value = 0.48 if (mode == "BARK" and pbr_normal_vec is not None) else (0.56 if mode == "BARK" else 0.30)
-        micro_bump.inputs["Distance"].default_value = 0.06 if mode == "BARK" else 0.04
-        links.new(noise.outputs["Fac"], micro_bump.inputs["Height"])
+        micro_bump.inputs["Strength"].default_value = (
+            0.48 if (mode == "BARK" and pbr_normal_vec is not None) else (0.56 if mode == "BARK" else (0.44 if mode == "ROCK" else 0.30))
+        )
+        micro_bump.inputs["Distance"].default_value = 0.06 if mode == "BARK" else 0.045
+        links.new(rock_micro_height_sock, micro_bump.inputs["Height"])
         if pbr_normal_vec is not None:
             links.new(pbr_normal_vec, micro_bump.inputs["Normal"])
 
         bump = nodes.new("ShaderNodeBump")
         bump.location = (380, -340)
-        bump.inputs["Strength"].default_value = 0.82 if mode == "BARK" else 0.64
+        bump.inputs["Strength"].default_value = 0.82 if mode == "BARK" else (0.74 if mode == "ROCK" else 0.64)
         bump.inputs["Distance"].default_value = 0.09 if mode == "BARK" else 0.12
         links.new(pbr_bump, bump.inputs["Height"])
         links.new(micro_bump.outputs["Normal"], bump.inputs["Normal"])
         final_normal_sock = bump.outputs["Normal"]
     else:
-        bump_src = foliage_bump_sock if foliage_bump_sock is not None else noise.outputs["Fac"]
-        bump_strength = 0.14 if is_stylized else (0.82 if mode == "BARK" else (0.32 if mode == "FOLIAGE" else 0.54))
+        bump_src = foliage_bump_sock if foliage_bump_sock is not None else rock_micro_height_sock
+        bump_strength = 0.14 if is_stylized else (0.82 if mode == "BARK" else (0.32 if mode == "FOLIAGE" else (0.68 if mode == "ROCK" else 0.54)))
         bump = nodes.new("ShaderNodeBump")
         bump.location = (380, -340)
         bump.inputs["Strength"].default_value = bump_strength
@@ -552,6 +857,15 @@ def _make_prop_shader(
         if pbr_normal_vec is not None:
             links.new(pbr_normal_vec, bump.inputs["Normal"])
         final_normal_sock = bump.outputs["Normal"]
+
+    if rock_strata_bump_sock is not None and final_normal_sock is not None:
+        strata_bump = nodes.new("ShaderNodeBump")
+        strata_bump.location = (520, -340)
+        strata_bump.inputs["Strength"].default_value = min(0.65, 0.25 + rock_stratification * 0.42)
+        strata_bump.inputs["Distance"].default_value = 0.14
+        links.new(rock_strata_bump_sock, strata_bump.inputs["Height"])
+        links.new(final_normal_sock, strata_bump.inputs["Normal"])
+        final_normal_sock = strata_bump.outputs["Normal"]
 
     # Canopy Normal Transfer blend on FOLIAGE: mixes 60% outward "canopy_normal" with 40% card vein normal when present!
     if mode == "FOLIAGE" and not is_stylized:
@@ -594,14 +908,31 @@ def _make_prop_shader(
     # Photoreal backlit Translucent + crisp Transparent cutout shader for botanical leaf cards!
     # Wire ALL ShaderNodeMixShader inputs strictly by index: inputs[0]=Fac, inputs[1]=Shader1, inputs[2]=Shader2
     if mode == "FOLIAGE" and foliage_alpha_cutout_sock is not None:
+        trans_hsv = nodes.new("ShaderNodeHueSaturation")
+        trans_hsv.location = (440, -420)
+        trans_hsv.inputs["Saturation"].default_value = 0.84 if not allow_autumn_ramp else 0.90
+        trans_hsv.inputs["Value"].default_value = 1.05
+        links.new(prop_albedo_out, trans_hsv.inputs["Color"])
+
+        trans_col_sock = trans_hsv.outputs["Color"]
+        if not allow_autumn_ramp:
+            trans_tint = nodes.new("ShaderNodeMix")
+            trans_tint.data_type = "RGBA"
+            trans_tint.blend_type = "MULTIPLY"
+            trans_tint.location = (550, -420)
+            get_socket(trans_tint.inputs, "Factor", socket_type="VALUE").default_value = 0.35
+            links.new(trans_col_sock, get_socket(trans_tint.inputs, "A", socket_type="RGBA"))
+            get_socket(trans_tint.inputs, "B", socket_type="RGBA").default_value = (0.92, 1.0, 0.78, 1.0)
+            trans_col_sock = get_socket(trans_tint.outputs, "Result", socket_type="RGBA")
+
         translucent = nodes.new("ShaderNodeBsdfTranslucent")
-        translucent.location = (660, -420)
-        links.new(prop_albedo_out, translucent.inputs["Color"])
+        translucent.location = (680, -420)
+        links.new(trans_col_sock, translucent.inputs["Color"])
         links.new(final_normal_sock, translucent.inputs["Normal"])
 
         leaf_mix = nodes.new("ShaderNodeMixShader")
         leaf_mix.location = (900, -140)
-        leaf_mix.inputs[0].default_value = 0.30
+        leaf_mix.inputs[0].default_value = 0.22
         links.new(bsdf.outputs["BSDF"], leaf_mix.inputs[1])
         links.new(translucent.outputs["BSDF"], leaf_mix.inputs[2])
 
@@ -632,9 +963,9 @@ def build_shore_rock_material(
     pbr = downloaded_pbr or {}
     cliff_c = terrain_mat_spec.cliff_color
     wet_rock = (
-        max(0.032, min(0.42, cliff_c[0] * 0.62 + 0.014)),
-        max(0.032, min(0.42, cliff_c[1] * 0.62 + 0.014)),
-        max(0.034, min(0.44, cliff_c[2] * 0.64 + 0.016)),
+        max(0.020, min(0.32, cliff_c[0] * 0.48 + 0.010)),
+        max(0.020, min(0.32, cliff_c[1] * 0.48 + 0.010)),
+        max(0.022, min(0.34, cliff_c[2] * 0.50 + 0.012)),
     )
     return _make_prop_shader(
         name=f"{prefix}_WetRock",
@@ -644,7 +975,7 @@ def build_shore_rock_material(
         mode="ROCK",
         is_stylized=is_stylized,
         top_accent=False,
-        pbr_maps=pbr.get("cliff") if not is_stylized else None,
+        pbr_maps=(pbr.get("rock") or pbr.get("cliff")) if not is_stylized else None,
         roughness_range=(0.24, 0.46) if not is_stylized else (0.45, 0.68),
         specular_ior=0.50 if not is_stylized else 0.30,
     )
@@ -686,17 +1017,19 @@ def build_dry_stone_material(
     is_stylized = (style_mode or "PHOTOREAL").upper() == "STYLIZED"
     pbr = downloaded_pbr or {}
     weathering = get_biome_weathering_profile(groundcover_style, terrain_mat_spec)
+    stone_col, cool_rock = _cool_woodland_rock_color(terrain_mat_spec.cliff_color, groundcover_style)
     return _make_prop_shader(
         name=f"{prefix}_DryWoodlandStone",
-        color=terrain_mat_spec.cliff_color,
+        color=stone_col,
         accent_color=weathering["stone_top_color"],
         roughness=0.86,
         mode="ROCK",
         is_stylized=is_stylized,
         top_accent=bool(weathering["stone_top_accent"]),
-        pbr_maps=pbr.get("cliff") if not is_stylized else None,
+        pbr_maps=(pbr.get("rock") or pbr.get("cliff")) if not is_stylized else None,
         roughness_range=(0.76, 0.95),
         specular_ior=0.24,
+        cool_woodland_rock=cool_rock,
     )
 
 def build_grass_material(
@@ -789,6 +1122,7 @@ def build_groundcover_materials(
             is_stylized=is_stylized,
             foliage_kind="broadleaf",
             specular_ior=0.22,
+            is_autumn=True,
         )
         secondary_mat = _make_prop_shader(
             name=f"{prefix}_ForestFern",
@@ -818,15 +1152,17 @@ def build_groundcover_materials(
             foliage_kind="grass",
             specular_ior=0.22,
         )
+        field_stone_col, cool_field_rock = _cool_woodland_rock_color(terrain_mat_spec.cliff_color, style_key)
         secondary_mat = _make_prop_shader(
             name=f"{prefix}_FieldStone",
-            color=terrain_mat_spec.cliff_color,
+            color=field_stone_col,
             accent_color=meadow_col,
             roughness=0.86,
             mode="ROCK",
             is_stylized=is_stylized,
             top_accent=False,
-            pbr_maps=pbr.get("cliff") if not is_stylized else None,
+            pbr_maps=(pbr.get("rock") or pbr.get("cliff")) if not is_stylized else None,
+            cool_woodland_rock=cool_field_rock,
         )
         return primary_mat, secondary_mat
 
@@ -840,7 +1176,7 @@ def build_groundcover_materials(
             mode="ROCK",
             is_stylized=is_stylized,
             top_accent=False,
-            pbr_maps=pbr.get("cliff") if not is_stylized else None,
+            pbr_maps=(pbr.get("rock") or pbr.get("cliff")) if not is_stylized else None,
         )
         secondary_mat = _make_prop_shader(
             name=f"{prefix}_AridScrub",
@@ -907,14 +1243,16 @@ def build_groundcover_materials(
         foliage_kind="fern",
         specular_ior=0.22,
     )
+    wood_stone_col, cool_wood_rock = _cool_woodland_rock_color(terrain_mat_spec.cliff_color, style_key)
     stone_mat = _make_prop_shader(
         name=f"{prefix}_WoodlandStone",
-        color=terrain_mat_spec.cliff_color,
+        color=wood_stone_col,
         accent_color=lush_green,
         roughness=0.86,
         mode="ROCK",
         is_stylized=is_stylized,
         top_accent=True,
         pbr_maps=pbr.get("cliff") if not is_stylized else None,
+        cool_woodland_rock=cool_wood_rock,
     )
     return grass_mat, stone_mat

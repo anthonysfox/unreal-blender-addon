@@ -458,6 +458,18 @@ def build_cloud_gobo(
     return obj
 
 
+def compute_water_plane_half_extent(terrain_spec: TerrainSpec, atmo: AtmosphereSpec) -> float:
+    """Compute XY half-extent of AI_Biome_Surface_Plane: expansive under Distant Horizon for open-water landforms,
+    inset inside the rim for contained CRATER_CALDERA / LAVA pools."""
+    lf = (terrain_spec.landform_type or "VALLEY_RIVER").strip().upper()
+    w_type = (atmo.water_type or "NONE").strip().upper()
+    if w_type == "LAVA" or lf == "CRATER_CALDERA":
+        return float(terrain_spec.size) * 0.465
+    if lf in {"VALLEY_RIVER", "BASIN_POND", "COAST_ISLAND"}:
+        return max(550.0, float(terrain_spec.size) * 3.8)
+    return float(terrain_spec.size) * 0.465
+
+
 def build_water_plane(
     terrain_spec: TerrainSpec,
     atmo: AtmosphereSpec,
@@ -475,9 +487,7 @@ def build_water_plane(
         return None
 
     water_z = terrain_spec.height_scale * atmo.water_level_ratio
-    # Keep inland water slabs inset strictly inside the raised outer terrain rim so flat outer edges never peek out
-    lf = (terrain_spec.landform_type or "VALLEY_RIVER").strip().upper()
-    half_xy = terrain_spec.size * (0.495 if lf == "COAST_ISLAND" else 0.465)
+    half_xy = compute_water_plane_half_extent(terrain_spec, atmo)
 
     bm = bmesh.new()
     if atmo.water_type == "WATER":
@@ -501,7 +511,12 @@ def build_water_plane(
     link_object_exclusively(obj, collection)
     obj.location = (0.0, 0.0, water_z)
 
-    mat = build_surface_plane_material(atmo, style_mode=style_mode, name=f"{name}_Mat")
+    mat = build_surface_plane_material(
+        atmo,
+        style_mode=style_mode,
+        landform_type=terrain_spec.landform_type,
+        name=f"{name}_Mat",
+    )
     obj.data.materials.clear()
     obj.data.materials.append(mat)
     return obj
