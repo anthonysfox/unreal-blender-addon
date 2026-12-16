@@ -3085,10 +3085,13 @@ class TestUE5CatalogWirer(unittest.TestCase):
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", "GrassMeshes"])   # empty slots dropped
         tree, grass = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "7")
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "8")
         self.assertEqual((tree["proxy"], tree["scale"], tree["upright"]), (True, sc.TREE_PROXY_SCALE, True))
-        self.assertEqual(grass["scale"], ((0.85, 0.85, 0.85), (1.75, 1.75, 1.75)))
+        self.assertEqual(grass["scale"], ((1.15, 1.15, 1.15), (2.05, 2.05, 2.05)))
         self.assertFalse(grass["self_prune"])
+        self.assertEqual(grass["cull_distance"], (1800, 3600))
+        self.assertFalse(grass["cast_shadow"])
+        self.assertFalse(grass["affect_distance_field"])
         self.assertIn("FernMeshes", sc.SLOT_RULES)
         self.assertEqual(len(sc.SLOT_RULES["GrassMeshes"]["gap_layers"]), 1)
         self.assertEqual(len(sc.SLOT_RULES["BoulderMeshes"]["gap_layers"]), 1)
@@ -3119,7 +3122,7 @@ class TestUE5CatalogWirer(unittest.TestCase):
         src = _read_modules("export/ue5_catalog_wirer.py")
         for needle in ("AssetImportTask", "nanite_settings", "set_material_instance_static_switch_parameter_value",
                        "delete_directory(m[\"folder\"])", "engine cone proxy", "/Engine/BasicShapes/Cone",
-                       "points_to_create"):
+                       "points_to_create", "instance_end_cull_distance", "affect_distance_field_lighting"):
             self.assertIn(needle, src + _read_modules("export/ue5_pcg_scatter.py"))
         # Read-only on the NAS: nothing in the wirer or lighting helper writes, renames or deletes files on disk.
         for forbidden in ("write_text(", "write_bytes(", "os.remove", "unlink(", "rename(", "shutil", "open("):

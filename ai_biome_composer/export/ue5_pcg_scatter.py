@@ -27,7 +27,7 @@ import hashlib
 import json
 from typing import Any
 
-SCATTER_BUILD_VERSION = "7"
+SCATTER_BUILD_VERSION = "8"
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 CONTENT_ROOT = "/Game/AIBiome"
 ACTOR_TAG_PREFIX = "AIBiome:"
@@ -40,27 +40,33 @@ PATH_KEEP_THRESHOLD = 0.5            # density after subtracting the path mask
 # the landscape normal's Z (1 = flat); extent = half-size of a point for self-pruning (cm);
 # sink = Z offset along the point's up axis (cm); upright = ignore the landscape tilt.
 SLOT_RULES: dict[str, dict[str, Any]] = {
-    "TreeMeshes": {"density": 0.024, "normal_z": (0.86, 1.0), "extent": 210.0, "scale": (0.75, 1.45),
+    "TreeMeshes": {"density": 0.015, "normal_z": (0.86, 1.0), "extent": 220.0, "scale": (0.75, 1.40),
                    "sink": (-25.0, -8.0), "looseness": 1.4, "self_prune": True, "tilt_deg": 0.0,
-                   "upright": True, "avoid_path": True, "avoid_water": True, "seed": 1101},
+                   "cull_distance": (0, 0), "cast_shadow": True, "affect_distance_field": True,
+                   "wpo_disable_distance": 5000, "upright": True, "avoid_path": True, "avoid_water": True, "seed": 1101},
     "CliffMeshes": {"density": 0.0022, "normal_z": (0.0, 0.72), "extent": 420.0, "scale": (0.5, 1.0),
                     "sink": (-180.0, -80.0), "looseness": 1.2, "self_prune": True, "tilt_deg": 8.0,
-                    "upright": False, "avoid_path": True, "avoid_water": False, "seed": 2203},
+                    "cull_distance": (0, 0), "cast_shadow": True, "affect_distance_field": True,
+                    "wpo_disable_distance": 0, "upright": False, "avoid_path": True, "avoid_water": False, "seed": 2203},
     "BoulderMeshes": {"density": 0.032, "normal_z": (0.68, 1.0), "extent": 85.0, "scale": (0.55, 1.85),
                       "sink": (-45.0, -15.0), "looseness": 1.6, "self_prune": True, "tilt_deg": 14.0,
-                      "gap_layers": ((0.008, 450.0, 0.8, 1.6),),
+                      "cull_distance": (12000, 18000), "cast_shadow": True, "affect_distance_field": True,
+                      "wpo_disable_distance": 0, "gap_layers": ((0.008, 450.0, 0.8, 1.6),),
                       "upright": False, "avoid_path": True, "avoid_water": False, "seed": 3307},
-    "DebrisMeshes": {"density": 0.14, "normal_z": (0.93, 1.0), "extent": 75.0, "scale": (0.75, 1.35),
+    "DebrisMeshes": {"density": 0.09, "normal_z": (0.93, 1.0), "extent": 75.0, "scale": (0.75, 1.35),
                      "sink": (-16.0, -6.0), "looseness": 1.7, "self_prune": True, "tilt_deg": 5.0,
-                     "gap_layers": ((0.012, 340.0, 0.75, 1.55),),
+                     "cull_distance": (4000, 7000), "cast_shadow": True, "affect_distance_field": False,
+                     "wpo_disable_distance": 0, "gap_layers": ((0.012, 340.0, 0.75, 1.55),),
                      "upright": False, "avoid_path": True, "avoid_water": True, "seed": 4409},
-    "FernMeshes": {"density": 0.65, "normal_z": (0.78, 1.0), "extent": 50.0, "scale": (0.75, 1.45),
+    "FernMeshes": {"density": 0.50, "normal_z": (0.78, 1.0), "extent": 55.0, "scale": (0.85, 1.50),
                    "sink": (-6.0, -2.0), "looseness": 1.6, "self_prune": True, "tilt_deg": 8.0,
-                   "gap_layers": ((0.010, 260.0, 0.7, 1.4),),
+                   "cull_distance": (3500, 6500), "cast_shadow": True, "affect_distance_field": False,
+                   "wpo_disable_distance": 3500, "gap_layers": ((0.010, 260.0, 0.7, 1.4),),
                    "upright": False, "avoid_path": True, "avoid_water": True, "seed": 4951},
-    "GrassMeshes": {"density": 18.0, "normal_z": (0.76, 1.0), "extent": 12.0, "scale": (0.85, 1.75),
+    "GrassMeshes": {"density": 4.5, "normal_z": (0.76, 1.0), "extent": 18.0, "scale": (1.15, 2.05),
                     "sink": (-4.0, -1.0), "looseness": 1.6, "self_prune": False, "tilt_deg": 7.0,
-                    "clearing_gaps": True, "gap_layers": ((0.008, 210.0, 0.7, 1.3),),
+                    "cull_distance": (1800, 3600), "cast_shadow": False, "affect_distance_field": False,
+                    "wpo_disable_distance": 2000, "clearing_gaps": True, "gap_layers": ((0.008, 210.0, 0.7, 1.3),),
                     "upright": False, "avoid_path": True, "avoid_water": True, "seed": 5501},
 }
 # Engine proxy for an empty Trees folder: the 100 cm cone stretched to a ~3.5 m x 10 m conifer.
@@ -402,6 +408,15 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
             spawner_src = prune
         spawner, sps = g.node("PCGStaticMeshSpawnerSettings", 8, r)
         selector = sps.get_editor_property("mesh_selector_parameters")
+        cull_start, cull_end = br.get("cull_distance", (0, 0))
+        desc_props = (
+            ("instance_start_cull_distance", int(cull_start)),
+            ("instance_end_cull_distance", int(cull_end)),
+            ("cast_shadow", bool(br.get("cast_shadow", True))),
+            ("cast_dynamic_shadow", bool(br.get("cast_shadow", True))),
+            ("affect_distance_field_lighting", bool(br.get("affect_distance_field", True))),
+            ("world_position_offset_disable_distance", int(br.get("wpo_disable_distance", 0))),
+        )
         entries = []
         for mesh_path, weight in br["entries"]:
             mesh = unreal.EditorAssetLibrary.load_asset(mesh_path)
@@ -411,6 +426,11 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
             entry = unreal.PCGMeshSelectorWeightedEntry()
             desc = entry.get_editor_property("descriptor")
             desc.set_editor_property("static_mesh", mesh)
+            for prop, val in desc_props:
+                try:
+                    desc.set_editor_property(prop, val)
+                except Exception:
+                    pass
             entry.set_editor_property("descriptor", desc)
             entry.set_editor_property("weight", int(weight))
             entries.append(entry)
