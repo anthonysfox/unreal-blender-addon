@@ -198,12 +198,20 @@ def auto_classify_project_assets(
             slots["FernMeshes"].append(raw)
             continue
 
-        # 4. Boulders & Cliffs
+        # 4. Boulders & Cliffs. A low pile of stones is ground litter, whatever size its name gives.
+        if "/megascans/3d/" in low and re.search(r"pile|scatter|debris|rubble|gravel", low):
+            # Litter is scattered thickly, so a patch metres across would carpet the ground: place it like a boulder.
+            wide = raw in bounds and float(bounds[raw][1]) > 1.5
+            slots["BoulderMeshes" if wide else "DebrisMeshes"].append(raw)
+            continue
         if "boulder" in low or re.search(r"rock_(small|medium|large)", low):
             slots["BoulderMeshes"].append(raw)
             continue
         if "cliff" in low:
             slots["CliffMeshes"].append(raw)
+            continue
+        if "/megascans/3d/" in low and re.search(r"rock|stone", low):
+            slots["BoulderMeshes"].append(raw)
             continue
 
         # 5. Debris

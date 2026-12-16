@@ -4350,6 +4350,15 @@ class TestBiomeAssetChoice(unittest.TestCase):
             [self.SPRUCE, high, self.RED_ROCK], {p: (10.6, 5.0) for p in (self.SPRUCE, high)})
         self.assertEqual((slots["TreeMeshes"], slots["BoulderMeshes"]), ([self.SPRUCE], [self.RED_ROCK]))
 
+    def test_megascans_rocks_are_sorted_by_kind(self):
+        root = "/Game/Fab/Megascans/3D/"
+        pile, loose, cliff = (root + n for n in ("Desert_Western_Pile_Rock_Small_01_x/High/a", "Volcanic_Dolerite_Rocks_x/High/b",
+                                                 "Tundra_Icelandic_Rock_Cliff_Volcanic_Medium_04_x/High/c"))
+        slots = ue5_studio.auto_classify_project_assets([pile, loose, cliff])
+        self.assertEqual((slots["DebrisMeshes"], slots["BoulderMeshes"], slots["CliffMeshes"]), ([pile], [loose], [cliff]))
+        wide = ue5_studio.auto_classify_project_assets([pile], bounds_m={pile: (0.3, 3.2)})
+        self.assertEqual((wide["DebrisMeshes"], wide["BoulderMeshes"]), ([], [pile]))
+
 
 class TestScatterWatch(unittest.TestCase):
     """The first scatter of a biome can lose its generate request, so the tab has to check."""
