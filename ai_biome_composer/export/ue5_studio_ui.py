@@ -507,6 +507,8 @@ class StudioUI:
         self._profiling = False
         self.last_timings: dict[str, Any] = {}
         self._search_id = 0
+        self._layout_hash = layout_hash(build_layout())
+        self._warned_outdated = False
         self._bind_count = 0
         self._keepalive: list[Any] = []
         self._deferred: list[list[Any]] = []
@@ -636,10 +638,24 @@ class StudioUI:
         token = f"{id(self)}:{self._bind_count}"
         if self._keepalive and str(marker.get_text()) == token:
             return True
+        if not self._layout_is_current():
+            return False
         self._bind_count += 1
         self._bind(root)
         marker.set_text(f"{id(self)}:{self._bind_count}")
         return True
+
+    def _layout_is_current(self) -> bool:
+        """After an update the saved widget can predate this code; the Tools menu entry rebuilds it."""
+        import unreal
+
+        blueprint = unreal.find_object(None, f"{EUW_ASSET_PATH}.{EUW_NAME}")
+        if str(unreal.EditorAssetLibrary.get_metadata_tag(blueprint, LAYOUT_TAG)) == self._layout_hash:
+            return True
+        if not self._warned_outdated:
+            self._warned_outdated = True
+            _log("The open Studio tab is from an older version. Reopen it from Tools > AI Biome Composer Studio.")
+        return False
 
     def _bind(self, root: Any) -> None:
         self._keepalive.clear()
@@ -957,6 +973,14 @@ def register_menu() -> None:
                              bootstrap_code(str(Path(__file__).resolve()), "open_studio()"))
     menu.add_menu_entry(MENU_SECTION, entry)
     menus.refresh_all_widgets()
+
+
+def startup() -> None:
+    """Editor start: add the menu entry, and serve a Studio tab that Unreal restores from the saved layout."""
+    register_menu()
+    runtime = _runtime()
+    if getattr(runtime, "ui", None) is None:
+        runtime.ui = StudioUI()
 
 
 def open_studio(*, rebuild: bool = False) -> dict[str, Any]:

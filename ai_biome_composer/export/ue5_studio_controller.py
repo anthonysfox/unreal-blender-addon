@@ -253,12 +253,27 @@ def build_native_pack_command(
     return [*cmd, "--preset", preset or DEFAULT_PRESET]
 
 
-def native_pack_environment(api_key: str = "", base: dict[str, str] | None = None) -> dict[str, str]:
-    """Child environment without the editor's Python paths, carrying the API key when one was typed."""
+def editor_numpy_python() -> tuple[str, str]:
+    """(interpreter, NumPy's folder) for the editor's own Python, or ("", "") when NumPy is not installed there.
+
+    The Unreal plugin declares NumPy in its .uplugin, so the editor installs it under Intermediate/PipInstall.
+    """
+    spec = importlib.util.find_spec("numpy")
+    exe = Path(sys.executable or "")
+    if spec is None or not spec.origin or not exe.name.lower().startswith("python") or not exe.is_file():
+        return "", ""
+    return str(exe), str(Path(spec.origin).resolve().parents[1])
+
+
+def native_pack_environment(api_key: str = "", base: dict[str, str] | None = None,
+                            python_path: str = "") -> dict[str, str]:
+    """Child environment with only ``python_path`` as extra Python path, and the API key when one was typed."""
     env = dict(os.environ if base is None else base)
     for name in ("PYTHONHOME", "PYTHONPATH"):
         env.pop(name, None)
     env["PYTHONIOENCODING"] = "utf-8"
+    if python_path:
+        env["PYTHONPATH"] = python_path
     if api_key.strip():
         env[API_KEY_ENV] = api_key.strip()
     return env
@@ -603,19 +618,21 @@ class StudioSession:
         api_key: str = "",
         on_done: Callable[[str, str], None] | None = None,
     ) -> None:
-        """Spawn Blender/system Python with NumPy in the background to build a UE5 Landscape Pack."""
+        """Build a UE5 Landscape Pack in a background Python: the editor's own with NumPy, else Blender's."""
         import unreal
 
-        py_exe = find_numpy_python()
+        py_exe, numpy_path = editor_numpy_python()
+        py_exe = py_exe or find_numpy_python() or ""
         if not py_exe:
             if on_done:
                 on_done("", "No Python executable with NumPy found.")
             return
         repo_root = str(Path(__file__).resolve().parents[2])
-        target_root = out_root or str(Path(repo_root) / "dist" / "ue5_packs")
+        saved = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())
+        target_root = out_root or str(Path(saved) / "AIBiome" / "packs")
         cmd = build_native_pack_command(py_exe, repo_root, target_root, prompt=prompt, preset=preset,
                                         resolution=resolution, tier=tier)
-        env = native_pack_environment(api_key)
+        env = native_pack_environment(api_key, python_path=numpy_path)
 
         def _worker() -> None:
             try:

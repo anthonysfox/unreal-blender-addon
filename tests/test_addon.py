@@ -3777,6 +3777,8 @@ class TestUE5StudioUI(unittest.TestCase):
         fake.EditorUtilitySubsystem = fake.LevelEditorSubsystem = object
         fake.find_object = lambda *_: "blueprint"
         urls, redraws = [], []
+        current = ue5_studio_ui.layout_hash(ue5_studio_ui.build_layout())
+        fake.EditorAssetLibrary = types.SimpleNamespace(get_metadata_tag=lambda *_: current)
         fake.SystemLibrary = types.SimpleNamespace(launch_url=urls.append)
         screen = {}
 
@@ -3916,6 +3918,14 @@ class TestUE5StudioUI(unittest.TestCase):
         env.widgets["btn_scatter"].on_clicked.broadcast()
         env.pump()
         self.assertEqual([c[0] for c in env.ui.session.calls], ["rescatter"])
+
+    def test_a_tab_from_an_older_version_is_left_alone(self):
+        env = self._open()
+        sys.modules["unreal"].EditorAssetLibrary.get_metadata_tag = lambda *_: "old"
+        old = env.new_instance()
+        env.ui._next_watch = 0.0
+        env.pump()
+        self.assertEqual(old["btn_profile"].on_clicked.callables, [])
 
     def test_unmoved_sliders_do_not_overwrite_the_level(self):
         synced = {"sun_pitch": -25.0, "fog_density": 0.008}

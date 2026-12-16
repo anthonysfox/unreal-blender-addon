@@ -1,0 +1,31 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "AI Biome Composer",
+	"Description": "Generate landscapes from a prompt or preset, scatter project and Fab assets with PCG, and tune the look from one docked tab.",
+	"Category": "Level Design",
+	"CreatedBy": "Anthony Fox",
+	"EngineVersion": "5.9.0",
+	"EnabledByDefault": true,
+	"CanContainContent": true,
+	"IsExperimentalVersion": true,
+	"Installed": false,
+	"SupportedTargetPlatforms": ["Win64"],
+	"Plugins": [
+		{ "Name": "PythonScriptPlugin", "Enabled": true },
+		{ "Name": "EditorScriptingUtilities", "Enabled": true },
+		{ "Name": "PCG", "Enabled": true },
+		{ "Name": "Fab", "Enabled": true, "Optional": true },
+		{ "Name": "ToolsetRegistry", "Enabled": true, "Optional": true },
+		{ "Name": "PerfToolset", "Enabled": true, "Optional": true }
+	],
+	"PythonRequirements": [
+		{
+			"Platform": "Win64",
+			"Requirements": [
+				"numpy==2.5.5 --hash=sha256:e0608d1585557b68dcb6a70a41654f7536567960afad79d91752d2863b242b68"
+			]
+		}
+	]
+}

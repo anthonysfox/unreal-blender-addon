@@ -130,3 +130,13 @@ Every generated biome is 100% native, editable Blender data organized inside an 
    - Add `--install-startup` to keep the menu entry after an editor restart (writes a marked block to `<Project>/Content/Python/init_unreal.py`).
    - Add `--verify` for a self-test that writes `<Project>/Saved/AIBiome/studio_verify.json` and `studio_preview.png`; `--verify --scatter` also rebuilds the PCG scatter.
    - The tab needs the **Python Editor Script Plugin**; Fab search and frame timings also need the Fab, Toolset Registry and PerfToolset plugins.
+
+## Unreal Plugin (no Blender needed)
+
+Builds a self-contained `AIBiomeComposer` plugin from the shared `core/` and `export/` code:
+
+```text
+python build_unreal_plugin.py --install "C:/path/to/YourUnrealProject"
+```
+
+Restart the editor afterwards. The first start downloads a pinned NumPy into the project's `Intermediate/PipInstall`, then **Tools → AI Biome Composer Studio** is there on every start. Edit the code in this repo, not in the project's `Plugins` folder: each install replaces that copy.
