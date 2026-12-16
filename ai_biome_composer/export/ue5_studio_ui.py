@@ -36,7 +36,7 @@ import types
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-STUDIO_UI_VERSION = "5"
+STUDIO_UI_VERSION = "6"
 EUW_FOLDER = "/Game/AIBiome/UI"
 EUW_NAME = "EUW_AIBiomeComposer"
 EUW_ASSET_PATH = f"{EUW_FOLDER}/{EUW_NAME}"
@@ -95,6 +95,8 @@ BUTTON_HANDLERS = {
     "btn_variation": "on_variation",
     "btn_back": "on_back",
     "btn_search": "on_search",
+    "btn_missing": "on_find_missing",
+    "btn_add_all": "on_add_all",
     "btn_choice_install": "on_choice_install",
     "btn_choice_cancel": "on_choice_cancel",
     "btn_discover": "on_discover",
@@ -198,6 +200,11 @@ def _fab_row(index: int) -> dict[str, Any]:
 def _fab_tab() -> dict[str, Any]:
     return _node(
         "VerticalBox", "tab_fab",
+        _heading("What this biome needs"),
+        _button("btn_missing", "Find Missing Assets", slot={"pad": (0, 2, 0, 4)},
+                tooltip="Looks for free Fab assets this biome has no match for. Downloads nothing."),
+        _button("btn_add_all", "Add These & Scatter", slot={"pad": (0, 2, 0, 4)},
+                tooltip="Downloads the listed assets in High quality, then rebuilds the scatter with them."),
         _heading("Search Fab"),
         _field("Keywords", _node("EditorUtilityEditableTextBox", "txt_search", hint="fern, mossy boulder, birch")),
         _field("Source", _node("EditorUtilityComboBoxString", "cmb_fab_mode")),
@@ -292,6 +299,25 @@ def describe_listing(item: dict[str, Any]) -> tuple[str, str, bool]:
     else:
         detail.append(str(item.get("notInstallableReason") or "can't be installed from here"))
     return item.get("title") or "Untitled", "  |  ".join(d for d in detail if d), bool(options)
+
+
+def describe_suggestion(item: dict[str, Any]) -> tuple[str, str, bool]:
+    """Row texts for something the biome is missing. Its button removes it from the list."""
+    size = f"{item['size_m']:g} m" if item.get("size_m") else ""
+    pack = "whole pack, can be large" if (item.get("installOptions") or [{}])[0].get("assetFormat") == "unreal-engine" else ""
+    return item["title"], "  |  ".join(t for t in (f"For {item['label']}", item.get("seller"), "free", size, pack) if t), True
+
+
+def summarize_gaps(slug: str, gaps: list[dict[str, Any]], suggestions: list[dict[str, Any]]) -> str:
+    if not gaps:
+        return f"{slug} has everything it needs. Press Auto-Discover & Scatter to use it."
+    covered = {item["slot"] for item in suggestions}
+    without = [gap["label"] for gap in gaps if gap["slot"] not in covered]
+    missing = f" Nothing suitable and free for: {', '.join(without)}." if without else ""
+    if not suggestions:
+        return f"{slug} is missing {', '.join(gap['label'] for gap in gaps)}.{missing}"
+    return (f"Found {len(suggestions)} free asset{'s' if len(suggestions) > 1 else ''} for {slug}.{missing} "
+            "Names can mislead, so check with View on Fab, remove any you don't want, then press Add These & Scatter.")
 
 
 def format_choice(listing: dict[str, Any]) -> list[dict[str, Any]]:
@@ -521,6 +547,9 @@ class StudioUI:
         self.status = "Ready."
         self.results: list[dict[str, Any]] = []
         self.choice: dict[str, Any] | None = None
+        self.suggesting = False  # the rows show what the biome is missing, not search results
+        self.suggested_for = ""
+        self.adding = False
         self.scan: dict[str, Any] | None = None
         self.synced: dict[str, float] = {}
         self.recipe: dict[str, Any] | None = None
@@ -803,6 +832,8 @@ class StudioUI:
         self.widget("btn_update").set_is_enabled(ready)
         self.widget("btn_variation").set_is_enabled(ready)
         self.widget("btn_back").set_is_enabled(ready and bool(recipe.get("history")))
+        self.widget("btn_missing").set_is_enabled(self.scan is not None and not self.adding)
+        self._show("btn_add_all", self.suggesting and bool(self.results))
         if self.scan is None:
             note = "Open a level with a generated biome to change it."
         elif self.recipe is None:
@@ -829,7 +860,7 @@ class StudioUI:
             result = self.session.import_new(pack_dir, new_level=new_level, resolution=resolution, tier=tier)
             self._scan(result["slug"])
             where = f"in a new level, {result['slug']}" if new_level else "in this level"
-            self.say(f"{result['name']} is ready {where}. Add foliage with Auto-Discover & Scatter.")
+            self.say(f"{result['name']} is ready {where}. On the Fab Assets tab, scatter what the project has or find what is missing.")
         finally:
             self._set_generating(False)
 
@@ -904,6 +935,7 @@ class StudioUI:
             return
         self._search_id += 1
         search_id = self._search_id
+        self._drop_suggestions()
         self.say("Searching Fab...")
 
         def _done(items: list[dict[str, Any]], error: str) -> None:
@@ -924,7 +956,8 @@ class StudioUI:
             self._show(f"fab_row_{index}", item is not None)
             if item is None:
                 continue
-            title, detail, installable = describe_listing(item)
+            title, detail, installable = describe_suggestion(item) if self.suggesting else describe_listing(item)
+            self._set_text(f"btn_fab_install_{index}_label", "Remove" if self.suggesting else "Install")
             self._set_text(f"fab_title_{index}", title)
             self._set_text(f"fab_seller_{index}", detail)
             self.widget(f"btn_fab_install_{index}").set_is_enabled(installable)
@@ -938,6 +971,12 @@ class StudioUI:
             unreal.SystemLibrary.launch_url(url)
 
     def on_install(self, index: int) -> None:
+        if self.suggesting:
+            removed = self.results.pop(index)
+            self._render_results()
+            self._refresh_buttons()
+            self.say(f"Removed {removed['title']} from the list.")
+            return
         listing = self.results[index]
         formats = format_choice(listing)
         if formats:
@@ -947,6 +986,75 @@ class StudioUI:
             self.say(self.choice["message"])
             return
         self._install(listing)
+
+    def _drop_suggestions(self) -> None:
+        self.suggesting = False
+        self.results = []
+        self._render_results()
+        self._refresh_buttons()
+
+    def on_find_missing(self) -> None:
+        if self.scan is None:
+            self.say("Open a level with a biome first.")
+            return
+        if self.adding:
+            self.say("Still adding the last assets.")
+            return
+        self._search_id += 1
+        search_id, slug = self._search_id, self.scan["slug"]
+        self.choice = None
+        self._render_choice()
+        self._drop_suggestions()
+        self.say(f"Checking what {slug} is missing, then looking on Fab...")
+
+        def _done(gaps: list[dict[str, Any]], suggestions: list[dict[str, Any]], error: str) -> None:
+            if search_id != self._search_id:
+                return
+            self.results = suggestions[:FAB_ROW_COUNT]
+            self.suggesting = bool(self.results)
+            self.suggested_for = slug
+            self._render_results()
+            self._refresh_buttons()
+            self.say(f"Fab search failed: {error}" if error else summarize_gaps(slug, gaps, self.results))
+
+        self._later(lambda: self.session.find_missing(slug, self._guard(_done)))
+
+    def on_add_all(self) -> None:
+        if not self.suggesting or not self.results or self.adding:
+            self.say("Press Find Missing Assets first.")
+            return
+        items, slug = list(self.results), self.suggested_for
+        new_ground = any(item["slot"] == "Ground" for item in items)
+        self.adding = True
+        self._drop_suggestions()
+
+        def _done(added: list[str], problems: list[str]) -> None:
+            self.adding = False
+            self._refresh_buttons()
+            for problem in problems:
+                _log(problem, error=True)
+            trouble = f" Not added: {'; '.join(problems)}." if problems else ""
+            if not added:
+                self.say(f"Nothing was added.{trouble}")
+            elif slug not in self.session.level_biomes():
+                self.say(f"Added {', '.join(added)}.{trouble} Open {slug} and press Auto-Discover & Scatter to use them.")
+            else:
+                self.say(f"Added {', '.join(added)}.{trouble} Scattering. The editor will pause.")
+                self._later(lambda: self._use_added(slug, new_ground))
+
+        try:
+            self.session.add_listings(items, self._guard(self.say), self._guard(_done))
+        except Exception:
+            self.adding = False
+            self._refresh_buttons()
+            raise
+
+    def _use_added(self, slug: str, new_ground: bool) -> None:
+        self._scan(slug)
+        if new_ground:
+            self.session.use_new_ground(slug)
+            self._scan(slug)
+        self._scatter(self.session.auto_discover_and_scatter)
 
     def _install(self, listing: dict[str, Any], file_id: str = "") -> None:
         title = listing.get("title") or "this listing"
@@ -1086,7 +1194,7 @@ class StudioUI:
             counts += f" (left out {left_out}: not part of this biome)"
         if result.get("unsuited"):
             stand_ins = ", ".join(s.replace("Meshes", "").lower() for s in result["unsuited"])
-            counts += f" (nothing in this project suits it for {stand_ins}; search Fab for better ones)"
+            counts += f" (nothing in this project suits it for {stand_ins}; Find Missing Assets can look for it)"
         if result.get("distant_trees"):
             counts += f". {result['distant_trees']:,} trees on the hills"
         self._report_scatter(result["slug"], f"Scatter rebuilt for {result['slug']}. Meshes used: {counts}.")

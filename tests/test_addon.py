@@ -3706,6 +3706,11 @@ class _FakeSession:
         self.slug, self.calls, self.search_callbacks = None, [], []
         self.unsaved, self.biomes, self.recipe = False, ["fen"], None
         self.placed = 1200
+        self.suggestions = [{"listingId": i, "title": t, "seller": "Quixel Megascans", "free": True, "size_m": None,
+                             "fabUrl": "https://www.fab.com/listings/" + i, "installOptions": [{"assetFormat": "gltf"}],
+                             "slot": slot, "label": label}
+                            for i, t, slot, label in (("a", "Bright Desert Sand", "Ground", "ground texture"),
+                                                      ("b", "Desert Rock", "BoulderMeshes", "rocks"))]
 
     def has_unsaved_level(self): return self.unsaved
     def level_biomes(self): return self.biomes
@@ -3740,6 +3745,18 @@ class _FakeSession:
     def watch_scatter(self, slug, on_done):
         self.calls.append(("watch", slug))
         on_done(self.placed)
+
+    def find_missing(self, slug, on_done):
+        self.calls.append(("find_missing", slug))
+        on_done([{"slot": "Ground", "label": "ground texture", "want": 1}], list(self.suggestions), "")
+
+    def add_listings(self, items, on_progress, on_done):
+        self.calls.append(("add", [i["title"] for i in items]))
+        on_progress("Downloading")
+        self.finish_adding = on_done
+
+    def use_new_ground(self, slug):
+        self.calls.append(("ground", slug))
 
     def search_fab(self, query, mode, on_done):
         self.calls.append(("search", query, mode))
@@ -3929,6 +3946,24 @@ class TestUE5StudioUI(unittest.TestCase):
         env.widgets["btn_scatter"].on_clicked.broadcast()
         env.pump()
         self.assertEqual(env.ui.session.calls[-2][0], "rescatter")
+
+    def test_find_missing_then_remove_one_then_add_and_scatter(self):
+        env = self._open()
+        env.widgets["btn_missing"].on_clicked.broadcast()
+        env.pump()
+        self.assertTrue(env.ui.suggesting)
+        self.assertIn("Found 2 free assets", env.ui.status)
+        env.widgets["btn_fab_install_1"].on_clicked.broadcast()  # reads "Remove" while suggesting
+        self.assertEqual([r["title"] for r in env.ui.results], ["Bright Desert Sand"])
+        env.widgets["btn_add_all"].on_clicked.broadcast()
+        self.assertIn(("add", ["Bright Desert Sand"]), env.ui.session.calls)
+        self.assertNotIn("install", [c[0] for c in env.ui.session.calls])
+        self.assertTrue(env.ui.adding)
+        env.ui.session.finish_adding(["Bright Desert Sand"], [])
+        env.pump()
+        kinds = [c[0] for c in env.ui.session.calls]
+        self.assertFalse(env.ui.adding)
+        self.assertLess(kinds.index("ground"), kinds.index("scatter"))
 
     def test_rebinding_the_same_widget_does_not_double_the_clicks(self):
         env = self._open()
@@ -4358,6 +4393,93 @@ class TestBiomeAssetChoice(unittest.TestCase):
         self.assertEqual((slots["DebrisMeshes"], slots["BoulderMeshes"], slots["CliffMeshes"]), ([pile], [loose], [cliff]))
         wide = ue5_studio.auto_classify_project_assets([pile], bounds_m={pile: (0.3, 3.2)})
         self.assertEqual((wide["DebrisMeshes"], wide["BoulderMeshes"]), ([], [pile]))
+
+
+class TestFindMissingAssets(unittest.TestCase):
+    assets = _load_module("aibiome_test_assets2", PKG_DIR / "export" / "ue5_biome_assets.py")
+    _spec = staticmethod(TestBiomeAssetChoice._spec)
+
+    @staticmethod
+    def _item(title, seller="Quixel Megascans", fmt="gltf", **extra):
+        return {"listingId": title, "title": title, "seller": seller, "free": True, "rating": 0.0,
+                "installOptions": [{"assetFormat": fmt}], **extra}
+
+    def test_gaps(self):
+        picked = {"BoulderMeshes": ["a"], "CliffMeshes": ["/x/Mossy_Cliff"], "DebrisMeshes": []}
+        gaps = self.assets.find_gaps(picked, ["CliffMeshes"], ["TreeMeshes", "FernMeshes", "GrassMeshes"], False,
+                                     self._spec("VOLCANIC_CALDERA"))
+        self.assertEqual([(g["slot"], g["want"]) for g in gaps],
+                         [("Ground", 1), ("BoulderMeshes", 2), ("CliffMeshes", 1), ("DebrisMeshes", 1)])
+        full = {s: ["a", "b", "c"] for s in ("BoulderMeshes", "CliffMeshes", "DebrisMeshes", "GrassMeshes", "FernMeshes")}
+        alder = {**full, "TreeMeshes": ["/Game/BlackAlder/SM_BlackAlder"]}
+        self.assertEqual([g["slot"] for g in self.assets.find_gaps(alder, [], [], True, self._spec("ALPINE_LAKE"))], ["TreeMeshes"])
+        spruce = {**full, "TreeMeshes": ["/Game/PN_interactiveSpruceForest/spruce"]}
+        self.assertEqual(self.assets.find_gaps(spruce, [], [], True, self._spec("ALPINE_LAKE")), [])
+
+    def test_ranking_keeps_only_fitting_free_trusted_new_listings(self):
+        items = [self._item("Desert Western Rock Large 11"), self._item("Desert Western Rock Large 12"),
+                 self._item("Canyon Sandstone Campfire"), self._item("Desert Rock", seller="Someone"),
+                 self._item("Desert Cliff Rock"), self._item("Mossy Forest Rock"), self._item("Desert Boulder", free=False),
+                 self._item("Sandstone Boulder", rating=5.0), self._item("Desert Western Rock Large 12")]
+        owned = ["/Game/Fab/Megascans/3D/Desert_Western_Rock_Large_11_ulbpfjj/High/x"]
+        got = self.assets.rank_listings("BoulderMeshes", items, self._spec("DESERT_RUINS"), owned)
+        self.assertEqual([i["title"] for i in got], ["Desert Western Rock Large 12", "Sandstone Boulder"])
+
+    def test_sizes(self):
+        read = self.assets.listed_size_m
+        self.assertEqual(read("<b>Physical size:</b> 1.84m x 2.91m x 1.28m <b>Mesh type:</b>"), 2.91)
+        self.assertEqual(read("**Physical size:** 13.57m x 25.7m x 14.84m"), 25.7)
+        self.assertIsNone(read("Scan Area: 2x2 m"))
+        fits = self.assets.size_fits
+        self.assertTrue(fits("CliffMeshes", 13.4) and fits("DebrisMeshes", 0.3) and fits("Ground", None))
+        self.assertFalse(fits("CliffMeshes", 1.0) or fits("DebrisMeshes", 3.0) or fits("BoulderMeshes", None))
+
+    def test_quality_and_arrival(self):
+        files = [{"fileId": str(n), "fileName": f"desert_highland_ue_{n}.zip"} for n in ("raw", "high", "mid", "low")]
+        self.assertEqual(self.assets.pick_quality_file(files)["fileId"], "high")
+        new = ["/Game/Fab/Megascans/3D/Desert_Western_Rock_Large_12_abc/High/abc_tier_1/StaticMeshes/abc"]
+        self.assertTrue(self.assets.arrived("Desert Western Rock Large 12", "gltf", new))
+        self.assertFalse(self.assets.arrived("Desert Western Rock Large 13", "gltf", new))
+        self.assertFalse(self.assets.arrived("Spruce Forest", "unreal-engine", new))
+        self.assertTrue(self.assets.arrived("Spruce Forest", "unreal-engine", ["/Game/PN_Spruce/Meshes/a"]))
+
+    def test_search_filters_by_listing_type(self):
+        self.assertEqual(ue5_studio.build_fab_search_request("sand", mode="surfaces")[2]["listingTypes"], "material")
+        self.assertEqual(ue5_studio.build_fab_search_request("rock", mode="models")[2]["listingTypes"], "3d-model")
+
+    def test_adding_installs_high_quality_waits_and_saves(self):
+        clock, ticks, saved, installs, done = [0.0], {}, [], [], []
+        path = "/Game/Fab/Megascans/3D/Desert_Rock_abc/High/StaticMeshes/abc"
+        packages = ["/Game/Old"]
+        fake = types.SimpleNamespace(
+            register_slate_post_tick_callback=lambda fn: ticks.setdefault("fn", fn) and "h",
+            unregister_slate_post_tick_callback=lambda h: ticks.clear(),
+            EditorLoadingAndSavingUtils=types.SimpleNamespace(get_dirty_content_packages=lambda: [
+                types.SimpleNamespace(get_name=lambda: path), types.SimpleNamespace(get_name=lambda: "/Game/Old")]),
+            EditorAssetLibrary=types.SimpleNamespace(save_asset=lambda p, only_if_is_dirty: saved.append(p)))
+        session = ue5_studio.StudioSession()
+        session._project_packages = lambda: list(packages)
+
+        def install(item, on_done, file_id=""):
+            installs.append(file_id)
+            if item["title"] == "Broken":
+                on_done({}, "no license")
+            elif not file_id:
+                on_done({"status": "choose-file", "files": [{"fileId": "L", "fileName": "x_low.zip"}, {"fileId": "H", "fileName": "x_high.zip"}]}, "")
+            else:
+                on_done({"status": "handed-to-editor", "kind": "content"}, "")
+
+        session.install_fab = install
+        with mock.patch.dict(sys.modules, {"unreal": fake}), mock.patch.object(ue5_studio.time, "monotonic", lambda: clock[0]):
+            session.add_listings([self._item("Desert Rock"), self._item("Broken")], lambda _m: None, lambda a, p: done.append((a, p)))
+            while ticks and clock[0] < 100:
+                clock[0] += 1.0
+                if clock[0] == 30.0:
+                    self.assertEqual(done, [])
+                    packages.append(path)
+                ticks["fn"](1.0)
+        self.assertEqual((installs, saved), (["", "H", ""], [path]))
+        self.assertEqual(done, [(["Desert Rock"], ["Broken: no license"])])
 
 
 class TestScatterWatch(unittest.TestCase):

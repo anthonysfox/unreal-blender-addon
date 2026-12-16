@@ -103,3 +103,131 @@ def pick_surfaces(surfaces: dict[str, dict[str, str]], spec: dict[str, Any] | No
         # Without a texture of its own a layer reuses the ground, and its recipe tint tells it apart.
         out[layer] = best if score(best, layer) else grounds[0]
     return out, True
+
+
+# --- what a biome still needs, and how to find it on Fab -----------------------
+
+GAP_LABELS = {"Ground": "ground texture", "TreeMeshes": "trees", "BoulderMeshes": "rocks", "CliffMeshes": "cliff",
+              "DebrisMeshes": "small stones", "GrassMeshes": "grass", "FernMeshes": "tall plants"}
+WANTED_ROCKS = 3  # fewer kinds than this repeat visibly
+CLIMATE_SEARCH = {"desert": ("desert", "desert western", "sandstone"),
+                  "volcanic": ("volcanic", "icelandic volcanic", "lava"),
+                  "snow": ("snow", "snowy", "ice"),
+                  "temperate": ("mossy", "nordic forest", "forest")}
+GROUND_SEARCH = {"desert": ("bright desert sand", "desert sand"), "volcanic": ("lava rock", "volcanic ground"),
+                 "snow": ("snow", "fresh snow"), "temperate": ("forest ground", "moss")}
+# Longest side in metres, as the listing states it.
+SIZE_LIMITS = {"BoulderMeshes": (0.5, 5.0), "CliffMeshes": (4.0, 40.0), "DebrisMeshes": (0.15, 0.4)}
+UNWANTED_WORDS = {"campfire", "concrete", "military", "trenches", "hewn", "wall", "stylized", "lowpoly", "poly", "mobile",
+                  "imposter", "voxel", "megaplants", "christmas", "terrain", "landscape", "fallen", "cone", "cones",
+                  "cooked", "cube", "cubes", "cream", "bushes", "saplings"}
+
+
+def wants_conifers(spec: dict[str, Any] | None) -> bool:
+    return any(p.get("archetype") == "CONIFER_TREE" for p in (spec or {}).get("props") or [])
+
+
+def find_gaps(picked: dict[str, list[str]], unsuited: list[str], skipped: list[str], ground_suits: bool,
+              spec: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """What the project lacks for this biome: [{"slot", "label", "want"}], most visible first."""
+    gaps = [] if ground_suits else [{"slot": "Ground", "label": GAP_LABELS["Ground"], "want": 1}]
+    for slot in ("TreeMeshes", "BoulderMeshes", "CliffMeshes", "DebrisMeshes", "GrassMeshes", "FernMeshes"):
+        if slot in skipped:
+            continue
+        have = [] if slot in unsuited else picked.get(slot) or []
+        if slot == "TreeMeshes" and wants_conifers(spec):
+            have = [p for p in have if is_conifer(p)]
+        want = WANTED_ROCKS - len(have) if slot == "BoulderMeshes" else 0 if have else 1
+        if want > 0:
+            gaps.append({"slot": slot, "label": GAP_LABELS[slot], "want": want})
+    return gaps
+
+
+def gap_searches(slot: str, spec: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """(keywords, search mode) to try for one gap."""
+    climate = biome_climate(spec)
+    if slot == "Ground":
+        return [(q, "surfaces") for q in GROUND_SEARCH[climate]]
+    if slot == "TreeMeshes":
+        return [(q, "free_packs") for q in (("spruce", "conifer") if wants_conifers(spec) else ("beech", "alder"))]
+    if slot == "GrassMeshes":
+        return [("grass clumps", "megascans_gltf")]
+    if slot == "FernMeshes":
+        return [("tall grass", "megascans_gltf")]
+    noun = {"CliffMeshes": "cliff", "BoulderMeshes": "rock", "DebrisMeshes": "small rock"}[slot]
+    return [(f"{word} {noun}", "models") for word in CLIMATE_SEARCH[climate]]
+
+
+def _key(text: str) -> str:
+    """Comparable name, numbers included: "Rock Large 11" and "Rock Large 12" are different assets."""
+    return re.sub(r"[^a-z0-9]+", "_", str(text).lower()).strip("_")
+
+
+def rank_listings(slot: str, listings: list[dict[str, Any]], spec: dict[str, Any] | None,
+                  project_paths: list[str]) -> list[dict[str, Any]]:
+    """Free, installable listings whose name fits the slot and the climate, best first."""
+    climate = biome_climate(spec)
+    owned = {_key(part) for path in project_paths for part in str(path).split("/")}
+    seen: set[str] = set()
+    ranked = []
+    for order, item in enumerate(listings):
+        title, found = str(item.get("title") or ""), set(words(item.get("title") or ""))
+        key, options = _key(title), [o for o in item.get("installOptions") or [] if isinstance(o, dict)]
+        if item.get("listingId") in seen or not item.get("free") or not options or found & UNWANTED_WORDS:
+            continue
+        if options[0].get("distributionMethod") == "code_plugin" or item.get("seller") not in TRUSTED_SELLERS:
+            continue
+        # Megascans folders end in an id, so "desert_sand" is already here as "desert_sand_abc".
+        if not key or any(name == key or name.startswith(key + "_") for name in owned):
+            continue
+        if slot in ("GrassMeshes", "FernMeshes"):
+            if not {"GrassMeshes": {"grass", "clumps"}, "FernMeshes": {"tall", "grass"}}[slot] <= found:
+                continue
+        elif slot == "TreeMeshes":
+            if is_conifer(title) != wants_conifers(spec):
+                continue
+        elif climate_of(title) != climate:
+            continue
+        elif slot == "CliffMeshes" and "cliff" not in found:
+            continue
+        elif slot in ("BoulderMeshes", "DebrisMeshes") and ("cliff" in found or not found & {"rock", "rocks", "boulder", "stone", "stones"}):
+            continue
+        seen.add(str(item.get("listingId")))
+        ranked.append((order - 4.0 * float(item.get("rating") or 0.0) / 5.0, order, item))
+    return [item for _, _, item in sorted(ranked, key=lambda r: r[:2])]
+
+
+TRUSTED_SELLERS = {"Quixel Megascans", "Project Nature"}  # their folder names and formats are the ones we can sort
+
+
+def listed_size_m(description: str) -> float | None:
+    """Longest side from a Megascans description ("Physical size: 1.8m x 2.9m x 1.2m")."""
+    plain = re.sub(r"<[^>]*>", " ", str(description).replace("\\u003c", "<").replace("\\u003e", ">"))
+    match = re.search(r"physical size\W*((?:[\d.]+\s*m\s*x?\s*){3})", plain, re.IGNORECASE)
+    sides = [float(v) for v in re.findall(r"\d+(?:\.\d+)?", match.group(1))] if match else []
+    return max(sides) if sides else None
+
+
+def size_fits(slot: str, size_m: float | None) -> bool:
+    if slot not in SIZE_LIMITS:
+        return True
+    low, high = SIZE_LIMITS[slot]
+    return size_m is not None and low <= size_m <= high
+
+
+def pick_quality_file(files: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The High build (what the rest of the project uses), or the next best one."""
+    for tier in ("high", "mid", "low", "raw"):
+        for entry in files:
+            if tier in re.split(r"[^a-z]+", str(entry.get("fileName") or "").lower()):
+                return entry
+    return files[0] if files else None
+
+
+def arrived(title: str, asset_format: str, new_paths: list[str]) -> bool:
+    """Whether a requested listing's content is among the packages that appeared since."""
+    if asset_format == "unreal-engine":
+        # A pack brings its own top-level folder, named however its author liked.
+        return any(not p.startswith(("/Game/Fab/", "/Game/AIBiome/", "/Game/__")) for p in new_paths)
+    key = _key(title)
+    return any(_key(part).startswith(key) for p in new_paths for part in p.split("/")[:-1])

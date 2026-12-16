@@ -26,6 +26,9 @@ STUDIO_VERSION = "3"
 DEFAULT_BLENDER_PYTHON = r"C:\Program Files\Blender Foundation\Blender 5.3\5.3\python\bin\python.exe"
 DEFAULT_PRESET = "ALPINE_LAKE"
 SCATTER_SETTLE_SECONDS = 3.0
+ADD_POLL_SECONDS = 2.0
+ADD_SETTLE_SECONDS = 8.0
+ADD_GIVE_UP_SECONDS = 600.0  # without any new asset; big packs download for minutes
 LIVING_TREES = {"CONIFER_TREE", "BROADLEAF_TREE"}
 BARE_GROUND = {"ARID_SCRUB_PEBBLES", "SNOW_ICE_SHARDS", "VOLCANIC_RUBBLE", "NONE"}
 NEW_BIOME_TINT = 0.65  # how far the project's ground textures are pulled toward a new recipe's colours
@@ -198,7 +201,12 @@ def auto_classify_project_assets(
             slots["FernMeshes"].append(raw)
             continue
 
-        # 4. Boulders & Cliffs. A low pile of stones is ground litter, whatever size its name gives.
+        # 4. Boulders & Cliffs. Fist-sized scans are litter too.
+        if ("/megascans/3d/" in low and re.search(r"rock|stone", low) and "cliff" not in low
+                and raw in bounds and float(bounds[raw][1]) <= 0.45):
+            slots["DebrisMeshes"].append(raw)
+            continue
+        # A low pile of stones is ground litter, whatever size its name gives.
         if "/megascans/3d/" in low and re.search(r"pile|scatter|debris|rubble|gravel", low):
             # Litter is scattered thickly, so a patch metres across would carpet the ground: place it like a boulder.
             wide = raw in bounds and float(bounds[raw][1]) > 1.5
@@ -244,6 +252,10 @@ def build_fab_search_request(query: str, *, mode: str = "free_packs", count: int
     n = max(1, min(FAB_MAX_RESULTS, int(count)))
     if mode == "my_library":
         return ("FabToolset.FabToolset", "SearchFabMyLibrary", {"keywords": q, "count": n})
+    if mode in ("surfaces", "models"):
+        return ("FabToolset.FabToolset", "SearchFabListings",
+                {"keywords": q, "bFreeOnly": True, "assetFormats": "gltf", "count": n,
+                 "listingTypes": "material" if mode == "surfaces" else "3d-model"})
     if mode == "megascans_gltf":
         return ("FabToolset.FabToolset", "SearchFabListings",
                 {"keywords": q, "bFreeOnly": True, "assetFormats": "gltf,converted-files", "count": n})
@@ -275,6 +287,7 @@ def parse_fab_search_response(raw_json: str) -> list[dict[str, Any]]:
             "fabUrl": str(item.get("fabUrl") or ""),
             "free": bool(item.get("free", False)),
             "owned": bool(item.get("owned", False)),
+            "rating": float(item.get("rating") or 0.0) if isinstance(item.get("rating"), (int, float)) else 0.0,
             "installOptions": list(item.get("installOptions") or []),
             "notInstallableReason": str(item.get("notInstallableReason") or ""),
         })
@@ -569,19 +582,13 @@ class StudioSession:
 
         return {"applied": True, "slug": merged["slug"]}
 
-    def auto_discover_and_scatter(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Auto-discover StaticMeshes and surfaces under /Game/ and rebuild PCG scatter cleanly."""
+    @staticmethod
+    def _classify_project() -> dict[str, list[str]]:
+        """Every usable Static Mesh in the project, sorted into scatter slots."""
         import unreal
 
         eal = unreal.EditorAssetLibrary
         ar = unreal.AssetRegistryHelpers.get_asset_registry()
-        fab_wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_fab_wirer_ctrl")
-        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
-
-        merged = {**default_studio_state(self.slug or "sunken_forest_relic"), **(state or {})}
-        _, slug = wirer.find_landscape(unreal, self.slug or merged["slug"])
-        self.slug = slug
-
         flt = unreal.ARFilter(class_names=["StaticMesh"], package_paths=["/Game"], recursive_paths=True)
         mesh_paths: list[str] = []
         bounds_m: dict[str, tuple[float, float]] = {}
@@ -595,7 +602,165 @@ class StudioSession:
                 b = sm.get_bounds()
                 bounds_m[pkg] = (round(b.box_extent.z * 2.0 / 100.0, 2), round(max(b.box_extent.x, b.box_extent.y) * 2.0 / 100.0, 2))
 
-        classified = auto_classify_project_assets(mesh_paths, bounds_m=bounds_m)
+        return auto_classify_project_assets(mesh_paths, bounds_m=bounds_m)
+
+    # -- filling gaps from Fab --
+
+    @staticmethod
+    def _project_packages() -> list[str]:
+        import unreal
+
+        registry = unreal.AssetRegistryHelpers.get_asset_registry()
+        return [str(d.package_name) for d in registry.get_assets_by_path("/Game", recursive=True)]
+
+    def find_missing(self, slug: str, on_done: Callable[[list[dict[str, Any]], list[dict[str, Any]], str], None]) -> None:
+        """Work out what this biome lacks and look for it on Fab. Downloads nothing.
+
+        Calls ``on_done(gaps, suggestions, error)``; each suggestion is a listing plus "slot", "label" and "size_m".
+        """
+        assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
+        spec = (self.read_recipe(slug) or {}).get("spec")
+        skipped = slots_to_skip(spec)
+        classified = {k: v for k, v in self._classify_project().items() if k not in skipped}
+        picked, unsuited = assets.pick_meshes(classified, spec)
+        suits = self._surface_layers(spec, default_studio_state(slug))[1]
+        gaps = assets.find_gaps(picked, unsuited, skipped, suits, spec)
+        packages = self._project_packages()
+        searches = [(gap, *search) for gap in gaps for search in assets.gap_searches(gap["slot"], spec)]
+        pools: dict[str, list[dict[str, Any]]] = {gap["slot"]: [] for gap in gaps}
+        found: list[dict[str, Any]] = []
+        errors: list[str] = []
+
+        def _search() -> None:
+            if not searches:
+                for gap in gaps:
+                    pools[gap["slot"]] = assets.rank_listings(gap["slot"], pools[gap["slot"]], spec, packages)
+                _verify(list(gaps), 0)
+                return
+            gap, query, mode = searches.pop(0)
+
+            def _got(items: list[dict[str, Any]], error: str) -> None:
+                if error:
+                    errors.append(error)
+                pools[gap["slot"]].extend(items)
+                _search()
+
+            self.search_fab(query, mode, _got, count=24)
+
+        def _verify(left: list[dict[str, Any]], taken: int) -> None:
+            """Take the best listings of each gap whose stated size fits."""
+            if not left:
+                on_done(gaps, found, errors[0] if errors and not found else "")
+                return
+            gap, pool = left[0], pools[left[0]["slot"]]
+            chosen = {item["listingId"] for item in found}
+            while pool and pool[0]["listingId"] in chosen:
+                pool.pop(0)
+            if taken >= gap["want"] or not pool:
+                _verify(left[1:], 0)
+                return
+            item = pool.pop(0)
+            if gap["slot"] not in assets.SIZE_LIMITS:
+                found.append({**item, "slot": gap["slot"], "label": gap["label"], "size_m": None})
+                _verify(left, taken + 1)
+                return
+
+            def _detail(value: str, error: str) -> None:
+                size = None if error else assets.listed_size_m(value)
+                fits = assets.size_fits(gap["slot"], size)
+                if fits:
+                    found.append({**item, "slot": gap["slot"], "label": gap["label"], "size_m": size})
+                _verify(left, taken + (1 if fits else 0))
+
+            self.runner.run("FabToolset.FabToolset", "GetFabListingDetails", {"listingId": item["listingId"]}, _detail)
+
+        _search()
+
+    def add_listings(self, items: list[dict[str, Any]], on_progress: Callable[[str], None],
+                     on_done: Callable[[list[str], list[str]], None]) -> None:
+        """Install listings one after another, wait until they are imported, and save them.
+
+        Calls ``on_done(added titles, problems)``.
+        """
+        import unreal
+
+        assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
+        before = set(self._project_packages())
+        queue, waiting, problems = list(items), [], []
+
+        def _next() -> None:
+            if not queue:
+                if waiting:
+                    on_progress(f"Downloading and importing {len(waiting)} from Fab. You can keep working.")
+                    _watch()
+                else:
+                    on_done([], problems)
+                return
+            _install(queue.pop(0), "")
+
+        def _install(item: dict[str, Any], file_id: str) -> None:
+            on_progress(f"Asking Fab for {item['title']}...")
+
+            def _answer(response: dict[str, Any], error: str) -> None:
+                status = str(response.get("status") or "")
+                choice = assets.pick_quality_file(response.get("files") or []) if status == "choose-file" else None
+                if choice and not file_id and not error:
+                    _install(item, str(choice["fileId"]))
+                    return
+                if not error and status in ("handed-to-editor", "already-in-progress"):
+                    waiting.append(item)
+                else:
+                    problems.append(f"{item['title']}: {error or response.get('message') or 'Fab did not start the download'}")
+                _next()
+
+            self.install_fab(item, _answer, file_id=file_id)
+
+        def _watch() -> None:
+            state = {"next": 0.0, "count": -1, "changed": time.monotonic()}
+            handle: list[Any] = []
+
+            def _tick(_delta: float) -> None:
+                now = time.monotonic()
+                if now < state["next"]:
+                    return
+                state["next"] = now + ADD_POLL_SECONDS
+                new = [p for p in self._project_packages() if p not in before]
+                if len(new) != state["count"]:
+                    state.update(count=len(new), changed=now)
+                quiet = now - state["changed"]
+                missing = [i["title"] for i in waiting
+                           if not assets.arrived(i["title"], str(i["installOptions"][0].get("assetFormat")), new)]
+                if quiet < (ADD_GIVE_UP_SECONDS if missing else ADD_SETTLE_SECONDS):
+                    return
+                unreal.unregister_slate_post_tick_callback(handle[0])
+                added = set(new)
+                for package in list(unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages()):
+                    if package.get_name() in added:
+                        unreal.EditorAssetLibrary.save_asset(package.get_name(), only_if_is_dirty=False)
+                problems.extend(f"{title}: still not imported. Check the editor's Fab notification" for title in missing)
+                on_done([i["title"] for i in waiting if i["title"] not in missing], problems)
+
+            handle.append(unreal.register_slate_post_tick_callback(_tick))
+
+        _next()
+
+    def use_new_ground(self, slug: str) -> bool:
+        """Wire ground that just arrived for a biome generated here."""
+        spec = (self.read_recipe(slug) or {}).get("spec")
+        return bool(spec) and self._dress_ground(slug, spec)
+
+    def auto_discover_and_scatter(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Auto-discover StaticMeshes and surfaces under /Game/ and rebuild PCG scatter cleanly."""
+        import unreal
+
+        fab_wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_fab_wirer_ctrl")
+        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+
+        merged = {**default_studio_state(self.slug or "sunken_forest_relic"), **(state or {})}
+        _, slug = wirer.find_landscape(unreal, self.slug or merged["slug"])
+        self.slug = slug
+
+        classified = self._classify_project()
 
         spec = (self.read_recipe(slug) or {}).get("spec")
         layers, _suits = self._surface_layers(spec, merged)
@@ -891,8 +1056,9 @@ class StudioSession:
             self.rescatter({"slug": slug, "density_scale": density})
         return {"slug": slug, "relit": relight, "rescattered": bool(density), "report": report}
 
-    def search_fab(self, query: str, mode: str, on_done: Callable[[list[dict[str, Any]], str], None]) -> None:
-        ts, tool, payload = build_fab_search_request(query, mode=mode)
+    def search_fab(self, query: str, mode: str, on_done: Callable[[list[dict[str, Any]], str], None],
+                   *, count: int = 12) -> None:
+        ts, tool, payload = build_fab_search_request(query, mode=mode, count=count)
         self.runner.run(ts, tool, payload, lambda val, err: on_done([] if err else parse_fab_search_response(val), err))
 
     def install_fab(self, listing: dict[str, Any], on_done: Callable[[dict[str, Any], str], None], file_id: str = "") -> None:
