@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import ast
+import gc
 import importlib.util
+import inspect
 import json
 import math
+import os
+import subprocess
 import sys
 import tempfile
 import tomllib
+import types
 import unittest
 import urllib.parse
+import weakref
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -68,6 +74,8 @@ ue5_wirer = _load_module("ai_biome_composer.export.ue5_catalog_wirer", PKG_DIR /
 ue5_fab_wirer = _load_module("ai_biome_composer.export.ue5_fab_wirer", PKG_DIR / "export" / "ue5_fab_wirer.py")
 ue5_native_pack = _load_module("ai_biome_composer.export.ue5_native_pack", PKG_DIR / "export" / "ue5_native_pack.py")
 ue5_scatter = _load_module("ai_biome_composer.export.ue5_pcg_scatter", PKG_DIR / "export" / "ue5_pcg_scatter.py")
+ue5_studio = _load_module("ai_biome_composer.export.ue5_studio_controller", PKG_DIR / "export" / "ue5_studio_controller.py")
+ue5_studio_ui = _load_module("ai_biome_composer.export.ue5_studio_ui", PKG_DIR / "export" / "ue5_studio_ui.py")
 
 
 def _read_modules(*names: str) -> str:
@@ -292,6 +300,8 @@ class TestZipPackaging(unittest.TestCase):
         self.assertIn("ai_biome_composer/export/ue5_catalog_wirer.py", names)
         self.assertIn("ai_biome_composer/export/ue5_fab_wirer.py", names)
         self.assertIn("ai_biome_composer/export/ue5_pcg_scatter.py", names)
+        self.assertIn("ai_biome_composer/export/ue5_studio_controller.py", names)
+        self.assertIn("ai_biome_composer/export/ue5_studio_ui.py", names)
         self.assertIn("ai_biome_composer/blender/props/ecosystem_gn.py", names)
         self.assertNotIn("ai_biome_composer/gemini_client.py", names)
         for entry in names:
@@ -3090,13 +3100,15 @@ class TestUE5CatalogWirer(unittest.TestCase):
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", "GrassMeshes"])   # empty slots dropped
         tree, grass = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "8")
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "13")
         self.assertEqual((tree["proxy"], tree["scale"], tree["upright"]), (True, sc.TREE_PROXY_SCALE, True))
-        self.assertEqual(grass["scale"], ((1.15, 1.15, 1.15), (2.05, 2.05, 2.05)))
+        self.assertEqual(grass["scale"], ((1.05, 1.05, 1.05), (1.55, 1.55, 1.55)))
         self.assertFalse(grass["self_prune"])
-        self.assertEqual(grass["cull_distance"], (1800, 3600))
+        self.assertEqual(grass["cull_distance"], (2800, 5400))
         self.assertFalse(grass["cast_shadow"])
         self.assertFalse(grass["affect_distance_field"])
+        self.assertFalse(grass["visible_in_ray_tracing"])
+        self.assertTrue(tree["visible_in_ray_tracing"])
         self.assertIn("FernMeshes", sc.SLOT_RULES)
         self.assertEqual(len(sc.SLOT_RULES["GrassMeshes"]["gap_layers"]), 1)
         self.assertEqual(len(sc.SLOT_RULES["BoulderMeshes"]["gap_layers"]), 1)
@@ -3548,6 +3560,445 @@ class TestNasAssetIndexer(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 self.assertEqual(node.level, 0, "no package-relative imports (must run standalone in UE)")
                 self.assertIn((node.module or "").split(".")[0], stdlib)
+
+
+class TestUE5StudioController(unittest.TestCase):
+    def test_default_studio_state(self):
+        state = ue5_studio.default_studio_state("alpine_valley")
+        self.assertEqual(state["slug"], "alpine_valley")
+        self.assertEqual(state["resolution"], 1009)
+        self.assertAlmostEqual(state["ground_tiling"], 0.0038)
+        self.assertAlmostEqual(state["water_ripple_strength"], 0.14)
+        self.assertAlmostEqual(state["wind_strength"], 0.25)
+
+    def test_auto_classify_project_assets(self):
+        meshes = [
+            "/Game/BlackAlder/Geometry/SimpleWind/SM_BlackAlder_Forest_01",
+            "/Game/BlackAlder/Geometry/PivotPainter/SM_BlackAlder_Forest_01_PP",
+            "/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Forest_01_PP",   # 48.5m megatree -> excluded
+            "/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Forest_06_PP",   # 15.3m -> included
+            "/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Seedling_04_PP", # 0.2m -> excluded
+            "/Game/Fab/Megascans/Plants/Grass_Clumps_qmBr2/High/qmBr2_tier_1/StaticMeshes/SM_qmBr2_VarA",
+            "/Game/Fab/Megascans/Plants/Tufted_Grass_tdcnfcdr/High/tdcnfcdr_tier_1/StaticMeshes/SM_tdcnfcdr_VarE",
+            "/Game/Fab/Megascans/Plants/Tufted_Grass_tdcnfcdr/High/tdcnfcdr_tier_1/StaticMeshes/SM_tdcnfcdr_VarA",
+            "/Game/Fab/Megascans/Plants/Tall_Grass_rbEkI/High/rbEkI_tier_1/StaticMeshes/SM_rbEkI_VarA",
+            "/Game/PN_GrassLibrary/Meshes/grassMesh/lowGrass_01_02_SM",
+            "/Game/PN_Fern/Meshes/fern_01_01",
+            "/Game/PN_GroundFoliage/Meshes/groundPlantMesh/ground_02_05",                # cyan family -> excluded
+            "/Game/BiomeLibrary/nature/woodland/debris/debris_mossy_rock_roots_patch/Patch_01", # patch -> excluded
+            "/Game/PN_Fern/Meshes/fern_01_01_LOD2",                                      # LOD -> excluded
+            "/Game/BiomeLibrary/nature/woodland/rocks/boulder_angular_granite_moss/Mossy_Forest_Boulder_wfstcdnaw_High/StaticMeshes/Mossy_Forest_Boulder_wfstcdnaw_High",
+            "/Game/BiomeLibrary/shared/rocks/cliff_jagged_dark_rock/Sharp_Cliff_rcygn_High/StaticMeshes/Sharp_Cliff_rcygn_High",
+            "/Game/BiomeLibrary/nature/woodland/debris/debris_scattered_fallen_leaves/rbtpO_tier_1/StaticMeshes/SM_rbtpO_VarA",
+        ]
+        bounds = {
+            "/Game/BlackAlder/Geometry/PivotPainter/SM_BlackAlder_Forest_01_PP": (20.9, 8.3),
+            "/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Forest_01_PP": (48.5, 31.8),
+            "/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Forest_06_PP": (15.3, 7.0),
+            "/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Seedling_04_PP": (0.2, 0.2),
+        }
+        slots = ue5_studio.auto_classify_project_assets(meshes, bounds_m=bounds)
+        self.assertEqual(slots["TreeMeshes"], [
+            "/Game/BlackAlder/Geometry/PivotPainter/SM_BlackAlder_Forest_01_PP",
+            "/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Forest_06_PP",
+        ])
+        self.assertEqual(slots["GrassMeshes"], [
+            "/Game/Fab/Megascans/Plants/Grass_Clumps_qmBr2/High/qmBr2_tier_1/StaticMeshes/SM_qmBr2_VarA",
+            "/Game/Fab/Megascans/Plants/Tufted_Grass_tdcnfcdr/High/tdcnfcdr_tier_1/StaticMeshes/SM_tdcnfcdr_VarE",
+            "/Game/PN_GrassLibrary/Meshes/grassMesh/lowGrass_01_02_SM",
+        ])
+        self.assertEqual(slots["FernMeshes"], [
+            "/Game/Fab/Megascans/Plants/Tall_Grass_rbEkI/High/rbEkI_tier_1/StaticMeshes/SM_rbEkI_VarA",
+            "/Game/Fab/Megascans/Plants/Tufted_Grass_tdcnfcdr/High/tdcnfcdr_tier_1/StaticMeshes/SM_tdcnfcdr_VarA",
+            "/Game/PN_Fern/Meshes/fern_01_01",
+        ])
+        self.assertEqual(len(slots["BoulderMeshes"]), 1)
+        self.assertEqual(len(slots["CliffMeshes"]), 1)
+        self.assertEqual(len(slots["DebrisMeshes"]), 1)
+
+    def test_fab_search_and_install_helpers(self):
+        ts, tool, payload = ue5_studio.build_fab_search_request("mossy fern", mode="free_packs", count=8)
+        self.assertEqual((ts, tool), ("FabToolset.FabToolset", "SearchFabListings"))
+        self.assertEqual(payload, {"keywords": "mossy fern", "bFreeOnly": True, "assetFormats": "unreal-engine", "count": 8})
+
+        ts2, tool2, payload2 = ue5_studio.build_fab_search_request("grass", mode="my_library", count=5)
+        self.assertEqual((ts2, tool2), ("FabToolset.FabToolset", "SearchFabMyLibrary"))
+        self.assertEqual(payload2, {"keywords": "grass", "count": 5})
+
+        wrapped = json.dumps({
+            "returnValue": json.dumps({
+                "results": [{
+                    "listingId": "abc-123",
+                    "title": "Tall Grass",
+                    "seller": "Quixel Megascans",
+                    "fabUrl": "https://www.fab.com/listings/abc-123",
+                    "free": True,
+                    "owned": False,
+                    "installOptions": [{"assetFormat": "gltf"}],
+                }]
+            })
+        })
+        items = ue5_studio.parse_fab_search_response(wrapped)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["listingId"], "abc-123")
+        ts3, tool3, inst = ue5_studio.build_fab_install_request(items[0], file_id="file-99")
+        self.assertEqual((ts3, tool3), ("FabToolset.FabToolset", "InstallFabListing"))
+        self.assertEqual(inst, {"listingId": "abc-123", "title": "Tall Grass", "assetFormat": "gltf", "fileId": "file-99"})
+
+
+class _FakeDelegate:
+    """Like UE 5.9: the callable only survives while someone holds this wrapper."""
+
+    def __init__(self, arity):
+        self.arity, self.callables = arity, []
+
+    def add_callable(self, fn):
+        names = inspect.getfullargspec(fn).args
+        count = len(names) - (1 if inspect.ismethod(fn) else 0)
+        if count != self.arity:
+            raise Exception(f"Callable has the incorrect number of arguments (expected {self.arity}, got {count})")
+        self.callables.append(fn)
+
+    def clear(self):
+        self.callables = []
+
+    def broadcast(self, *args):
+        for fn in list(self.callables):
+            fn(*args)
+
+
+class _FakeWidget:
+    def __init__(self, cls, name):
+        self.cls, self.name = cls, name
+        self.text, self.value, self.visible, self.enabled, self.checked = "", 0.0, True, True, False
+        self.options, self.index = [], -1
+        self.delegates = weakref.WeakValueDictionary()
+
+    def __getattr__(self, attr):
+        arity = {"on_clicked": 0, "on_value_committed": 2, "on_end_slider_movement": 1}.get(attr)
+        if arity is not None:
+            found = self.delegates.get(attr)
+            if found is None:
+                found = self.delegates[attr] = _FakeDelegate(arity)
+            return found
+        if attr.startswith("set_"):
+            return lambda *args: None
+        raise AttributeError(attr)
+
+    def set_text(self, value): self.text = str(value)
+    def get_text(self): return self.text
+    def set_value(self, value): self.value = value
+    def get_value(self): return self.value
+    def set_visibility(self, value): self.visible = value == "VISIBLE"
+    def set_is_enabled(self, value): self.enabled = value
+    def set_is_checked(self, value): self.checked = value
+    def is_checked(self): return self.checked
+    def clear_options(self): self.options, self.index = [], -1
+    def add_option(self, value): self.options.append(value)
+    def clear_selection(self): self.index = -1
+    def set_selected_option(self, value): self.index = self.options.index(value)
+    def get_selected_index(self): return self.index
+    def get_selected_option(self): return self.options[self.index] if self.index >= 0 else ""
+
+
+class _FakeSession:
+    def __init__(self):
+        self.slug, self.calls, self.search_callbacks = None, [], []
+
+    def scan_level(self, slug=None):
+        self.slug = slug or self.slug or "fen"
+        state = {**ue5_studio.default_studio_state(self.slug), "cliff_tiling": 0.0099, "fog_density": 0.02}
+        return {"slug": self.slug, "landscape": "L", "total_instances": 5, "pcg_mesh_count": 2, "state": state}
+
+    def apply_lookdev(self, state):
+        self.calls.append(("apply", state))
+        return {"slug": state["slug"]}
+
+    def auto_discover_and_scatter(self, state):
+        self.calls.append(("scatter", state))
+        return {"slug": "fen", "slot_counts": {"TreeMeshes": 3}}
+
+    def rescatter(self, state):
+        self.calls.append(("rescatter", state))
+        return {"slug": "fen", "slot_counts": {"TreeMeshes": 3}}
+
+    def search_fab(self, query, mode, on_done):
+        self.calls.append(("search", query, mode))
+        self.search_callbacks.append(on_done)
+
+    def install_fab(self, listing, on_done, file_id=""):
+        self.calls.append(("install", listing["installOptions"][0]["assetFormat"], file_id))
+        on_done({"status": "handed-to-editor", "kind": "content"} if file_id else
+                {"status": "choose-file", "files": [{"fileId": "a", "fileName": "low"}, {"fileId": "b", "fileName": "high"}]}, "")
+
+    def profile_frame(self, on_done):
+        on_done({"frameMs": 20.0, "gpuMs": 15.0, "renderThreadMs": 21.0, "gameThreadMs": 9.0}, "")
+
+    def generate_pack_async(self, **kwargs):
+        self.calls.append(("generate", kwargs))
+
+
+class TestScatterMeshRecovery(unittest.TestCase):
+    def test_slots_round_trip_through_graph_nodes(self):
+        seeds = {slot: rule["seed"] for slot, rule in ue5_scatter.SLOT_RULES.items()}
+        nodes = [
+            ("sampler", seeds["TreeMeshes"]), ("spawner", [("/Game/T/Oak.Oak", 60), (None, 60)]),
+            ("sampler", seeds["GrassMeshes"]), ("sampler", seeds["GrassMeshes"] + 777),
+            ("spawner", [("/Game/G/A.A", 30), ("/Game/G/B.B", 30)]),
+        ]
+        slots = ue5_scatter.slots_from_nodes(nodes)
+        self.assertEqual(slots["TreeMeshes"], {"entries": [("/Game/T/Oak", 60)], "proxy": False})
+        self.assertEqual(slots["GrassMeshes"]["entries"], [("/Game/G/A", 30), ("/Game/G/B", 30)])
+        proxy = ue5_scatter.slots_from_nodes([("sampler", seeds["TreeMeshes"]),
+                                              ("spawner", [(ue5_scatter.TREE_PROXY_MESH + ".Cone", 60)])])
+        self.assertTrue(proxy["TreeMeshes"]["proxy"])
+
+    def test_slot_seeds_stay_distinct_from_gap_seeds(self):
+        seeds = [rule["seed"] for rule in ue5_scatter.SLOT_RULES.values()]
+        gaps = {r["seed"] + 777 + i * 131 for r in ue5_scatter.SLOT_RULES.values()
+                for i in range(len(r.get("gap_layers") or (0,)))}
+        self.assertEqual(len(set(seeds)), len(seeds))
+        self.assertFalse(gaps & set(seeds))
+
+
+class TestUE5StudioUI(unittest.TestCase):
+    def setUp(self):
+        self.nodes = list(ue5_studio_ui.iter_layout(ue5_studio_ui.build_layout()))
+        self.by_name = {n["name"]: n for n in self.nodes}
+
+    def _open(self):
+        ticks = []
+        fake = types.ModuleType("unreal")
+        fake.log = fake.log_error = fake.log_warning = lambda *_: None
+        fake.register_slate_post_tick_callback = lambda fn: ticks.append(fn) or fn
+        fake.unregister_slate_post_tick_callback = ticks.remove
+        fake.SlateVisibility = types.SimpleNamespace(VISIBLE="VISIBLE", COLLAPSED="COLLAPSED")
+        fake.LinearColor = lambda *args: args
+        fake.EditorUtilitySubsystem = fake.LevelEditorSubsystem = object
+        fake.find_object = lambda *_: "blueprint"
+        urls, redraws = [], []
+        fake.SystemLibrary = types.SimpleNamespace(launch_url=urls.append)
+        screen = {}
+
+        def new_instance():
+            widgets = {n["name"]: _FakeWidget(n["cls"], n["name"]) for n in self.nodes}
+            for node in self.nodes:
+                widgets[node["name"]].checked = bool(node["props"].get("checked"))
+            screen["root"] = types.SimpleNamespace(find_child_widget_by_name=widgets.get, widgets=widgets)
+            return widgets
+
+        fake.get_editor_subsystem = lambda _: types.SimpleNamespace(
+            find_utility_widget_from_blueprint=lambda _bp: screen.get("root"),
+            editor_invalidate_viewports=lambda: redraws.append(1))
+        patcher = mock.patch.dict(sys.modules, {"unreal": fake})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        ui = ue5_studio_ui.StudioUI()
+        ui.session = _FakeSession()
+        widgets = new_instance()
+        self.assertTrue(ui.ensure_bound())
+
+        def pump(count=4):
+            for _ in range(count):
+                for fn in list(ticks):
+                    fn(0.016)
+
+        pump()
+        return types.SimpleNamespace(ui=ui, widgets=widgets, pump=pump, new_instance=new_instance, urls=urls, ticks=ticks,
+                                     redraws=redraws)
+
+    def test_layout_names_classes_and_handlers(self):
+        self.assertEqual(len(self.by_name), len(self.nodes), "widget names must be unique")
+        tabs = self.by_name["tabs"]
+        self.assertEqual(tabs["cls"], "WidgetSwitcher")
+        self.assertEqual([c["name"] for c in tabs["children"]], [f"tab_{k}" for k, _ in ue5_studio_ui.TABS])
+        buttons = {n["name"] for n in self.nodes if n["cls"] == "EditorUtilityButton"}
+        expected = set(ue5_studio_ui.BUTTON_HANDLERS) | {f"btn_tab_{k}" for k, _ in ue5_studio_ui.TABS}
+        for i in range(ue5_studio_ui.FAB_ROW_COUNT):
+            expected |= {f"btn_fab_open_{i}", f"btn_fab_install_{i}"}
+        self.assertEqual(buttons, expected, "every button needs a handler")
+        for method in ue5_studio_ui.BUTTON_HANDLERS.values():
+            self.assertTrue(callable(getattr(ue5_studio_ui.StudioUI, method)))
+
+    def test_options_and_sliders_match_the_backend(self):
+        self.assertEqual(set(ue5_studio_ui.PRESETS), set(schema.BUILTIN_PRESETS))
+        state = ue5_studio.default_studio_state()
+        self.assertIn(state["preset"], ue5_studio_ui.PRESETS)
+        self.assertIn(str(state["resolution"]), ue5_studio_ui.RESOLUTIONS)
+        self.assertIn(state["tier"], ue5_studio_ui.TIERS)
+        for key, _, low, high, slider_low, slider_high, step in ue5_studio_ui.SLIDERS:
+            self.assertTrue(low <= slider_low <= state[key] <= slider_high <= high, key)
+            self.assertGreater(step, 0.0)
+            self.assertIn(ue5_studio_ui.slider_widget_name(key), self.by_name)
+
+    def test_layout_hash_is_stable_and_sensitive(self):
+        first, second = ue5_studio_ui.build_layout(), ue5_studio_ui.build_layout()
+        self.assertEqual(ue5_studio_ui.layout_hash(first), ue5_studio_ui.layout_hash(second))
+        second["children"][0]["slot"]["pad"] = (0, 0, 0, 0)
+        self.assertNotEqual(ue5_studio_ui.layout_hash(first), ue5_studio_ui.layout_hash(second))
+
+    def test_fab_text_helpers(self):
+        files = [{"fileId": "1", "fileName": "2K"}, {"fileId": "2", "fileName": "8K"}]
+        message, choices = ue5_studio_ui.interpret_install({"status": "choose-file", "files": files}, "Fern")
+        self.assertEqual(choices, files)
+        self.assertIn("2 files", message)
+        self.assertIn("restart", ue5_studio_ui.interpret_install({"status": "handed-to-editor", "kind": "plugin"}, "X")[0])
+        self.assertIn("already", ue5_studio_ui.interpret_install({"status": "already-in-progress"}, "X")[0])
+        both = {"installOptions": [{"assetFormat": "fbx"}, {"assetFormat": "converted-files"}]}
+        self.assertEqual(len(ue5_studio_ui.format_choice(both)), 2)
+        self.assertEqual(ue5_studio_ui.format_choice({"installOptions": [{"assetFormat": "glb"}]}), [])
+        self.assertFalse(ue5_studio_ui.describe_listing({"title": "X", "notInstallableReason": "no build"})[2])
+        self.assertTrue(ue5_studio_ui.is_fab_url("https://www.fab.com/listings/1"))
+        self.assertFalse(ue5_studio_ui.is_fab_url("https://www.fab.com.evil.test/1"))
+        self.assertIn("50 FPS", ue5_studio_ui.format_timings({"frameMs": 20.0, "gpuMs": 15.0}))
+        self.assertNotIn("limiting", ue5_studio_ui.format_timings({"frameMs": 20.0, "gpuMs": 15.0}))
+        self.assertIn("limiting", ue5_studio_ui.format_timings({"frameMs": 333.0, "gpuMs": 15.0}))
+        hitch = [{"frameMs": 20.0}, {"frameMs": 7000.0}, {"frameMs": 21.0}]
+        self.assertEqual(ue5_studio_ui.median_timings(hitch), {"frameMs": 21.0})
+
+    def test_startup_block_is_valid_and_idempotent(self):
+        once = ue5_studio_ui.merge_startup_script("import unreal\n", r"C:\a b\ue5_studio_ui.py")
+        self.assertTrue(once.startswith("import unreal\n"))
+        self.assertEqual(ue5_studio_ui.merge_startup_script(once, r"C:\a b\ue5_studio_ui.py"), once)
+        moved = ue5_studio_ui.merge_startup_script(once, "D:/new/ue5_studio_ui.py")
+        self.assertIn("D:/new/", moved)
+        self.assertNotIn("C:/a b/", moved)
+        ast.parse(moved)
+        self.assertNotIn("\n", ue5_studio_ui.bootstrap_code("C:/x.py", "open_studio()"))
+
+    def test_buttons_survive_gc_and_rebind_to_a_new_instance(self):
+        env = self._open()
+        gc.collect()
+        env.widgets["btn_profile"].on_clicked.broadcast()
+        env.pump(60)
+        self.assertIn("50 FPS", env.widgets["txt_profile"].text)
+        self.assertTrue(env.redraws, "timings are stale unless the viewport is redrawn")
+        drawn = len(env.redraws)
+        env.pump(5)
+        self.assertEqual(len(env.redraws), drawn, "stop redrawing once measured")
+        replacement = env.new_instance()
+        env.ui._next_watch = 0.0
+        env.pump()
+        replacement["btn_profile"].on_clicked.broadcast()
+        env.pump(60)
+        self.assertIn("50 FPS", replacement["txt_profile"].text)
+        bound = env.ui._bind_count
+        env.ui._next_watch = 0.0
+        env.pump()
+        self.assertEqual(env.ui._bind_count, bound, "an already bound widget must not be bound twice")
+        env.ui.shutdown()
+        self.assertEqual(env.ticks, [])
+
+    def test_scan_syncs_sliders_and_apply_keeps_values_without_a_slider(self):
+        env = self._open()
+        self.assertAlmostEqual(env.widgets["spin_fog_density"].value, 0.02)
+        env.widgets["spin_density_scale"].value = 1.7
+        env.widgets["spin_sun_pitch"].value = -12.0
+        env.widgets["btn_scan"].on_clicked.broadcast()
+        self.assertAlmostEqual(env.widgets["spin_density_scale"].value, 1.7)
+        env.widgets["spin_sun_pitch"].value = -12.0
+        env.widgets["btn_apply"].on_clicked.broadcast()
+        kind, state = env.ui.session.calls[-1]
+        self.assertEqual((kind, state["sun_pitch"], state["cliff_tiling"]), ("apply", -12.0, 0.0099))
+        env.widgets["btn_discover"].on_clicked.broadcast()
+        env.pump()
+        self.assertEqual(env.ui.session.calls[-1][0], "scatter")
+        self.assertAlmostEqual(env.ui.session.calls[-1][1]["density_scale"], 1.7)
+        env.widgets["btn_scatter"].on_clicked.broadcast()
+        env.pump()
+        self.assertEqual(env.ui.session.calls[-1][0], "rescatter")
+
+    def test_rebinding_the_same_widget_does_not_double_the_clicks(self):
+        env = self._open()
+        env.widgets["bind_token"].text = ""  # an editor undo can reset the widget's text
+        env.ui._next_watch = 0.0
+        env.pump()
+        env.widgets["btn_scatter"].on_clicked.broadcast()
+        env.pump()
+        self.assertEqual([c[0] for c in env.ui.session.calls], ["rescatter"])
+
+    def test_unmoved_sliders_do_not_overwrite_the_level(self):
+        synced = {"sun_pitch": -25.0, "fog_density": 0.008}
+        self.assertEqual(ue5_studio_ui.changed_sliders({"sun_pitch": -25.0, "fog_density": 0.01, "density_scale": 1.0}, synced),
+                         {"fog_density": 0.01, "density_scale": 1.0})
+
+    def test_releasing_a_slider_applies_once(self):
+        env = self._open()
+        for _ in range(3):
+            env.widgets["spin_sun_pitch"].on_value_committed.broadcast(-10.0, None)
+        env.ui._live_at = 0.0
+        env.pump()
+        self.assertEqual([c[0] for c in env.ui.session.calls], ["apply"])
+        env.widgets["spin_sun_pitch"].on_end_slider_movement.broadcast(-10.0)
+        self.assertIsNotNone(env.ui._live_at)
+        env.ui._live_at = None
+        env.widgets["chk_live"].checked = False
+        env.widgets["spin_sun_pitch"].on_value_committed.broadcast(-10.0, None)
+        self.assertIsNone(env.ui._live_at)
+
+    def test_fab_search_and_choose_file_flow(self):
+        env = self._open()
+        env.widgets["txt_search"].text = "fern"
+        env.widgets["btn_search"].on_clicked.broadcast()
+        env.widgets["btn_search"].on_clicked.broadcast()
+        item = {"title": "Fern", "seller": "Q", "fabUrl": "https://www.fab.com/listings/1", "free": True,
+                "installOptions": [{"assetFormat": "gltf"}]}
+        stale, current = env.ui.session.search_callbacks
+        current([item], "")
+        stale([], "")
+        self.assertEqual(env.widgets["fab_title_0"].text, "Fern")
+        self.assertTrue(env.widgets["fab_row_0"].visible)
+        self.assertFalse(env.widgets["fab_row_1"].visible)
+        env.widgets["btn_fab_open_0"].on_clicked.broadcast()
+        self.assertEqual(env.urls, ["https://www.fab.com/listings/1"])
+
+        env.widgets["btn_fab_install_0"].on_clicked.broadcast()
+        self.assertEqual(env.widgets["cmb_choice"].options, ["1. low", "2. high"])
+        installs = len(env.ui.session.calls)
+        env.widgets["btn_choice_install"].on_clicked.broadcast()
+        self.assertEqual(len(env.ui.session.calls), installs, "nothing installs until a file is chosen")
+        env.widgets["cmb_choice"].index = 1
+        env.widgets["btn_choice_install"].on_clicked.broadcast()
+        self.assertEqual(env.ui.session.calls[-1], ("install", "gltf", "b"))
+        self.assertFalse(env.widgets["box_choice"].visible)
+
+    def test_generate_needs_a_key_for_prompts_and_recovers_from_errors(self):
+        env = self._open()
+        with mock.patch.dict(os.environ, {"AI_BIOME_API_KEY": ""}):
+            env.widgets["txt_prompt"].text = "misty fjord"
+            env.widgets["btn_generate"].on_clicked.broadcast()
+            self.assertEqual(env.ui.session.calls, [])
+            env.widgets["txt_prompt"].text = ""
+            env.widgets["btn_generate"].on_clicked.broadcast()
+        kwargs = env.ui.session.calls[-1][1]
+        self.assertIn(kwargs["preset"], schema.BUILTIN_PRESETS)
+        self.assertEqual(kwargs["resolution"], 1009)
+        self.assertFalse(env.widgets["btn_generate"].enabled)
+        kwargs["on_done"]("", "Traceback\nValueError: bad spec")
+        self.assertTrue(env.widgets["btn_generate"].enabled)
+        self.assertIn("bad spec", env.widgets["txt_status"].text)
+
+
+class TestNativePackSubprocess(unittest.TestCase):
+    def test_command_keeps_the_api_key_out_of_the_arguments(self):
+        cmd = ue5_studio.build_native_pack_command("python", r"C:\repo", "out", prompt="fjord")
+        self.assertEqual(cmd[-2:], ["--prompt", "fjord"])
+        self.assertNotIn("--api-key", cmd)
+        env = ue5_studio.native_pack_environment("k", {"PYTHONHOME": "x", "PATH": "p"})
+        self.assertEqual((env["AI_BIOME_API_KEY"], env["PATH"], "PYTHONHOME" in env), ("k", "p", False))
+
+    def test_never_launches_the_editor_as_python(self):
+        with tempfile.TemporaryDirectory() as td:
+            editor = Path(td) / "UnrealEditor.exe"
+            editor.write_bytes(b"")
+            self.assertIsNone(ue5_studio.find_numpy_python([str(editor)]))
+
+    def test_generates_a_pack_without_bpy(self):
+        with tempfile.TemporaryDirectory() as td:
+            cmd = ue5_studio.build_native_pack_command(sys.executable, str(ROOT), td, resolution=505, tier="FAST")
+            proc = subprocess.run(cmd, env=ue5_studio.native_pack_environment(), capture_output=True, text=True, cwd=td)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(len(list(Path(td).glob("*/layout.json"))), 1)
 
 
 if __name__ == "__main__":

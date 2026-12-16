@@ -1,0 +1,653 @@
+"""AI Biome Composer UE5 Studio controller (backend for dockable EUW tab & standalone UE automation).
+
+Provides a clean pure-Python layer (asset classification, Fab search/install payload builders,
+studio state defaults, NumPy interpreter discovery) and an Unreal-side ``StudioSession`` class
+using ``ToolsetRegistry.execute_tool`` + ``register_slate_post_tick_callback`` for non-blocking
+Fab browsing, performance profiling, live lookdev, PCG auto-scatter, and terrain generation.
+
+Everything above the "Unreal side" banner is plain Python (unit-tested without Unreal).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Callable
+
+STUDIO_VERSION = "2"
+DEFAULT_BLENDER_PYTHON = r"C:\Program Files\Blender Foundation\Blender 5.3\5.3\python\bin\python.exe"
+DEFAULT_PRESET = "ALPINE_LAKE"
+API_KEY_ENV = "AI_BIOME_API_KEY"
+FAB_MAX_RESULTS = 24
+# The package __init__ imports bpy, so plain Python needs a stand-in package before loading the pack generator.
+NATIVE_PACK_BOOTSTRAP = (
+    "import sys, types; root = sys.argv.pop(1); pkg = types.ModuleType('ai_biome_composer'); "
+    "pkg.__path__ = [root + '/ai_biome_composer']; sys.modules['ai_biome_composer'] = pkg; "
+    "from ai_biome_composer.export.ue5_native_pack import main; raise SystemExit(main(sys.argv[1:]))"
+)
+ACTIVE_WATER_MI = "/Game/AIBiome/MI_AIBiome_Water_Active"
+ACTIVE_WATER_MASTER = "/Game/AIBiome/M_AIBiome_Water"
+
+
+def _load_sibling(file_name: str, mod_name: str) -> Any:
+    path = Path(__file__).resolve().parent / file_name
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def default_studio_state(slug: str = "sunken_forest_relic") -> dict[str, Any]:
+    """Return canonical UI state defaults for AI Biome Composer Studio."""
+    return {
+        "slug": str(slug or "sunken_forest_relic"),
+        "prompt": "",
+        "preset": DEFAULT_PRESET,
+        "resolution": 1009,
+        "tier": "BALANCED",
+        "density_scale": 1.0,
+        "ground_tiling": 0.0038,
+        "path_tiling": 0.0042,
+        "cliff_tiling": 0.0022,
+        "shoreline_tiling": 0.0040,
+        "texture_tint_strength": 0.22,
+        "macro_blend_strength": 0.35,
+        "moisture_darken": 0.68,
+        "dry_roughness_min": 0.80,
+        "rock_start_normal_z": 0.78,
+        "water_color": [0.008, 0.026, 0.022, 1.0],
+        "water_roughness": 0.07,
+        "water_opacity": 0.92,
+        "water_ripple_strength": 0.14,
+        "sun_pitch": -25.0,
+        "sun_yaw": -42.0,
+        "sun_intensity": 7.0,
+        "sun_temp": 5800.0,
+        "sky_intensity": 2.8,
+        "fog_density": 0.008,
+        "wind_strength": 0.25,
+        "wind_noise": 0.35,
+        "wind_speed": 0.25,
+    }
+
+
+def _tree_species_key(pkg: str) -> str:
+    low = pkg.lower()
+    for sp in ("blackalder", "europeanbeech", "norwaymaple", "english_oak"):
+        if sp in low:
+            return sp
+    parts = [p for p in pkg.strip("/").split("/") if p]
+    return parts[1].lower() if len(parts) >= 2 else pkg.lower()
+
+
+def auto_classify_project_assets(
+    mesh_paths: list[str],
+    bounds_m: dict[str, tuple[float, float]] | None = None,
+) -> dict[str, list[str]]:
+    """Classify Unreal StaticMesh paths into PCG scatter slots, preferring PivotPainter trees."""
+    fab_wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_fab_wirer_ctrl")
+    lod_re = fab_wirer.LOD_OR_HELPER_RE
+    bounds = bounds_m or {}
+
+    slots: dict[str, list[str]] = {
+        "TreeMeshes": [],
+        "GrassMeshes": [],
+        "FernMeshes": [],
+        "BoulderMeshes": [],
+        "CliffMeshes": [],
+        "DebrisMeshes": [],
+    }
+    raw_trees: list[str] = []
+
+    for raw in sorted(str(p).split(".", 1)[0] for p in mesh_paths if p):
+        low = raw.lower()
+        stem = raw.rsplit("/", 1)[-1]
+        stem_low = stem.lower()
+
+        if "/surfaces/" in low or "/textures/" in low or "/pn_groundfoliage/" in low:
+            continue
+        if lod_re.search(stem_low):
+            continue
+
+        h_m = None
+        if raw in bounds:
+            h_m = float(bounds[raw][0])
+        elif f"{raw}.{stem}" in bounds:
+            h_m = float(bounds[f"{raw}.{stem}"][0])
+
+        # 1. Trees (deferred for PivotPainter deduplication & height filtering)
+        if any(k in low for k in ("blackalder", "europeanbeech", "norwaymaple", "english_oak", "/trees/")):
+            raw_trees.append(raw)
+            continue
+
+        # 2. Grass (ankle-height Megascans & low Project Nature clumps)
+        if (
+            "grass_clumps_" in low
+            or "lowgrass_" in stem_low
+            or "tdcnfcdr_vare" in stem_low
+            or any(stem_low.startswith(p) for p in ("grass_01_", "grass_02_", "grass_12_"))
+            or ("grass" in stem_low and h_m is not None and h_m <= 0.45)
+        ):
+            slots["GrassMeshes"].append(raw)
+            continue
+
+        # 3. Ferns & tall understory
+        if "tall_grass_" in low or ("tufted_grass_" in low and "tdcnfcdr_vare" not in stem_low) or "/pn_fern/" in low:
+            slots["FernMeshes"].append(raw)
+            continue
+
+        # 4. Boulders & Cliffs
+        if "boulder" in low or "rock_small" in low:
+            slots["BoulderMeshes"].append(raw)
+            continue
+        if "cliff" in low:
+            slots["CliffMeshes"].append(raw)
+            continue
+
+        # 5. Debris
+        if any(k in low for k in ("debris_mossy_rock_cluster", "rbtpo", "fallen_leaves")):
+            slots["DebrisMeshes"].append(raw)
+
+    # Prefer PivotPainter (_PP) over SimpleWind when both exist for the same tree species
+    has_pp_species = {_tree_species_key(p) for p in raw_trees if "/pivotpainter/" in p.lower() or p.lower().endswith("_pp")}
+    for pkg in raw_trees:
+        low = pkg.lower()
+        sp = _tree_species_key(pkg)
+        is_pp = "/pivotpainter/" in low or low.endswith("_pp")
+        if sp in has_pp_species and not is_pp and "/simplewind/" in low:
+            continue
+        stem = pkg.rsplit("/", 1)[-1]
+        h_m = bounds.get(pkg, bounds.get(f"{pkg}.{stem}"))
+        if h_m is not None and not (3.0 <= float(h_m[0]) <= 26.0):
+            continue
+        slots["TreeMeshes"].append(pkg)
+
+    return slots
+
+
+def build_fab_search_request(query: str, *, mode: str = "free_packs", count: int = 12) -> tuple[str, str, dict[str, Any]]:
+    """Build (toolset_name, tool_name, payload) for FabToolset search."""
+    q = str(query or "").strip()
+    n = max(1, min(FAB_MAX_RESULTS, int(count)))
+    if mode == "my_library":
+        return ("FabToolset.FabToolset", "SearchFabMyLibrary", {"keywords": q, "count": n})
+    if mode == "megascans_gltf":
+        return ("FabToolset.FabToolset", "SearchFabListings",
+                {"keywords": q, "bFreeOnly": True, "assetFormats": "gltf,converted-files", "count": n})
+    return (
+        "FabToolset.FabToolset",
+        "SearchFabListings",
+        {"keywords": q, "bFreeOnly": True, "assetFormats": "unreal-engine", "count": n},
+    )
+
+
+def parse_fab_search_response(raw_json: str) -> list[dict[str, Any]]:
+    """Parse JSON returned by SearchFabListings / SearchFabMyLibrary into normalized items."""
+    if not raw_json or not str(raw_json).strip():
+        return []
+    data = json.loads(raw_json)
+    if isinstance(data, dict) and isinstance(data.get("returnValue"), str):
+        data = json.loads(data["returnValue"])
+    if not isinstance(data, dict):
+        return []
+    results = data.get("results") or []
+    out: list[dict[str, Any]] = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        out.append({
+            "listingId": str(item.get("listingId") or ""),
+            "title": str(item.get("title") or ""),
+            "seller": str(item.get("seller") or ""),
+            "fabUrl": str(item.get("fabUrl") or ""),
+            "free": bool(item.get("free", False)),
+            "owned": bool(item.get("owned", False)),
+            "installOptions": list(item.get("installOptions") or []),
+            "notInstallableReason": str(item.get("notInstallableReason") or ""),
+        })
+    return out
+
+
+def build_fab_install_request(listing: dict[str, Any], *, file_id: str = "") -> tuple[str, str, dict[str, Any]]:
+    """Build (toolset_name, tool_name, payload) for FabToolset.InstallFabListing."""
+    opts = list(listing.get("installOptions") or [])
+    opt = dict(opts[0]) if opts and isinstance(opts[0], dict) else {"assetFormat": "gltf"}
+    payload: dict[str, Any] = {
+        "listingId": str(listing.get("listingId") or ""),
+        "title": str(listing.get("title") or ""),
+        "assetFormat": str(opt.get("assetFormat") or "gltf"),
+    }
+    if opt.get("engineVersion"):
+        payload["engineVersion"] = str(opt["engineVersion"])
+    if opt.get("distributionMethod"):
+        payload["distributionMethod"] = str(opt["distributionMethod"])
+    if file_id:
+        payload["fileId"] = str(file_id)
+    return ("FabToolset.FabToolset", "InstallFabListing", payload)
+
+
+def find_numpy_python(candidates: list[str] | None = None) -> str | None:
+    """Return the first existing Python executable from candidates (preferring Blender Python with NumPy)."""
+    search = list(candidates) if candidates is not None else [DEFAULT_BLENDER_PYTHON, sys.executable]
+    # sys.executable is UnrealEditor.exe inside the editor: never launch that as an interpreter.
+    found = [str(c) for c in search if c and Path(c).is_file() and Path(c).name.lower().startswith("python")]
+    # The UE editor Python has no NumPy, so it is only a last resort.
+    return next((c for c in found if "ue_5" not in c.lower()), found[0] if found else None)
+
+
+def build_native_pack_command(
+    py_exe: str, repo_root: str, out_root: str, *, prompt: str = "", preset: str = "",
+    resolution: int = 1009, tier: str = "BALANCED",
+) -> list[str]:
+    """Command line for ue5_native_pack in a plain (non-Blender) Python. API keys travel by environment only."""
+    cmd = [py_exe, "-c", NATIVE_PACK_BOOTSTRAP, str(repo_root).replace("\\", "/"), "--out", str(out_root),
+           "--res", str(int(resolution)), "--tier", str(tier)]
+    if prompt.strip():
+        return [*cmd, "--prompt", prompt.strip()]
+    return [*cmd, "--preset", preset or DEFAULT_PRESET]
+
+
+def native_pack_environment(api_key: str = "", base: dict[str, str] | None = None) -> dict[str, str]:
+    """Child environment without the editor's Python paths, carrying the API key when one was typed."""
+    env = dict(os.environ if base is None else base)
+    for name in ("PYTHONHOME", "PYTHONPATH"):
+        env.pop(name, None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    if api_key.strip():
+        env[API_KEY_ENV] = api_key.strip()
+    return env
+
+
+# ----------------------------------------------------------------------------
+# Unreal side
+# ----------------------------------------------------------------------------
+
+class ToolsetAsyncRunner:
+    """Non-blocking dispatcher around unreal.ToolsetRegistry.execute_tool via Slate post-tick."""
+
+    def __init__(self) -> None:
+        self._pending: list[tuple[Any, Callable[[str, str], None]]] = []
+        self._tick_handle: Any = None
+
+    def run(self, toolset_name: str, tool_name: str, payload: dict[str, Any],
+            on_done: Callable[[str, str], None]) -> None:
+        import unreal
+
+        async_res = unreal.ToolsetRegistry.execute_tool(toolset_name, tool_name, json.dumps(payload))
+        self._pending.append((async_res, on_done))
+        if self._tick_handle is None:
+            self._tick_handle = unreal.register_slate_post_tick_callback(self._on_tick)
+
+    def _on_tick(self, _delta: float) -> None:
+        import unreal
+
+        still_waiting: list[tuple[Any, Callable[[str, str], None]]] = []
+        completed: list[tuple[Any, Callable[[str, str], None]]] = []
+        for res, cb in self._pending:
+            if res.get_editor_property("is_complete"):
+                completed.append((res, cb))
+            else:
+                still_waiting.append((res, cb))
+        self._pending = still_waiting
+        if not self._pending and self._tick_handle is not None:
+            unreal.unregister_slate_post_tick_callback(self._tick_handle)
+            self._tick_handle = None
+        for res, cb in completed:
+            val = str(res.get_editor_property("value") or "")
+            err = str(res.get_editor_property("error") or "")
+            cb(val, err)
+
+
+class StudioSession:
+    """Live Unreal Editor session controller for the AI Biome Composer Studio UI."""
+
+    def __init__(self, slug: str | None = None) -> None:
+        self.slug = slug
+        self.runner = ToolsetAsyncRunner()
+        self._bg_done: list[tuple[Callable[[str, str], None], str, str]] = []
+        self._bg_lock = threading.Lock()
+        self._bg_tick_handle: Any = None
+
+    def scan_level(self, slug: str | None = None) -> dict[str, Any]:
+        """Inspect active biome landscape, PCG counts, materials, lighting, and GlobalFoliage wind."""
+        import unreal
+
+        eal = unreal.EditorAssetLibrary
+        mel = unreal.MaterialEditingLibrary
+        eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+
+        landscape, active_slug = wirer.find_landscape(unreal, slug or self.slug)
+        self.slug = active_slug
+        state = default_studio_state(active_slug)
+
+        pcg_counts: dict[str, int] = {}
+        total_instances = 0
+        for a in eas.get_all_level_actors():
+            lbl = a.get_actor_label()
+            cls = a.get_class().get_name()
+            if f"{active_slug}_PCG_Scatter" in lbl:
+                for c in a.get_components_by_class(unreal.InstancedStaticMeshComponent):
+                    cnt = int(c.get_instance_count())
+                    if cnt > 0 and c.static_mesh:
+                        sm_name = c.static_mesh.get_name()
+                        pcg_counts[sm_name] = pcg_counts.get(sm_name, 0) + cnt
+                        total_instances += cnt
+            elif cls == "DirectionalLight":
+                dc = a.get_component_by_class(unreal.DirectionalLightComponent)
+                rot = a.get_actor_rotation()
+                state["sun_pitch"] = round(float(rot.pitch), 2)
+                state["sun_yaw"] = round(float(rot.yaw), 2)
+                if dc:
+                    state["sun_intensity"] = round(float(dc.intensity), 3)
+                    state["sun_temp"] = round(float(dc.temperature), 1)
+            elif cls == "SkyLight":
+                lc = a.get_component_by_class(unreal.SkyLightComponent)
+                if lc:
+                    state["sky_intensity"] = round(float(lc.intensity), 3)
+            elif cls == "ExponentialHeightFog":
+                fc = a.get_component_by_class(unreal.ExponentialHeightFogComponent)
+                if fc:
+                    state["fog_density"] = round(float(fc.fog_density), 5)
+            elif "GlobalFoliage" in lbl:
+                for attr, key in (("wind_strength", "wind_strength"), ("wind_noise", "wind_noise"), ("wind_speed", "wind_speed")):
+                    try:
+                        state[key] = round(float(a.get_editor_property(attr)), 3)
+                    except Exception:
+                        pass
+
+        mi = eal.load_asset("/Game/AIBiome/MI_AIBiome_Landscape_Active")
+        if mi:
+            for pname, key in (
+                ("Ground_Tiling", "ground_tiling"), ("Path_Tiling", "path_tiling"),
+                ("Cliff_Tiling", "cliff_tiling"), ("Shoreline_Tiling", "shoreline_tiling"),
+                ("TextureTintStrength", "texture_tint_strength"), ("MacroBlendStrength", "macro_blend_strength"),
+                ("MoistureDarken", "moisture_darken"), ("DryRoughnessMin", "dry_roughness_min"),
+                ("RockStartNormalZ", "rock_start_normal_z"),
+            ):
+                try:
+                    state[key] = round(float(mel.get_material_instance_scalar_parameter_value(mi, pname)), 4)
+                except Exception:
+                    pass
+
+        wmi = eal.load_asset(ACTIVE_WATER_MI)
+        if wmi:
+            try:
+                wc = mel.get_material_instance_vector_parameter_value(wmi, "Water Color")
+                state["water_color"] = [round(wc.r, 4), round(wc.g, 4), round(wc.b, 4), round(wc.a, 4)]
+                state["water_roughness"] = round(float(mel.get_material_instance_scalar_parameter_value(wmi, "Roughness")), 4)
+                state["water_opacity"] = round(float(mel.get_material_instance_scalar_parameter_value(wmi, "Opacity")), 4)
+                state["water_ripple_strength"] = round(float(mel.get_material_instance_scalar_parameter_value(wmi, "RippleStrength")), 4)
+            except Exception:
+                pass
+
+        return {
+            "slug": active_slug,
+            "landscape": landscape.get_actor_label(),
+            "total_instances": total_instances,
+            "pcg_mesh_count": len(pcg_counts),
+            "state": state,
+        }
+
+    def apply_lookdev(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Live-apply landscape material, water material, lighting, fog, and wind parameters (one undo step)."""
+        import unreal
+
+        with unreal.ScopedEditorTransaction("AI Biome Lookdev"):
+            return self._apply_lookdev(state)
+
+    def _apply_lookdev(self, state: dict[str, Any]) -> dict[str, Any]:
+        import unreal
+
+        eal = unreal.EditorAssetLibrary
+        mel = unreal.MaterialEditingLibrary
+        eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        merged = {**default_studio_state(self.slug or state.get("slug") or "sunken_forest_relic"), **state}
+
+        mi = eal.load_asset("/Game/AIBiome/MI_AIBiome_Landscape_Active")
+        if mi:
+            mi.modify()
+            for pname, key in (
+                ("Ground_Tiling", "ground_tiling"), ("Path_Tiling", "path_tiling"),
+                ("Cliff_Tiling", "cliff_tiling"), ("Shoreline_Tiling", "shoreline_tiling"),
+                ("TextureTintStrength", "texture_tint_strength"), ("MacroBlendStrength", "macro_blend_strength"),
+                ("MoistureDarken", "moisture_darken"), ("DryRoughnessMin", "dry_roughness_min"),
+                ("RockStartNormalZ", "rock_start_normal_z"),
+            ):
+                if key in merged:
+                    mel.set_material_instance_scalar_parameter_value(mi, pname, float(merged[key]))
+            mel.update_material_instance(mi)
+            eal.save_loaded_asset(mi, False)
+
+        wmi = eal.load_asset(ACTIVE_WATER_MI)
+        if wmi:
+            wmi.modify()
+            wc = merged.get("water_color") or [0.008, 0.026, 0.022, 1.0]
+            mel.set_material_instance_vector_parameter_value(wmi, "Water Color", unreal.LinearColor(*[float(c) for c in wc[:4]]))
+            mel.set_material_instance_scalar_parameter_value(wmi, "Roughness", float(merged["water_roughness"]))
+            mel.set_material_instance_scalar_parameter_value(wmi, "Opacity", float(merged["water_opacity"]))
+            mel.set_material_instance_scalar_parameter_value(wmi, "RippleStrength", float(merged["water_ripple_strength"]))
+            mel.update_material_instance(wmi)
+            eal.save_loaded_asset(wmi, False)
+
+        for a in eas.get_all_level_actors():
+            cls = a.get_class().get_name()
+            lbl = a.get_actor_label()
+            if cls == "DirectionalLight":
+                a.modify()
+                a.root_component.modify()
+                a.set_actor_rotation(unreal.Rotator(pitch=float(merged["sun_pitch"]), yaw=float(merged["sun_yaw"]), roll=0.0), False)
+                dc = a.get_component_by_class(unreal.DirectionalLightComponent)
+                if dc:
+                    dc.set_editor_property("intensity", float(merged["sun_intensity"]))
+                    dc.set_editor_property("temperature", float(merged["sun_temp"]))
+            elif cls == "SkyLight":
+                lc = a.get_component_by_class(unreal.SkyLightComponent)
+                if lc:
+                    lc.set_editor_property("intensity", float(merged["sky_intensity"]))
+            elif cls == "ExponentialHeightFog":
+                fc = a.get_component_by_class(unreal.ExponentialHeightFogComponent)
+                if fc:
+                    fc.set_editor_property("fog_density", float(merged["fog_density"]))
+            elif "GlobalFoliage" in lbl:
+                a.modify()
+                a.set_editor_property("wind_strength", float(merged["wind_strength"]))
+                a.set_editor_property("wind_noise", float(merged["wind_noise"]))
+                a.set_editor_property("wind_speed", float(merged["wind_speed"]))
+                if hasattr(a, "rerun_construction_scripts"):
+                    a.rerun_construction_scripts()
+
+        return {"applied": True, "slug": merged["slug"]}
+
+    def auto_discover_and_scatter(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Auto-discover StaticMeshes and surfaces under /Game/ and rebuild PCG scatter cleanly."""
+        import unreal
+
+        eal = unreal.EditorAssetLibrary
+        ar = unreal.AssetRegistryHelpers.get_asset_registry()
+        fab_wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_fab_wirer_ctrl")
+        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+
+        merged = {**default_studio_state(self.slug or "sunken_forest_relic"), **(state or {})}
+        _, slug = wirer.find_landscape(unreal, self.slug or merged["slug"])
+        self.slug = slug
+
+        flt = unreal.ARFilter(class_names=["StaticMesh"], package_paths=["/Game"], recursive_paths=True)
+        mesh_paths: list[str] = []
+        bounds_m: dict[str, tuple[float, float]] = {}
+        for asset_data in ar.get_assets(flt):
+            pkg = str(asset_data.package_name)
+            if pkg.startswith("/Game/AIBiome") or pkg.startswith("/Game/__"):
+                continue
+            mesh_paths.append(pkg)
+            sm = eal.load_asset(pkg)
+            if sm and isinstance(sm, unreal.StaticMesh):
+                b = sm.get_bounds()
+                bounds_m[pkg] = (round(b.box_extent.z * 2.0 / 100.0, 2), round(max(b.box_extent.x, b.box_extent.y) * 2.0 / 100.0, 2))
+
+        classified = auto_classify_project_assets(mesh_paths, bounds_m=bounds_m)
+
+        def surf_textures(folder: str) -> dict[str, str]:
+            if not eal.does_directory_exist(folder):
+                return {}
+            return fab_wirer.classify_surface_textures(
+                [p.split(".")[0] for p in eal.list_assets(folder, recursive=True, include_folder=False)]
+            )
+
+        layers: dict[str, dict[str, Any]] = {}
+        candidates = (
+            ("Ground", "/Game/BiomeLibrary/nature/woodland/Surfaces/ground_forest_dark_velvet_moss", merged["ground_tiling"]),
+            ("Cliff", "/Game/Fab/Megascans/Surfaces/Mossy_Rock_Cliff_umelfhllw/High/umelfhllw_tier_1/Textures", merged["cliff_tiling"]),
+            ("Path", "/Game/Fab/Megascans/Surfaces/Forest_Floor_xdfddec/High/xdfddec_tier_1/Textures", merged["path_tiling"]),
+            ("Shoreline", "/Game/Fab/Megascans/Surfaces/Wet_Soil_Ground_shqnchva/High/shqnchva_tier_1/Textures", merged["shoreline_tiling"]),
+        )
+        for layer, folder, tiling in candidates:
+            tex = surf_textures(folder)
+            if tex:
+                layers[layer] = {"textures": tex, "tiling": float(tiling)}
+
+        plan = fab_wirer.build_fab_wire_plan(
+            slug,
+            layers=layers,
+            slots=classified,
+            density_scale=float(merged["density_scale"]),
+            disable_foliage_nanite=True,
+        )
+        res = fab_wirer.apply_fab_scene(unreal, plan, landscape_slug=slug, lighting=False)
+
+        self._rebind_scatter(slug)
+        return {"slug": slug, "slot_counts": {k: len(v) for k, v in classified.items()}, "result": res}
+
+    def rescatter(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Rebuild the scatter at a new density with exactly the meshes it already uses."""
+        import unreal
+
+        scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
+        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+        mat_mod = _load_sibling("ue5_landscape_material.py", "aibiome_mat_studio")
+        merged = {**default_studio_state(self.slug or "sunken_forest_relic"), **(state or {})}
+        _, slug = wirer.find_landscape(unreal, self.slug or merged["slug"])
+        self.slug = slug
+        slots = scatter.read_scatter_slots(unreal, slug)
+        if not slots:
+            raise RuntimeError("This biome has no scatter yet. Use Auto-Discover & Scatter first.")
+        res = wirer.wire_scatter(unreal, scatter, mat_mod, {}, [], slug, float(merged["density_scale"]),
+                                 slots_override=slots)
+        self._rebind_scatter(slug)
+        return {"slug": slug, "slot_counts": {k: len(v["entries"]) for k, v in slots.items()}, "result": res}
+
+    def _rebind_scatter(self, slug: str) -> None:
+        """Force the PCG component to re-read its graph so edited spawner entries take effect."""
+        import unreal
+
+        eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        sub = unreal.get_editor_subsystem(unreal.PCGEditorSubsystem)
+        for a in eas.get_all_level_actors():
+            if f"{slug}_PCG_Scatter" in a.get_actor_label():
+                comp = a.get_editor_property("pcg_component")
+                comp.cleanup(True)
+                g = comp.get_graph()
+                comp.set_graph(None)
+                comp.set_graph(g)
+                if hasattr(sub, "execute_graph_instance"):
+                    sub.execute_graph_instance(comp)
+                break
+
+    def search_fab(self, query: str, mode: str, on_done: Callable[[list[dict[str, Any]], str], None]) -> None:
+        ts, tool, payload = build_fab_search_request(query, mode=mode)
+        self.runner.run(ts, tool, payload, lambda val, err: on_done([] if err else parse_fab_search_response(val), err))
+
+    def install_fab(self, listing: dict[str, Any], on_done: Callable[[dict[str, Any], str], None], file_id: str = "") -> None:
+        ts, tool, payload = build_fab_install_request(listing, file_id=file_id)
+        def _parsed(val: str, err: str) -> None:
+            if err:
+                on_done({}, err)
+                return
+            try:
+                parsed = json.loads(val)
+                if isinstance(parsed, dict) and isinstance(parsed.get("returnValue"), str):
+                    parsed = json.loads(parsed["returnValue"])
+                on_done(parsed if isinstance(parsed, dict) else {"raw": val}, "")
+            except Exception as exc:
+                on_done({}, str(exc))
+        self.runner.run(ts, tool, payload, _parsed)
+
+    def profile_frame(self, on_done: Callable[[dict[str, Any], str], None]) -> None:
+        def _parsed(val: str, err: str) -> None:
+            if err:
+                on_done({}, err)
+                return
+            try:
+                parsed = json.loads(val)
+                if isinstance(parsed, dict) and isinstance(parsed.get("returnValue"), dict):
+                    parsed = parsed["returnValue"]
+                on_done(parsed if isinstance(parsed, dict) else {"raw": val}, "")
+            except Exception as exc:
+                on_done({}, str(exc))
+        self.runner.run("PerfToolset.StatsToolset", "GetFrameTimings", {}, _parsed)
+
+    def generate_pack_async(
+        self,
+        *,
+        prompt: str = "",
+        preset: str = "",
+        out_root: str = "",
+        resolution: int = 1009,
+        tier: str = "BALANCED",
+        api_key: str = "",
+        on_done: Callable[[str, str], None] | None = None,
+    ) -> None:
+        """Spawn Blender/system Python with NumPy in the background to build a UE5 Landscape Pack."""
+        import unreal
+
+        py_exe = find_numpy_python()
+        if not py_exe:
+            if on_done:
+                on_done("", "No Python executable with NumPy found.")
+            return
+        repo_root = str(Path(__file__).resolve().parents[2])
+        target_root = out_root or str(Path(repo_root) / "dist" / "ue5_packs")
+        cmd = build_native_pack_command(py_exe, repo_root, target_root, prompt=prompt, preset=preset,
+                                        resolution=resolution, tier=tier)
+        env = native_pack_environment(api_key)
+
+        def _worker() -> None:
+            try:
+                proc = subprocess.run(cmd, cwd=repo_root, env=env, capture_output=True, text=True, encoding="utf-8",
+                                      errors="replace", check=False,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or f"Exit code {proc.returncode}").strip()
+                    result_dir, result_err = "", err
+                else:
+                    match = re.search(r"->\s*(.+)$", proc.stdout.strip(), re.MULTILINE)
+                    result_dir = match.group(1).strip() if match else target_root
+                    result_err = ""
+            except Exception as exc:
+                result_dir, result_err = "", str(exc)
+            if on_done:
+                with self._bg_lock:
+                    self._bg_done.append((on_done, result_dir, result_err))
+
+        if self._bg_tick_handle is None:
+            self._bg_tick_handle = unreal.register_slate_post_tick_callback(self._poll_bg_queue)
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _poll_bg_queue(self, _delta: float) -> None:
+        import unreal
+
+        with self._bg_lock:
+            items = list(self._bg_done)
+            self._bg_done.clear()
+        if not items:
+            return
+        unreal.unregister_slate_post_tick_callback(self._bg_tick_handle)
+        self._bg_tick_handle = None
+        for cb, out_dir, err in items:
+            cb(out_dir, err)

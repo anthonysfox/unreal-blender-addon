@@ -159,6 +159,8 @@ class TestArchitectureAndBoundaries(unittest.TestCase):
             "export/ue5_catalog_wirer.py",
             "export/ue5_fab_wirer.py",
             "export/ue5_pcg_scatter.py",
+            "export/ue5_studio_controller.py",
+            "export/ue5_studio_ui.py",
         )
         for rel_path in expected_files:
             p = PKG_DIR / rel_path

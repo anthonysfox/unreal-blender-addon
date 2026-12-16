@@ -121,3 +121,12 @@ Every generated biome is 100% native, editable Blender data organized inside an 
      py "C:/path/to/blender-addon/ai_biome_composer/export/ue5_catalog_wirer.py" --biome woodland
      ```
    - Drop baked tree Static Meshes into `/Game/BiomeLibrary/<domain>/<biome>/Trees/` and re-run `ue5_catalog_wirer.py` to swap them in for placeholder cones.
+
+4. **AI Biome Composer Studio (dockable Unreal Editor tab):**
+   - Open it once from the Output Log (`Cmd`). This builds `/Game/AIBiome/UI/EUW_AIBiomeComposer` and adds **Tools → AI Biome Composer Studio**:
+     ```text
+     py "C:/path/to/blender-addon/ai_biome_composer/export/ue5_studio_ui.py"
+     ```
+   - Add `--install-startup` to keep the menu entry after an editor restart (writes a marked block to `<Project>/Content/Python/init_unreal.py`).
+   - Add `--verify` for a self-test that writes `<Project>/Saved/AIBiome/studio_verify.json` and `studio_preview.png`; `--verify --scatter` also rebuilds the PCG scatter.
+   - The tab needs the **Python Editor Script Plugin**; Fab search and frame timings also need the Fab, Toolset Registry and PerfToolset plugins.

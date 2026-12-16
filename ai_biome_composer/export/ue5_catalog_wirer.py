@@ -480,12 +480,47 @@ def _water_z(unreal: Any, scatter: Any, tag: str) -> float | None:
     return None
 
 
+def _landscape_world_bounds(unreal: Any, landscape: Any) -> tuple[Any, Any]:
+    """Return (origin, half_extent) covering loaded World Partition LandscapeStreamingProxy actors."""
+    origin, half = landscape.get_actor_bounds(False)
+    if half.x > 1.0 and half.y > 1.0:
+        return origin, half
+
+    actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    proxies = [a for a in actor_sub.get_all_level_actors() if isinstance(a, unreal.LandscapeStreamingProxy)]
+    matched = [
+        p for p in proxies
+        if callable(getattr(p, "get_landscape_actor", None)) and p.get_landscape_actor() == landscape
+    ]
+    candidates = matched or proxies
+    aabbs: list[tuple[Any, Any]] = []
+    for p in candidates:
+        po, pe = p.get_actor_bounds(False)
+        if pe.x > 1.0 and pe.y > 1.0:
+            aabbs.append((po, pe))
+    if not aabbs:
+        return origin, half
+
+    min_x = min(po.x - pe.x for po, pe in aabbs)
+    min_y = min(po.y - pe.y for po, pe in aabbs)
+    min_z = min(po.z - pe.z for po, pe in aabbs)
+    max_x = max(po.x + pe.x for po, pe in aabbs)
+    max_y = max(po.y + pe.y for po, pe in aabbs)
+    max_z = max(po.z + pe.z for po, pe in aabbs)
+    return (
+        unreal.Vector((min_x + max_x) * 0.5, (min_y + max_y) * 0.5, (min_z + max_z) * 0.5),
+        unreal.Vector((max_x - min_x) * 0.5, (max_y - min_y) * 0.5, (max_z - min_z) * 0.5),
+    )
+
+
 def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str, list[list[str]]],
                  tree_meshes: list[str], slug_hint: str | None, density_scale: float,
-                 fern_meshes: list[str] | None = None) -> dict[str, Any]:
+                 fern_meshes: list[str] | None = None,
+                 slots_override: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Build and generate the PCG scatter. ``slots_override`` (scatter_plan slots) replaces the mesh arguments."""
     landscape, slug = find_landscape(unreal, slug_hint)
     tag = f"AIBiome:{slug}"
-    origin, half = landscape.get_actor_bounds(False)
+    origin, half = _landscape_world_bounds(unreal, landscape)
     loc, scale = landscape.get_actor_location(), landscape.get_actor_scale3d()
     # Vertices span actor .. actor + (res-1)*scale; bounds XY match that (Z is the height range).
     min_xy = (loc.x, loc.y)
@@ -500,6 +535,9 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
                                                                else [[scatter.TREE_PROXY_MESH]]), "proxy": proxy}
     if fern_meshes:
         slots["FernMeshes"] = {"entries": scatter.weighted_entries([[m] for m in fern_meshes])}
+    if slots_override is not None:
+        slots = dict(slots_override)
+        proxy = bool(slots.get("TreeMeshes", {}).get("proxy"))
     plan = scatter.scatter_plan(slug, slots, water_z_cm=_water_z(unreal, scatter, tag), path_mask=mask_path,
                                 projection=projection, z_range_cm=(origin.z - half.z, origin.z + half.z),
                                 density_scale=density_scale)

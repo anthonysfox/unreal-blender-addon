@@ -307,27 +307,84 @@ def load_lighting_module(search_dir: Path | None = None) -> Any | None:
     return module
 
 
-def _ensure_water_material(unreal: Any) -> Any:
+def _ensure_water_material(unreal: Any, *, force: bool = False) -> Any:
     mat, created = _new_material(unreal, WATER_MATERIAL_NAME)
-    if not created:
+    if not created and not force:
         return mat
     mel = unreal.MaterialEditingLibrary
+    mel.delete_all_material_expressions(mat)
     mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_TRANSLUCENT)
     try:
         mat.set_editor_property("translucency_lighting_mode", unreal.TranslucencyLightingMode.TLM_SURFACE_PER_PIXEL_LIGHTING)
     except Exception:
         pass
-    color = _expr(unreal, mat, unreal.MaterialExpressionVectorParameter, -400, -150,
-                  parameter_name="Water Color", default_value=unreal.LinearColor(0.012, 0.045, 0.05, 1.0))
-    rough = _expr(unreal, mat, unreal.MaterialExpressionScalarParameter, -400, 50,
-                  parameter_name="Roughness", default_value=0.03)
-    spec = _expr(unreal, mat, unreal.MaterialExpressionConstant, -400, 150, r=1.0)
-    opacity = _expr(unreal, mat, unreal.MaterialExpressionScalarParameter, -400, 250,
-                    parameter_name="Opacity", default_value=0.82)
+    color = _expr(unreal, mat, unreal.MaterialExpressionVectorParameter, -400, -250,
+                  parameter_name="Water Color", default_value=unreal.LinearColor(0.008, 0.026, 0.022, 1.0))
+    rough = _expr(unreal, mat, unreal.MaterialExpressionScalarParameter, -400, -50,
+                  parameter_name="Roughness", default_value=0.07)
+    spec = _expr(unreal, mat, unreal.MaterialExpressionConstant, -400, 50, r=0.40)
+    opacity = _expr(unreal, mat, unreal.MaterialExpressionScalarParameter, -700, 220,
+                    parameter_name="Opacity", default_value=0.92)
+    ripple_strength = _expr(unreal, mat, unreal.MaterialExpressionScalarParameter, -550, 520,
+                            parameter_name="RippleStrength", default_value=0.14)
+
+    # Shoreline shallow-bank opacity fade
+    df_opac = _expr(unreal, mat, unreal.MaterialExpressionConstant, -900, 140, r=1.0)
+    df_dist = _expr(unreal, mat, unreal.MaterialExpressionConstant, -900, 220, r=260.0)
+    depth_fade = _expr(unreal, mat, unreal.MaterialExpressionDepthFade, -700, 140)
+    mel.connect_material_expressions(df_opac, "", depth_fade, "Opacity")
+    mel.connect_material_expressions(df_dist, "", depth_fade, "FadeDistance")
+    shore_opac = _expr(unreal, mat, unreal.MaterialExpressionConstant, -700, 80, r=0.14)
+    lerp_opac = _expr(unreal, mat, unreal.MaterialExpressionLinearInterpolate, -400, 160)
+    mel.connect_material_expressions(shore_opac, "", lerp_opac, "A")
+    mel.connect_material_expressions(opacity, "", lerp_opac, "B")
+    mel.connect_material_expressions(depth_fade, "", lerp_opac, "Alpha")
+
+    # Two uncorrelated animated noise waves -> XY ripple normal
+    wp = _expr(unreal, mat, unreal.MaterialExpressionWorldPosition, -1250, 380)
+    tm = _expr(unreal, mat, unreal.MaterialExpressionTime, -1250, 500)
+    d1_vec = _expr(unreal, mat, unreal.MaterialExpressionConstant3Vector, -1250, 580,
+                   constant=unreal.LinearColor(18.0, 7.0, 0.0, 0.0))
+    d2_vec = _expr(unreal, mat, unreal.MaterialExpressionConstant3Vector, -1250, 700,
+                   constant=unreal.LinearColor(-11.0, 15.0, 0.0, 0.0))
+    m1 = _expr(unreal, mat, unreal.MaterialExpressionMultiply, -1050, 520)
+    m2 = _expr(unreal, mat, unreal.MaterialExpressionMultiply, -1050, 660)
+    mel.connect_material_expressions(tm, "", m1, "A")
+    mel.connect_material_expressions(d1_vec, "", m1, "B")
+    mel.connect_material_expressions(tm, "", m2, "A")
+    mel.connect_material_expressions(d2_vec, "", m2, "B")
+    a1 = _expr(unreal, mat, unreal.MaterialExpressionAdd, -900, 440)
+    a2 = _expr(unreal, mat, unreal.MaterialExpressionAdd, -900, 600)
+    mel.connect_material_expressions(wp, "", a1, "A")
+    mel.connect_material_expressions(m1, "", a1, "B")
+    mel.connect_material_expressions(wp, "", a2, "A")
+    mel.connect_material_expressions(m2, "", a2, "B")
+
+    n_props = dict(levels=3, output_min=-1.0, output_max=1.0, turbulence=False, quality=1,
+                   noise_function=unreal.NoiseFunction.NOISEFUNCTION_SIMPLEX_TEX)
+    nx = _expr(unreal, mat, unreal.MaterialExpressionNoise, -720, 440, scale=0.014, **n_props)
+    ny = _expr(unreal, mat, unreal.MaterialExpressionNoise, -720, 600, scale=0.019, **n_props)
+    mel.connect_material_expressions(a1, "", nx, "World Position")
+    mel.connect_material_expressions(a2, "", ny, "World Position")
+
+    app_xy = _expr(unreal, mat, unreal.MaterialExpressionAppendVector, -550, 440)
+    mel.connect_material_expressions(nx, "", app_xy, "A")
+    mel.connect_material_expressions(ny, "", app_xy, "B")
+    scale_xy = _expr(unreal, mat, unreal.MaterialExpressionMultiply, -400, 460)
+    mel.connect_material_expressions(app_xy, "", scale_xy, "A")
+    mel.connect_material_expressions(ripple_strength, "", scale_xy, "B")
+    z_one = _expr(unreal, mat, unreal.MaterialExpressionConstant, -400, 560, r=1.0)
+    app_xyz = _expr(unreal, mat, unreal.MaterialExpressionAppendVector, -250, 480)
+    mel.connect_material_expressions(scale_xy, "", app_xyz, "A")
+    mel.connect_material_expressions(z_one, "", app_xyz, "B")
+    norm_n = _expr(unreal, mat, unreal.MaterialExpressionNormalize, -120, 480)
+    mel.connect_material_expressions(app_xyz, "", norm_n, "VectorInput")
+
     mel.connect_material_property(color, "", unreal.MaterialProperty.MP_BASE_COLOR)
     mel.connect_material_property(rough, "", unreal.MaterialProperty.MP_ROUGHNESS)
     mel.connect_material_property(spec, "", unreal.MaterialProperty.MP_SPECULAR)
-    mel.connect_material_property(opacity, "", unreal.MaterialProperty.MP_OPACITY)
+    mel.connect_material_property(lerp_opac, "", unreal.MaterialProperty.MP_OPACITY)
+    mel.connect_material_property(norm_n, "", unreal.MaterialProperty.MP_NORMAL)
     _finish_material(unreal, mat)
     return mat
 
