@@ -45,6 +45,7 @@ SECTIONS_PER_COMPONENT = 2
 CONTENT_ROOT = "/Game/AIBiome"
 WATER_MATERIAL_NAME = "M_AIBiome_Water"
 MATERIAL_MODULE_FILE = "ue5_landscape_material.py"
+LIGHTING_MODULE_FILE = "ue5_lighting.py"
 ENGINE_PLANE_MESH = "/Engine/BasicShapes/Plane"
 ENGINE_PLANE_SIZE_CM = 100.0
 ACTOR_TAG_PREFIX = "AIBiome:"
@@ -205,7 +206,7 @@ def build_import_plan(layout: dict[str, Any], pack_dir: Path) -> dict[str, Any]:
 def parse_args(argv: list[str]) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "pack": None, "material": None, "replace": True, "water": True,
-        "camera": True, "markers": True, "pilot": True, "rebuild_material": False,
+        "camera": True, "markers": True, "pilot": True, "lighting": True, "rebuild_material": False,
     }
     it = iter(argv)
     for arg in it:
@@ -213,7 +214,7 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
             opts["pack"] = next(it, None)
         elif arg == "--material":
             opts["material"] = next(it, None)
-        elif arg in ("--no-replace", "--no-water", "--no-camera", "--no-markers", "--no-pilot"):
+        elif arg in ("--no-replace", "--no-water", "--no-camera", "--no-markers", "--no-pilot", "--no-lighting"):
             opts[arg[5:]] = False
         elif arg == "--rebuild-material":
             opts["rebuild_material"] = True
@@ -289,6 +290,18 @@ def load_material_module(search_dir: Path | None = None) -> Any:
     if not path.is_file():
         raise PackError(f"{MATERIAL_MODULE_FILE} is missing next to the importer in {folder}. Re-export the pack.")
     spec = importlib.util.spec_from_file_location("aibiome_landscape_material_runtime", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_lighting_module(search_dir: Path | None = None) -> Any | None:
+    """Load optional ue5_lighting.py sibling when present (None for older packs without it)."""
+    folder = Path(search_dir) if search_dir else default_pack_dir()
+    path = folder / LIGHTING_MODULE_FILE
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("aibiome_lighting_runtime", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -394,7 +407,7 @@ def _spawn_markers(unreal: Any, plan: dict[str, Any]) -> int:
 
 def run(pack_dir: Path | str | None = None, *, material: str | None = None, replace: bool = True,
         water: bool = True, camera: bool = True, markers: bool = True, pilot: bool = True,
-        rebuild_material: bool = False) -> dict[str, Any]:
+        lighting: bool = True, rebuild_material: bool = False) -> dict[str, Any]:
     import unreal
 
     pack = Path(pack_dir) if pack_dir else default_pack_dir()
@@ -467,6 +480,14 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
                     pass
         if markers and plan["markers"]:
             report["markers"] = _spawn_markers(unreal, plan)
+        if lighting:
+            light_mod = load_lighting_module(Path(__file__).resolve().parent if "__file__" in globals() else pack)
+            if light_mod is not None:
+                l_plan = light_mod.lighting_plan(plan["biome_spec"], biome_name=plan["biome_name"])
+                report["lighting"] = light_mod.apply_scene_lighting(
+                    unreal, l_plan, tag=plan["tag"], folder=plan["folder"],
+                    label_prefix=f"AI_Biome_{plan['slug']}",
+                )
 
     status = "OK" if report["landscape"]["location_ok"] else "CHECK LOCATION"
     _log(f"{status}: imported '{plan['biome_name']}' {spec['resolution']}x{spec['resolution']} at "
@@ -480,7 +501,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any] | None:
     try:
         return run(opts["pack"], material=opts["material"], replace=opts["replace"], water=opts["water"],
                    camera=opts["camera"], markers=opts["markers"], pilot=opts["pilot"],
-                   rebuild_material=opts["rebuild_material"])
+                   lighting=opts["lighting"], rebuild_material=opts["rebuild_material"])
     except PackError as exc:
         _log(f"ERROR: {exc}")
         return None

@@ -153,6 +153,7 @@ class TestArchitectureAndBoundaries(unittest.TestCase):
             "export/ue5_bridge_worker.py",
             "export/ue5_import.py",
             "export/ue5_landscape_material.py",
+            "export/ue5_lighting.py",
             "export/ue5_catalog_wirer.py",
             "export/ue5_pcg_scatter.py",
         )

@@ -63,6 +63,7 @@ sys.modules["ai_biome_composer.export"] = export_shell
 ue5_format = _load_module("ai_biome_composer.export.ue5_format", PKG_DIR / "export" / "ue5_format.py")
 ue5_import = _load_module("ai_biome_composer.export.ue5_import", PKG_DIR / "export" / "ue5_import.py")
 ue5_material = _load_module("ai_biome_composer.export.ue5_landscape_material", PKG_DIR / "export" / "ue5_landscape_material.py")
+ue5_lighting = _load_module("ai_biome_composer.export.ue5_lighting", PKG_DIR / "export" / "ue5_lighting.py")
 ue5_wirer = _load_module("ai_biome_composer.export.ue5_catalog_wirer", PKG_DIR / "export" / "ue5_catalog_wirer.py")
 ue5_scatter = _load_module("ai_biome_composer.export.ue5_pcg_scatter", PKG_DIR / "export" / "ue5_pcg_scatter.py")
 
@@ -282,6 +283,7 @@ class TestZipPackaging(unittest.TestCase):
         self.assertIn("ai_biome_composer/export/ue5_bridge_worker.py", names)
         self.assertIn("ai_biome_composer/export/ue5_import.py", names)
         self.assertIn("ai_biome_composer/export/ue5_landscape_material.py", names)
+        self.assertIn("ai_biome_composer/export/ue5_lighting.py", names)
         self.assertIn("ai_biome_composer/core/index_nas_assets.py", names)
         self.assertIn("ai_biome_composer/export/ue5_catalog_wirer.py", names)
         self.assertIn("ai_biome_composer/export/ue5_pcg_scatter.py", names)
@@ -2724,7 +2726,7 @@ class TestUE5Bridge(unittest.TestCase):
             self.assertAlmostEqual(params[f"{layer}_Tiling"]["default"], 0.0025)
             self.assertAlmostEqual(params[f"{layer}_RoughnessMult"]["default"], 1.0)
             self.assertEqual(len({params[f"{layer}_{s}"]["group"] for s in ("BaseColor", "Normal", "ORM", "Tint", "Tiling", "RoughnessMult")}), 1)
-        expected = {"RockStartNormalZ": 0.84, "RockSharpness": 7.0, "MacroTilingScale": 0.22, "MacroBlendStrength": 0.45,
+        expected = {"RockStartNormalZ": 0.74, "RockSharpness": 10.0, "MacroTilingScale": 0.33, "MacroBlendStrength": 0.22,
                     "ShorelineWetness": 0.75, "WetDarkenFactor": 0.42, "WetRoughness": 0.10}
         for name, value in expected.items():
             self.assertAlmostEqual(params[name]["default"], value, msg=name)
@@ -2926,10 +2928,13 @@ class TestUE5CatalogWirer(unittest.TestCase):
 
     def test_material_v4_height_and_layer_switches(self):
         m = ue5_material
-        self.assertEqual(m.MATERIAL_BUILD_VERSION, "5")
+        self.assertEqual(m.MATERIAL_BUILD_VERSION, "6")
         params = {p["name"]: p for p in m.landscape_material_parameters()}
         self.assertIn("DryRoughnessMin", params)
         self.assertIn("DrySpecular", params)
+        self.assertAlmostEqual(params["RockStartNormalZ"]["default"], 0.74)
+        self.assertAlmostEqual(params["MacroBlendStrength"]["default"], 0.22)
+        self.assertAlmostEqual(params["TextureTintStrength"]["default"], 0.18)
         for layer in m.LAYERS:
             self.assertEqual((params[f"{layer}_Height"]["kind"], params[f"{layer}_Height"]["slot"]), ("texture", "height"))
             self.assertEqual((params[f"{layer}_HeightFromORM"]["kind"], params[f"{layer}_HeightFromORM"]["default"]), ("switch", True))
@@ -2942,11 +2947,12 @@ class TestUE5CatalogWirer(unittest.TestCase):
         self.assertTrue(m.default_texture_is_stale("height", ""))
         self.assertFalse(m.default_texture_is_stale("height", "128,128,128"))
         # Never downgrade: an old pack's importer must not rebuild a newer master.
+        self.assertTrue(m.needs_rebuild("5"))
         self.assertTrue(m.needs_rebuild("4"))
         self.assertTrue(m.needs_rebuild("3"))
         self.assertTrue(m.needs_rebuild(""))
-        self.assertFalse(m.needs_rebuild("5"))
         self.assertFalse(m.needs_rebuild("6"))
+        self.assertFalse(m.needs_rebuild("7"))
 
         tex = {"base_color": "/Game/B", "normal": "/Game/N", "orm": "/Game/ORM", "height": "/Game/H"}
         w = m.layer_wiring_updates("Ground", tex, 0.0025, "height_map")
@@ -3078,10 +3084,12 @@ class TestUE5CatalogWirer(unittest.TestCase):
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", "GrassMeshes"])   # empty slots dropped
         tree, grass = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "4")
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "5")
         self.assertEqual((tree["proxy"], tree["scale"], tree["upright"]), (True, sc.TREE_PROXY_SCALE, True))
-        self.assertEqual(grass["scale"], ((1.0, 1.0, 1.0), (1.85, 1.85, 1.85)))
-        self.assertTrue(grass["clearing_gaps"])
+        self.assertEqual(grass["scale"], ((0.95, 0.95, 0.95), (1.85, 1.85, 1.85)))
+        self.assertFalse(grass["self_prune"])
+        self.assertEqual(len(sc.SLOT_RULES["GrassMeshes"]["gap_layers"]), 2)
+        self.assertEqual(len(sc.SLOT_RULES["BoulderMeshes"]["gap_layers"]), 1)
         self.assertAlmostEqual(grass["density"], sc.SLOT_RULES["GrassMeshes"]["density"] * 0.5)
         self.assertTrue(grass["avoid_path"] and grass["avoid_water"])
         self.assertEqual((plan["tag"], plan["graph"]), ("AIBiome:alpine", "/Game/AIBiome/alpine/PCG_alpine_Scatter"))
@@ -3100,7 +3108,7 @@ class TestUE5CatalogWirer(unittest.TestCase):
         self.assertLess(sc.SLOT_RULES["CliffMeshes"]["normal_z"][1], sc.SLOT_RULES["GrassMeshes"]["normal_z"][0])  # cliffs on steep ground
 
     def test_wirer_modules_load_without_unreal(self):
-        for rel in ("export/ue5_catalog_wirer.py", "export/ue5_pcg_scatter.py"):
+        for rel in ("export/ue5_catalog_wirer.py", "export/ue5_pcg_scatter.py", "export/ue5_lighting.py"):
             tree = ast.parse(_read_modules(rel))
             top = {a.name.split(".")[0] for n in tree.body if isinstance(n, ast.Import) for a in n.names}
             top |= {(n.module or "").split(".")[0] for n in tree.body if isinstance(n, ast.ImportFrom)}
@@ -3111,9 +3119,42 @@ class TestUE5CatalogWirer(unittest.TestCase):
                        "delete_directory(m[\"folder\"])", "engine cone proxy", "/Engine/BasicShapes/Cone",
                        "points_to_create"):
             self.assertIn(needle, src + _read_modules("export/ue5_pcg_scatter.py"))
-        # Read-only on the NAS: nothing in the wirer writes, renames or deletes files on disk.
+        # Read-only on the NAS: nothing in the wirer or lighting helper writes, renames or deletes files on disk.
         for forbidden in ("write_text(", "write_bytes(", "os.remove", "unlink(", "rename(", "shutil", "open("):
             self.assertNotIn(forbidden, src)
+            self.assertNotIn(forbidden, _read_modules("export/ue5_lighting.py"))
+
+    def test_ue5_lighting_plan_and_cli_flags(self):
+        defaults = ue5_lighting.lighting_plan(None, biome_name="woodland")
+        self.assertEqual(defaults["sun_pitch_deg"], -22.0)
+        self.assertEqual(defaults["sun_intensity_lux"], 5.5)
+        self.assertEqual(defaults["fog_density"], 0.012)
+        self.assertEqual(defaults["exposure_bias"], -0.5)
+        self.assertEqual((defaults["exposure_min_ev100"], defaults["exposure_max_ev100"]), (0.2, 1.6))
+
+        clamped = ue5_lighting.lighting_plan({
+            "biome_name": "Alpine",
+            "atmosphere": {
+                "sun_elevation_deg": 75.0,
+                "sun_rotation_deg": -90.0,
+                "sun_intensity": 2.0,
+                "fog_density": 0.02,
+                "fog_height_falloff": 1.5,
+                "exposure": -3.0,
+            },
+        })
+        self.assertEqual(clamped["sun_pitch_deg"], -38.0)
+        self.assertEqual(clamped["sun_yaw_deg"], 270.0)
+        self.assertEqual(clamped["sun_intensity_lux"], 7.5)
+        self.assertEqual(clamped["fog_density"], 0.035)
+        self.assertEqual(clamped["fog_height_falloff"], 0.85)
+        self.assertEqual(clamped["exposure_bias"], -1.2)
+
+        self.assertFalse(ue5_import.parse_args(["--no-lighting"])["lighting"])
+        self.assertTrue(ue5_import.parse_args([])["lighting"])
+        self.assertFalse(ue5_wirer.parse_args(["--no-lighting"])["lighting"])
+        self.assertTrue(ue5_wirer.parse_args([])["lighting"])
+        self.assertIn('UE_LIGHTING_SCRIPT_NAME = "ue5_lighting.py"', _read_modules("export/ue5_exporter.py"))
 
     def test_wirer_patch_filter_and_dry_ground_preference(self):
         patch_named = {**self._model("debris_rocky_dirt_patch", "debris", "debris"),

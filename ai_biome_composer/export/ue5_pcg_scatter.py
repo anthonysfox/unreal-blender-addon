@@ -27,7 +27,7 @@ import hashlib
 import json
 from typing import Any
 
-SCATTER_BUILD_VERSION = "4"
+SCATTER_BUILD_VERSION = "5"
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 CONTENT_ROOT = "/Game/AIBiome"
 ACTOR_TAG_PREFIX = "AIBiome:"
@@ -41,20 +41,23 @@ PATH_KEEP_THRESHOLD = 0.5            # density after subtracting the path mask
 # sink = Z offset along the point's up axis (cm); upright = ignore the landscape tilt.
 SLOT_RULES: dict[str, dict[str, Any]] = {
     "TreeMeshes": {"density": 0.012, "normal_z": (0.86, 1.0), "extent": 240.0, "scale": (0.65, 1.45),
-                   "sink": (-25.0, -8.0), "looseness": 1.4, "upright": True, "avoid_path": True, "avoid_water": True,
-                   "seed": 1101},
-    "CliffMeshes": {"density": 0.0022, "normal_z": (0.0, 0.74), "extent": 420.0, "scale": (0.5, 1.0),
-                    "sink": (-180.0, -80.0), "looseness": 1.2, "upright": False, "avoid_path": True, "avoid_water": False,
-                    "seed": 2203},
-    "BoulderMeshes": {"density": 0.014, "normal_z": (0.68, 1.0), "extent": 105.0, "scale": (0.65, 1.7),
-                      "sink": (-40.0, -15.0), "looseness": 1.5, "upright": False, "avoid_path": True,
-                      "avoid_water": False, "seed": 3307},
-    "DebrisMeshes": {"density": 0.045, "normal_z": (0.88, 1.0), "extent": 95.0, "scale": (0.75, 1.25),
-                     "sink": (-6.0, -2.0), "looseness": 1.6, "upright": False, "avoid_path": True, "avoid_water": True,
-                     "seed": 4409},
-    "GrassMeshes": {"density": 4.5, "normal_z": (0.76, 1.0), "extent": 16.0, "scale": (1.0, 1.85),
-                    "sink": (-4.0, -1.0), "looseness": 1.8, "clearing_gaps": True, "upright": False,
-                    "avoid_path": True, "avoid_water": True, "seed": 5501},
+                   "sink": (-25.0, -8.0), "looseness": 1.4, "self_prune": True, "tilt_deg": 0.0,
+                   "upright": True, "avoid_path": True, "avoid_water": True, "seed": 1101},
+    "CliffMeshes": {"density": 0.0022, "normal_z": (0.0, 0.72), "extent": 420.0, "scale": (0.5, 1.0),
+                    "sink": (-180.0, -80.0), "looseness": 1.2, "self_prune": True, "tilt_deg": 8.0,
+                    "upright": False, "avoid_path": True, "avoid_water": False, "seed": 2203},
+    "BoulderMeshes": {"density": 0.032, "normal_z": (0.68, 1.0), "extent": 85.0, "scale": (0.55, 1.85),
+                      "sink": (-45.0, -15.0), "looseness": 1.6, "self_prune": True, "tilt_deg": 14.0,
+                      "gap_layers": ((0.008, 450.0, 0.8, 1.6),),
+                      "upright": False, "avoid_path": True, "avoid_water": False, "seed": 3307},
+    "DebrisMeshes": {"density": 0.14, "normal_z": (0.86, 1.0), "extent": 75.0, "scale": (0.75, 1.35),
+                     "sink": (-7.0, -2.0), "looseness": 1.7, "self_prune": True, "tilt_deg": 6.0,
+                     "gap_layers": ((0.012, 340.0, 0.75, 1.55),),
+                     "upright": False, "avoid_path": True, "avoid_water": True, "seed": 4409},
+    "GrassMeshes": {"density": 9.0, "normal_z": (0.76, 1.0), "extent": 12.0, "scale": (0.95, 1.85),
+                    "sink": (-4.0, -1.0), "looseness": 2.0, "self_prune": False, "tilt_deg": 7.0,
+                    "clearing_gaps": True, "gap_layers": ((0.014, 280.0, 0.7, 1.6), (0.045, 120.0, 0.6, 1.4)),
+                    "upright": False, "avoid_path": True, "avoid_water": True, "seed": 5501},
 }
 # Engine proxy for an empty Trees folder: the 100 cm cone stretched to a ~3.5 m x 10 m conifer.
 TREE_PROXY_MESH = "/Engine/BasicShapes/Cone"
@@ -325,18 +328,22 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         g.edge(landscape, sampler, "Surface")
         current = sampler
         diffs = [n for n, use in ((path_tex, br["avoid_path"]), (water_box, br["avoid_water"])) if n is not None and use]
-        if br.get("clearing_gaps"):
-            # Carve organic 3-7 m bare-earth/leaf-litter pockets so dense grass forms drifts instead of a solid carpet.
-            gap_sampler, gss = g.node("PCGSurfaceSamplerSettings", 1, r + 1, points_per_squared_meter=0.012,
-                                      point_extents=_vec(unreal, (220.0, 220.0, 500.0)),
+        gap_layers = list(br.get("gap_layers") or ())
+        if not gap_layers and br.get("clearing_gaps"):
+            gap_layers = [(0.012, 220.0, 0.65, 1.55)]
+        for idx, (gap_dens, gap_ext, s_lo, s_hi) in enumerate(gap_layers):
+            # Multi-scale gap cutters carve bare-earth/leaf-litter pockets so plants form organic drifts and clusters.
+            gap_sampler, gss = g.node("PCGSurfaceSamplerSettings", 1, r + 1 + idx,
+                                      points_per_squared_meter=float(gap_dens),
+                                      point_extents=_vec(unreal, (gap_ext, gap_ext, 500.0)),
                                       looseness=2.4, unbounded=True)
-            gss.set_editor_property("seed", int(br["seed"]) + 777)
+            gss.set_editor_property("seed", int(br["seed"]) + 777 + idx * 131)
             g.edge(landscape, gap_sampler, "Surface")
-            gap_xform, _ = g.node("PCGTransformPointsSettings", 2, r + 1,
+            gap_xform, _ = g.node("PCGTransformPointsSettings", 2, r + 1 + idx,
                                   rotation_min=unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0),
                                   rotation_max=unreal.Rotator(roll=0.0, pitch=0.0, yaw=360.0),
-                                  scale_min=unreal.Vector(0.65, 0.65, 1.0),
-                                  scale_max=unreal.Vector(1.55, 1.55, 1.0),
+                                  scale_min=unreal.Vector(float(s_lo), float(s_lo), 1.0),
+                                  scale_max=unreal.Vector(float(s_hi), float(s_hi), 1.0),
                                   uniform_scale=False)
             g.edge(gap_sampler, gap_xform, "In")
             diffs.append(gap_xform)
@@ -366,25 +373,29 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         slope, _ = g.node("PCGDensityFilterSettings", 5, r, lower_bound=float(lo), upper_bound=float(hi))
         g.edge(n2d, slope, "In")
         (smin, smax), (zmin, zmax) = br["scale"], br["sink"]
+        tilt = float(br.get("tilt_deg", 0.0))
         xform, _ = g.node("PCGTransformPointsSettings", 6, r,
                           offset_min=unreal.Vector(0.0, 0.0, float(zmin)), offset_max=unreal.Vector(0.0, 0.0, float(zmax)),
-                          rotation_min=unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0),
-                          rotation_max=unreal.Rotator(roll=0.0, pitch=0.0, yaw=360.0),
+                          rotation_min=unreal.Rotator(roll=-tilt, pitch=-tilt, yaw=0.0),
+                          rotation_max=unreal.Rotator(roll=tilt, pitch=tilt, yaw=360.0),
                           absolute_rotation=bool(br["upright"]),
                           scale_min=_vec(unreal, smin), scale_max=_vec(unreal, smax),
                           uniform_scale=not br["proxy"])
         g.edge(slope, xform, "In")
-        prune, ps = g.node("PCGSelfPruningSettings", 7, r)
-        prune_type = _enum(unreal, "PCGSelfPruningType", "LARGE_TO_SMALL")
-        try:
-            params = ps.get_editor_property("parameters")
-            params.set_editor_property("pruning_type", prune_type)
-            params.set_editor_property("randomized_pruning", True)
-            ps.set_editor_property("parameters", params)
-        except Exception:
-            ps.set_editor_property("pruning_type", prune_type)
-            ps.set_editor_property("randomized_pruning", True)
-        g.edge(xform, prune, "In")
+        spawner_src = xform
+        if br.get("self_prune", True):
+            prune, ps = g.node("PCGSelfPruningSettings", 7, r)
+            prune_type = _enum(unreal, "PCGSelfPruningType", "LARGE_TO_SMALL")
+            try:
+                params = ps.get_editor_property("parameters")
+                params.set_editor_property("pruning_type", prune_type)
+                params.set_editor_property("randomized_pruning", True)
+                ps.set_editor_property("parameters", params)
+            except Exception:
+                ps.set_editor_property("pruning_type", prune_type)
+                ps.set_editor_property("randomized_pruning", True)
+            g.edge(xform, prune, "In")
+            spawner_src = prune
         spawner, sps = g.node("PCGStaticMeshSpawnerSettings", 8, r)
         selector = sps.get_editor_property("mesh_selector_parameters")
         entries = []
@@ -400,7 +411,7 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
             entry.set_editor_property("weight", int(weight))
             entries.append(entry)
         selector.set_editor_property("mesh_entries", entries)
-        g.edge(prune, spawner, "In")
+        g.edge(spawner_src, spawner, "In")
         spawned += 1
     return spawned
 

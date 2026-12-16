@@ -53,6 +53,7 @@ SOURCE_TAG = "AIBiome.Source"
 STAMP_TAG = "AIBiome.SourceStamp"
 MATERIAL_MODULE_FILE = "ue5_landscape_material.py"
 SCATTER_MODULE_FILE = "ue5_pcg_scatter.py"
+LIGHTING_MODULE_FILE = "ue5_lighting.py"
 
 
 class WirerError(RuntimeError):
@@ -284,7 +285,8 @@ def source_stamp(path: Path | str) -> str | None:
 
 def parse_args(argv: list[str]) -> dict[str, Any]:
     opts: dict[str, Any] = {"biome": None, "catalog": None, "manifest": None, "landscape": None,
-                            "force_reimport": False, "pcg": True, "density_scale": 1.0, "dry_run": False}
+                            "force_reimport": False, "pcg": True, "lighting": True,
+                            "density_scale": 1.0, "dry_run": False}
     it = iter(argv)
     for arg in it:
         if arg in ("--biome", "--catalog", "--manifest", "--landscape"):
@@ -295,6 +297,8 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
             opts["force_reimport"] = True
         elif arg == "--no-pcg":
             opts["pcg"] = False
+        elif arg == "--no-lighting":
+            opts["lighting"] = False
         elif arg == "--dry-run":
             opts["dry_run"] = True
     return opts
@@ -501,7 +505,7 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
 
 def run(biome: str | None = None, *, catalog: str | None = None, manifest: str | dict | None = None,
         landscape: str | None = None, force_reimport: bool = False, pcg: bool = True,
-        density_scale: float = 1.0) -> dict[str, Any]:
+        lighting: bool = True, density_scale: float = 1.0) -> dict[str, Any]:
     import unreal
 
     cat = load_catalog(catalog or default_catalog_path())
@@ -563,6 +567,22 @@ def run(biome: str | None = None, *, catalog: str | None = None, manifest: str |
         except WirerError as exc:
             report["pcg"] = {"skipped": str(exc)}
             _log(f"PCG skipped: {exc}")
+
+    # 5. Cinematic sunlight, height fog, and bounded exposure.
+    if lighting:
+        light_mod = _load_sibling(LIGHTING_MODULE_FILE, "aibiome_lighting_wirer")
+        slug = ue_name(plan["biome"]).lower()
+        try:
+            _, slug = find_landscape(unreal, landscape)
+        except WirerError:
+            pass
+        report["lighting"] = light_mod.apply_scene_lighting(
+            unreal,
+            light_mod.lighting_plan(biome_name=plan["biome"]),
+            tag=f"AIBiome:{slug}",
+            folder=f"AI_Biome/{slug}",
+            label_prefix=f"AI_Biome_{slug}",
+        )
     if report["stale"]:
         _log(f"{len(report['stale'])} imported assets differ from their NAS source; re-run with --force-reimport "
              f"to refresh them.")
@@ -580,7 +600,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any] | None:
             print(format_plan(plan))
             return plan
         return run(opts["biome"], catalog=opts["catalog"], manifest=opts["manifest"], landscape=opts["landscape"],
-                   force_reimport=opts["force_reimport"], pcg=opts["pcg"], density_scale=opts["density_scale"])
+                   force_reimport=opts["force_reimport"], pcg=opts["pcg"],
+                   lighting=opts["lighting"], density_scale=opts["density_scale"])
     except WirerError as exc:
         _log(f"ERROR: {exc}")
         return None

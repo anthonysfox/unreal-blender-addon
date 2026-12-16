@@ -42,7 +42,7 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-MATERIAL_BUILD_VERSION = "5"   # 5: DryRoughnessMin floor, matte DrySpecular -> MP_SPECULAR, dual-scale ORM roughness/AO
+MATERIAL_BUILD_VERSION = "6"   # 6: sharper macro blend, steeper RockStartNormalZ 0.74, stronger MoistureDarken
 VERSION_TAG = "AIBiome.MaterialVersion"
 CONTENT_ROOT = "/Game/AIBiome"
 DEFAULTS_FOLDER = f"{CONTENT_ROOT}/Defaults"
@@ -63,16 +63,16 @@ DEFAULT_LAYER_TILING = 0.0025          # 1 / 400 cm -> ~4 m world-space tiles
 DEFAULT_SHORELINE_WETNESS = 0.75
 UNTEXTURED_ROUGHNESS = {"Ground": 0.88, "Cliff": 0.78, "Path": 0.93, "Shoreline": 0.72}
 BLEND_SCALARS = (
-    ("RockStartNormalZ", 0.84),
-    ("RockSharpness", 7.0),
-    ("MacroTilingScale", 0.22),
-    ("MacroBlendStrength", 0.45),
+    ("RockStartNormalZ", 0.74),
+    ("RockSharpness", 10.0),
+    ("MacroTilingScale", 0.33),
+    ("MacroBlendStrength", 0.22),
     ("ShorelineWetness", DEFAULT_SHORELINE_WETNESS),
     ("WetDarkenFactor", 0.42),
     ("WetRoughness", 0.10),
-    ("MoistureDarken", 0.86),          # BaseColor multiplier in fully damp pockets
+    ("MoistureDarken", 0.78),          # BaseColor multiplier in fully damp pockets
     ("MoistureRoughnessMult", 0.85),   # roughness multiplier in fully damp pockets
-    ("TextureTintStrength", 0.35),     # hue-only tint strength on textured layers
+    ("TextureTintStrength", 0.18),     # hue-only tint strength on textured layers
     ("DisplacementStrength", 1.0),     # 0 = flat (0.5 everywhere), 1 = full blended ORM.B height
     ("DryRoughnessMin", 0.72),         # matte floor for dry soil/rock before shoreline wetness
     ("DrySpecular", 0.22),             # lower F0 on dry earth (~1.8%), lerping to 0.5 in wet shore
