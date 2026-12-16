@@ -1084,6 +1084,9 @@ class StudioUI:
         if result.get("skipped"):
             left_out = ", ".join(s.replace("Meshes", "").lower() for s in result["skipped"])
             counts += f" (left out {left_out}: not part of this biome)"
+        if result.get("unsuited"):
+            stand_ins = ", ".join(s.replace("Meshes", "").lower() for s in result["unsuited"])
+            counts += f" (nothing in this project suits it for {stand_ins}; search Fab for better ones)"
         if result.get("distant_trees"):
             counts += f". {result['distant_trees']:,} trees on the hills"
         self._report_scatter(result["slug"], f"Scatter rebuilt for {result['slug']}. Meshes used: {counts}.")

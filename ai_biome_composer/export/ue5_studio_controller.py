@@ -29,6 +29,13 @@ SCATTER_SETTLE_SECONDS = 3.0
 LIVING_TREES = {"CONIFER_TREE", "BROADLEAF_TREE"}
 BARE_GROUND = {"ARID_SCRUB_PEBBLES", "SNOW_ICE_SHARDS", "VOLCANIC_RUBBLE", "NONE"}
 NEW_BIOME_TINT = 0.65  # how far the project's ground textures are pulled toward a new recipe's colours
+MATCHED_BIOME_TINT = 0.25
+WOODLAND_SURFACES = {
+    "Ground": "/Game/BiomeLibrary/nature/woodland/Surfaces/ground_forest_dark_velvet_moss",
+    "Cliff": "/Game/Fab/Megascans/Surfaces/Mossy_Rock_Cliff_umelfhllw/High/umelfhllw_tier_1/Textures",
+    "Path": "/Game/Fab/Megascans/Surfaces/Forest_Floor_xdfddec/High/xdfddec_tier_1/Textures",
+    "Shoreline": "/Game/Fab/Megascans/Surfaces/Wet_Soil_Ground_shqnchva/High/shqnchva_tier_1/Textures",
+}
 SCATTER_RETRY_SECONDS = (2.0, 8.0, 20.0)
 SCATTER_GIVE_UP_SECONDS = 45.0
 API_KEY_ENV = "AI_BIOME_API_KEY"
@@ -51,6 +58,12 @@ def _load_sibling(file_name: str, mod_name: str) -> Any:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def has_leftovers(placed: list[str], slots: dict[str, dict[str, Any]]) -> bool:
+    """True while the level still shows meshes from the scatter before this one."""
+    wanted = {str(mesh).split(".", 1)[0] for slot in slots.values() for mesh, _weight in slot.get("entries", [])}
+    return any(str(mesh).split(".", 1)[0] not in wanted for mesh in placed)
 
 
 def slots_to_skip(spec: dict[str, Any] | None) -> list[str]:
@@ -165,7 +178,7 @@ def auto_classify_project_assets(
             h_m = float(bounds[f"{raw}.{stem}"][0])
 
         # 1. Trees (deferred for PivotPainter deduplication & height filtering)
-        if any(k in low for k in ("blackalder", "europeanbeech", "norwaymaple", "english_oak", "/trees/")):
+        if any(k in low for k in ("blackalder", "europeanbeech", "norwaymaple", "english_oak", "/trees/", "spruce", "conifer")):
             raw_trees.append(raw)
             continue
 
@@ -186,7 +199,7 @@ def auto_classify_project_assets(
             continue
 
         # 4. Boulders & Cliffs
-        if "boulder" in low or "rock_small" in low:
+        if "boulder" in low or re.search(r"rock_(small|medium|large)", low):
             slots["BoulderMeshes"].append(raw)
             continue
         if "cliff" in low:
@@ -199,8 +212,11 @@ def auto_classify_project_assets(
 
     # Prefer PivotPainter (_PP) over SimpleWind when both exist for the same tree species
     has_pp_species = {_tree_species_key(p) for p in raw_trees if "/pivotpainter/" in p.lower() or p.lower().endswith("_pp")}
+    stems = {p.rsplit("/", 1)[-1].lower() for p in raw_trees}
     for pkg in raw_trees:
         low = pkg.lower()
+        if f"{low.rsplit('/', 1)[-1]}_low" in stems:
+            continue  # the pack ships a lighter build of the same tree
         sp = _tree_species_key(pkg)
         is_pp = "/pivotpainter/" in low or low.endswith("_pp")
         if sp in has_pp_species and not is_pp and "/simplewind/" in low:
@@ -573,29 +589,12 @@ class StudioSession:
 
         classified = auto_classify_project_assets(mesh_paths, bounds_m=bounds_m)
 
-        def surf_textures(folder: str) -> dict[str, str]:
-            if not eal.does_directory_exist(folder):
-                return {}
-            return fab_wirer.classify_surface_textures(
-                [p.split(".")[0] for p in eal.list_assets(folder, recursive=True, include_folder=False)]
-            )
-
-        layers: dict[str, dict[str, Any]] = {}
-        candidates = (
-            ("Ground", "/Game/BiomeLibrary/nature/woodland/Surfaces/ground_forest_dark_velvet_moss", merged["ground_tiling"]),
-            ("Cliff", "/Game/Fab/Megascans/Surfaces/Mossy_Rock_Cliff_umelfhllw/High/umelfhllw_tier_1/Textures", merged["cliff_tiling"]),
-            ("Path", "/Game/Fab/Megascans/Surfaces/Forest_Floor_xdfddec/High/xdfddec_tier_1/Textures", merged["path_tiling"]),
-            ("Shoreline", "/Game/Fab/Megascans/Surfaces/Wet_Soil_Ground_shqnchva/High/shqnchva_tier_1/Textures", merged["shoreline_tiling"]),
-        )
-        for layer, folder, tiling in candidates:
-            tex = surf_textures(folder)
-            if tex:
-                layers[layer] = {"textures": tex, "tiling": float(tiling)}
-
-        recipe = self.read_recipe(slug)
-        skipped = slots_to_skip((recipe or {}).get("spec"))
+        spec = (self.read_recipe(slug) or {}).get("spec")
+        layers, _suits = self._surface_layers(spec, merged)
+        skipped = slots_to_skip(spec)
         for slot in skipped:
             classified.pop(slot, None)
+        classified, unsuited = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio").pick_meshes(classified, spec)
         plan = fab_wirer.build_fab_wire_plan(
             slug,
             layers=layers,
@@ -609,7 +608,44 @@ class StudioSession:
         self._rebind_scatter(slug)
         distant = self._plant_hills(slug)
         return {"slug": slug, "slot_counts": {k: len(v) for k, v in classified.items()}, "result": res,
-                "skipped": skipped, "distant_trees": distant}
+                "skipped": skipped, "unsuited": unsuited, "distant_trees": distant}
+
+    @staticmethod
+    def _surface_layers(spec: dict[str, Any] | None, tiling: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], bool]:
+        """Ground textures from this project that suit the recipe, per landscape layer."""
+        import unreal
+
+        fab_wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_fab_wirer_ctrl")
+        assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
+        registry = unreal.AssetRegistryHelpers.get_asset_registry()
+        flt = unreal.ARFilter(class_names=["Texture2D"], package_paths=["/Game"], recursive_paths=True)
+        folders: dict[str, list[str]] = {}
+        for data in registry.get_assets(flt):
+            package = str(data.package_name)
+            if "/surfaces/" in package.lower() and not package.startswith("/Game/AIBiome"):
+                folders.setdefault(package.rsplit("/", 1)[0], []).append(package)
+        surfaces = {f: fab_wirer.classify_surface_textures(paths) for f, paths in folders.items()}
+        chosen, suits = assets.pick_surfaces(surfaces, spec, WOODLAND_SURFACES)
+        return {layer: {"textures": surfaces[folder], "tiling": float(tiling[f"{layer.lower()}_tiling"])}
+                for layer, folder in chosen.items()}, suits
+
+    def _dress_ground(self, slug: str, spec: dict[str, Any]) -> bool:
+        """Give a newly generated biome the project's best matching ground. True when one really suits it."""
+        import unreal
+
+        fab_wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_fab_wirer_ctrl")
+        layers, suits = self._surface_layers(spec, default_studio_state(slug))
+        mi = unreal.load_asset(f"{CONTENT_ROOT}/{slug}/MI_{slug}_Landscape")
+        if layers:
+            fab_wirer.wire_surfaces(unreal, fab_wirer.build_fab_wire_plan(slug, layers=layers), mi)
+        # A texture that belongs here keeps its own colour; a stand-in is pulled toward the recipe's.
+        matches = suits and _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio").biome_climate(spec) != "temperate"
+        mel = unreal.MaterialEditingLibrary
+        mel.set_material_instance_scalar_parameter_value(
+            mi, "TextureTintStrength", MATCHED_BIOME_TINT if matches else NEW_BIOME_TINT)
+        mel.update_material_instance(mi)
+        unreal.EditorAssetLibrary.save_loaded_asset(mi, False)
+        return suits
 
     def rescatter(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
         """Rebuild the scatter at a new density with exactly the meshes it already uses."""
@@ -656,6 +692,11 @@ class StudioSession:
         hills = _load_sibling("ue5_surroundings.py", "aibiome_surroundings_studio")
         scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
         hills.match_ground(unreal, unreal.load_asset(hills_mi), self._biome_materials(slug)[0])
+        spec = (self.read_recipe(slug) or {}).get("spec")
+        if spec:
+            assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
+            own = assets.biome_climate(spec) != "temperate" and self._surface_layers(spec, default_studio_state(slug))[1]
+            hills.set_far_colors(unreal, unreal.load_asset(hills_mi), spec, hills.read_pack(path), bright=own)
         trees = scatter.read_scatter_slots(unreal, slug).get("TreeMeshes") or {}
         paths = [] if trees.get("proxy") else [mesh for mesh, _weight in trees.get("entries", [])]
         return hills.plant_trees(unreal, slug, hills.read_pack(path)["trees"], paths)
@@ -685,8 +726,12 @@ class StudioSession:
         for a in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
             if isinstance(a, unreal.PCGVolume) and f"{slug}_PCG_Scatter" in a.get_actor_label():
                 comp = a.get_editor_property("pcg_component")
-                count = sum(c.get_instance_count() for c in a.get_components_by_class(unreal.InstancedStaticMeshComponent))
-                return comp, bool(comp.get_editor_property("generated")), count
+                placed = [(c.static_mesh.get_path_name(), c.get_instance_count())
+                          for c in a.get_components_by_class(unreal.InstancedStaticMeshComponent)
+                          if c.static_mesh and c.get_instance_count()]
+                slots = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio").read_scatter_slots(unreal, slug)
+                current = not has_leftovers([mesh for mesh, _ in placed], slots)
+                return comp, bool(comp.get_editor_property("generated")) and current, sum(n for _, n in placed)
         return None, False, 0
 
     def watch_scatter(self, slug: str, on_done: Callable[[int | None], None]) -> None:
@@ -792,16 +837,13 @@ class StudioSession:
         report = importer.run(pack_dir, slug=slug, clear_slugs=replaced)
         self.slug = slug
         self._keep_hills(pack_dir, slug)
-        ground = unreal.load_asset(f"{CONTENT_ROOT}/{slug}/MI_{slug}_Landscape")
-        unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(
-            ground, "TextureTintStrength", NEW_BIOME_TINT)
-        unreal.MaterialEditingLibrary.update_material_instance(ground)
-        self._plant_hills(slug)
+        own_ground = self._dress_ground(slug, layout["biome_spec"])
         self._write_recipe(slug, {"spec": layout["biome_spec"], "resolution": resolution, "tier": tier, "history": []})
+        self._plant_hills(slug)
         if new_level:
             unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).save_current_level()
         return {"slug": slug, "name": layout["biome_name"], "replaced": replaced, "new_level": new_level,
-                "report": report}
+                "own_ground": own_ground, "report": report}
 
     @staticmethod
     def _create_level(slug: str) -> None:

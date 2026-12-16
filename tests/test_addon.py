@@ -4291,6 +4291,66 @@ class TestWaterAndSurroundings(unittest.TestCase):
         self.assertEqual((PKG_DIR / "export" / "water_waves_normal.png").read_bytes()[:4], b"\x89PNG")
 
 
+class TestBiomeAssetChoice(unittest.TestCase):
+    """Each biome picks meshes and ground that suit it from one shared project."""
+
+    assets = _load_module("aibiome_test_assets", PKG_DIR / "export" / "ue5_biome_assets.py")
+    SAND = "/Game/Fab/Megascans/Surfaces/Bright_Desert_Sand_sjzkfega/High/sjzkfega_tier_1/Textures"
+    ALDER = "/Game/BlackAlder/Geometry/PivotPainter/SM_BlackAlder_Forest_01_PP"
+    SPRUCE = "/Game/PN_interactiveSpruceForest/Meshes/full/low/spruce_full_01_low"
+    WINTER = "/Game/PN_interactiveSpruceForest/ExampleContent/Winter/Meshes/full/low/winter_spruce_full_01_low"
+    RED_ROCK = "/Game/Fab/Megascans/3D/Desert_Western_Rock_Medium_14_ulcuajx/High/ulcuajx_tier_1/StaticMeshes/ulcuajx_tier_1"
+    MOSSY = "/Game/BiomeLibrary/nature/woodland/rocks/boulder_angular_granite_moss/SM_Boulder"
+
+    @staticmethod
+    def _spec(preset):
+        from ai_biome_composer.core.schema import get_builtin_preset
+        return get_builtin_preset(preset).to_dict()
+
+    def _slots(self):
+        return {"TreeMeshes": [self.ALDER, self.SPRUCE, self.WINTER], "BoulderMeshes": [self.MOSSY, self.RED_ROCK],
+                "DebrisMeshes": [self.MOSSY]}
+
+    def test_climate_comes_from_the_name(self):
+        for path, climate in ((self.SAND, "desert"), (self.RED_ROCK, "desert"), (self.MOSSY, "temperate"),
+                              (self.SPRUCE, "temperate"), (self.WINTER, "snow"), ("/Game/Props/SM_Crate", None)):
+            self.assertEqual(self.assets.climate_of(path), climate, path)
+
+    def test_alpine_gets_spruce_and_mossy_rock(self):
+        picked, unsuited = self.assets.pick_meshes(self._slots(), self._spec("ALPINE_LAKE"))
+        self.assertEqual((picked["TreeMeshes"], picked["BoulderMeshes"], unsuited), ([self.SPRUCE], [self.MOSSY], []))
+
+    def test_desert_gets_red_rock_and_no_mossy_debris(self):
+        picked, unsuited = self.assets.pick_meshes(self._slots(), self._spec("DESERT_RUINS"))
+        self.assertEqual(picked["BoulderMeshes"], [self.RED_ROCK])
+        self.assertEqual(picked["DebrisMeshes"], [])
+        self.assertIn("DebrisMeshes", unsuited)
+
+    def test_a_biome_made_in_blender_keeps_its_old_look(self):
+        picked, _ = self.assets.pick_meshes(self._slots(), None)
+        self.assertEqual((picked["TreeMeshes"], picked["BoulderMeshes"]), ([self.ALDER], [self.MOSSY]))
+
+    def test_rocks_fall_back_when_nothing_suits(self):
+        picked, unsuited = self.assets.pick_meshes({"BoulderMeshes": [self.MOSSY]}, self._spec("VOLCANIC_CALDERA"))
+        self.assertEqual((picked["BoulderMeshes"], unsuited), ([self.MOSSY], ["BoulderMeshes"]))
+
+    def test_ground_per_biome(self):
+        tex = {"base_color": "b", "normal": "n"}
+        home = ue5_studio.WOODLAND_SURFACES
+        surfaces = {self.SAND: tex, **{folder: tex for folder in home.values()}}
+        self.assertEqual(self.assets.pick_surfaces(surfaces, self._spec("ALPINE_LAKE"), home), (home, True))
+        self.assertEqual(self.assets.pick_surfaces(surfaces, None, home), (home, True))
+        desert, suits = self.assets.pick_surfaces(surfaces, self._spec("DESERT_RUINS"), home)
+        self.assertEqual((set(desert.values()), len(desert), suits), ({self.SAND}, 4, True))
+        self.assertEqual(self.assets.pick_surfaces(surfaces, self._spec("VOLCANIC_CALDERA"), home), (home, False))
+
+    def test_classifier_knows_spruces_and_megascans_rocks(self):
+        high = "/Game/PN_interactiveSpruceForest/Meshes/full/high/spruce_full_01"
+        slots = ue5_studio.auto_classify_project_assets(
+            [self.SPRUCE, high, self.RED_ROCK], {p: (10.6, 5.0) for p in (self.SPRUCE, high)})
+        self.assertEqual((slots["TreeMeshes"], slots["BoulderMeshes"]), ([self.SPRUCE], [self.RED_ROCK]))
+
+
 class TestScatterWatch(unittest.TestCase):
     """The first scatter of a biome can lose its generate request, so the tab has to check."""
 
@@ -4319,6 +4379,11 @@ class TestScatterWatch(unittest.TestCase):
 
     def test_flat_ground_first_pass_is_not_reported(self):
         self.assertEqual(self._run(0, lambda t: 50198 if t < 1.5 else 24858), ([], [24858]))
+
+    def test_meshes_from_the_previous_scatter_are_leftovers(self):
+        slots = {"BoulderMeshes": {"entries": [("/Game/Red/Rock", 60)]}}
+        self.assertFalse(ue5_studio.has_leftovers(["/Game/Red/Rock.Rock"], slots))
+        self.assertTrue(ue5_studio.has_leftovers(["/Game/Red/Rock.Rock", "/Game/Moss/Pebble.Pebble"], slots))
 
     def test_gives_up_honestly(self):
         executed, done = self._run(99)

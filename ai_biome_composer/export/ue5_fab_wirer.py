@@ -115,25 +115,11 @@ def _load_sibling(file_name: str, mod_name: str) -> Any:
     return mod
 
 
-def apply_fab_scene(
-    unreal: Any,
-    plan: dict[str, Any],
-    *,
-    landscape_slug: str | None = None,
-    biome_spec: dict[str, Any] | None = None,
-    lighting: bool = True,
-) -> dict[str, Any]:
-    """Wire project/Fab surfaces, disable masked foliage Nanite, rebuild PCG scatter, and tune lighting."""
+def wire_surfaces(unreal: Any, plan: dict[str, Any], mi: Any) -> dict[str, Any]:
+    """Put the plan's surface textures on a landscape instance."""
     mat_mod = _load_sibling("ue5_landscape_material.py", "aibiome_mat_fab")
-    scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_fab")
-    wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_fab")
     eal = unreal.EditorAssetLibrary
-
     defaults = mat_mod.ensure_default_textures(unreal)
-    master, rebuilt = mat_mod.build_master_material(unreal, defaults)
-    landscape, slug = wirer.find_landscape(unreal, landscape_slug or plan["slug"])
-    mi = mat_mod.landscape_instance(unreal, landscape) or mat_mod.ensure_biome_instance(unreal, master, slug)
-
     wired_layers: dict[str, Any] = {}
     for layer, info in plan["layers"].items():
         for kind, tex_path in info["textures"].items():
@@ -153,6 +139,29 @@ def apply_fab_scene(
         )
         unreal.MaterialEditingLibrary.update_material_instance(mi)
         eal.save_loaded_asset(mi, False)
+    return wired_layers
+
+
+def apply_fab_scene(
+    unreal: Any,
+    plan: dict[str, Any],
+    *,
+    landscape_slug: str | None = None,
+    biome_spec: dict[str, Any] | None = None,
+    lighting: bool = True,
+) -> dict[str, Any]:
+    """Wire project/Fab surfaces, disable masked foliage Nanite, rebuild PCG scatter, and tune lighting."""
+    mat_mod = _load_sibling("ue5_landscape_material.py", "aibiome_mat_fab")
+    scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_fab")
+    wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_fab")
+    eal = unreal.EditorAssetLibrary
+
+    defaults = mat_mod.ensure_default_textures(unreal)
+    master, rebuilt = mat_mod.build_master_material(unreal, defaults)
+    landscape, slug = wirer.find_landscape(unreal, landscape_slug or plan["slug"])
+    mi = mat_mod.landscape_instance(unreal, landscape) or mat_mod.ensure_biome_instance(unreal, master, slug)
+
+    wired_layers = wire_surfaces(unreal, plan, mi)
 
     # Disable Nanite on alpha-masked Grass/Fern meshes to prevent masked overdraw from afar
     foliage_nanite_disabled: list[str] = []

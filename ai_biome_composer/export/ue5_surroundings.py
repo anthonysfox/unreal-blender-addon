@@ -162,8 +162,12 @@ def ensure_material(unreal: Any, mat_mod: Any, *, force: bool = False) -> Any:
     return mat
 
 
-def color_params(spec: dict[str, Any], top_z_cm: float, base_z_cm: float, wooded: bool) -> dict[str, Any]:
-    """Recipe colours for the far hills. Wooded land is darkened, since from afar you see canopy, not grass."""
+def color_params(spec: dict[str, Any], top_z_cm: float, base_z_cm: float, wooded: bool,
+                 bright: bool = False) -> dict[str, Any]:
+    """Recipe colours for the far hills. Wooded land is darkened, since from afar you see canopy, not grass.
+
+    ``bright`` is for tiles with ground of their own; stand-in forest soil is dark, so the hills follow it.
+    """
     material = spec.get("material") or {}
 
     def color(key: str, fallback: list[float], gain: float = 1.0) -> tuple[float, ...]:
@@ -171,8 +175,8 @@ def color_params(spec: dict[str, Any], top_z_cm: float, base_z_cm: float, wooded
 
     ratio = float(material.get("peak_height_ratio") or 0.7)
     return {
-        "Lowland": color("lowland_color", [0.12, 0.16, 0.08], 0.30 if wooded else 0.45),
-        "Midland": color("midland_color", [0.18, 0.18, 0.12], 0.42 if wooded else 0.5),
+        "Lowland": color("lowland_color", [0.12, 0.16, 0.08], 0.30 if wooded else 0.9 if bright else 0.45),
+        "Midland": color("midland_color", [0.18, 0.18, 0.12], 0.42 if wooded else 0.9 if bright else 0.5),
         "Rock": color("cliff_color", [0.2, 0.2, 0.2], 0.8),
         "Peak": color("peak_color", [0.5, 0.5, 0.5], 0.8),
         "PeakStart": base_z_cm + (top_z_cm - base_z_cm) * ratio,
@@ -191,15 +195,21 @@ def ensure_instance(unreal: Any, mat_mod: Any, slug: str, landscape_mi: Any, spe
         mi = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
             name, folder, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())
     mel.set_material_instance_parent(mi, master)
+    set_far_colors(unreal, mi, spec, pack)
+    match_ground(unreal, mi, landscape_mi)
+    return mi
+
+
+def set_far_colors(unreal: Any, mi: Any, spec: dict[str, Any], pack: dict[str, Any], *, bright: bool = False) -> None:
+    mel = unreal.MaterialEditingLibrary
     heights = pack["positions"][2::3]
-    params = color_params(spec, max(heights), min(heights), bool(pack["trees"]))
-    for key, value in params.items():
+    for key, value in color_params(spec, max(heights), min(heights), bool(pack["trees"]), bright).items():
         if isinstance(value, tuple):
             mel.set_material_instance_vector_parameter_value(mi, key, unreal.LinearColor(*value, 1.0))
         else:
             mel.set_material_instance_scalar_parameter_value(mi, key, value)
-    match_ground(unreal, mi, landscape_mi)
-    return mi
+    mel.update_material_instance(mi)
+    unreal.EditorAssetLibrary.save_loaded_asset(mi, False)
 
 
 def match_ground(unreal: Any, mi: Any, landscape_mi: Any) -> None:
