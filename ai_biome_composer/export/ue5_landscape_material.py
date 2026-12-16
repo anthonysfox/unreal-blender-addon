@@ -48,6 +48,8 @@ CONTENT_ROOT = "/Game/AIBiome"
 DEFAULTS_FOLDER = f"{CONTENT_ROOT}/Defaults"
 MASTER_MATERIAL_NAME = "M_AIBiome_Landscape_Auto"
 ACTIVE_INSTANCE_NAME = "MI_AIBiome_Landscape_Active"
+GROUND_MATERIAL_NAME = "M_AIBiome_Ground"   # what biomes made in the Studio tab use; the one above stays as it is
+GROUND_BUILD_VERSION = "1"
 
 LAYERS = ("Ground", "Cliff", "Path", "Shoreline")
 LAYER_TEXTURE_SLOTS = ("BaseColor", "Normal", "ORM", "Height")
@@ -105,6 +107,26 @@ DEFAULT_TEXTURES = {
 DEFAULT_TEXTURE_SIZE = 8
 DEFAULT_RGB_TAG = "AIBiome.DefaultRGB"
 LAST_COMPILE_ERRORS: list[str] = []
+
+
+# Extra parameters of M_AIBiome_Ground. The land around the tile and the rocks on it read the same ones.
+GROUP_COVER, GROUP_WEATHER = "7. Plant Cover", "8. Weather"
+GROUND_EXTRAS: tuple[tuple[str, str, str, Any], ...] = (
+    ("CoverColor", "vector", GROUP_COVER, (0.05, 0.07, 0.025, 1.0)),  # what the plants on it look like from afar
+    ("CoverAmount", "scalar", GROUP_COVER, 0.0),
+    ("VariationStrength", "scalar", GROUP_COVER, 1.0),
+    ("Wetness", "scalar", GROUP_WEATHER, 0.0),
+    ("Snow", "scalar", GROUP_WEATHER, 0.0),
+    ("Dust", "scalar", GROUP_WEATHER, 0.0),
+    ("SnowFloor", "scalar", GROUP_WEATHER, -1000000.0),  # no snow below this height: the water line
+    ("DustColor", "vector", GROUP_WEATHER, (0.36, 0.27, 0.17, 1.0)),
+)
+WEATHER_PARAMS = ("Wetness", "Snow", "Dust")
+# Everything the ground next to a surface depends on: copied to the surroundings and the rocks so they match it.
+SHARED_TEXTURES = ("Ground_BaseColor", "Ground_Normal", "Ground_ORM")
+SHARED_SCALARS = ("Ground_Tiling", "MacroBlendStrength", "Ground_RoughnessMult", "TextureTintStrength", "DryRoughnessMin", "CoverAmount",
+                  "VariationStrength", "SnowFloor", *WEATHER_PARAMS)
+SHARED_VECTORS = ("Ground_Tint", "CoverColor", "DustColor")
 
 
 def layer_group(layer: str) -> str:
@@ -399,6 +421,8 @@ class _Graph:
         self.defaults = defaults
         self.rows: dict[int, int] = {}
         self.params = {p["name"]: p for p in landscape_material_parameters()}
+        self.params.update({name: {"name": name, "kind": kind, "group": group, "default": default, "priority": i, "slot": None}
+                            for i, (name, kind, group, default) in enumerate(GROUND_EXTRAS)})
         self.cache: dict[Any, Any] = {}
 
     def node(self, cls: str, col: int, **props: Any) -> Any:
@@ -484,6 +508,33 @@ class _Graph:
         )
         self.link(uv, expr, "UVs", col - 1)
         return expr
+
+    # -- texturing that does not repeat --
+
+    def cut(self, xyz, scale: float):
+        """Offsets for two copies of a texture and the share of the second one, from slow noise.
+
+        Each copy jumps to a new offset only where the other one fully covers it, so no seam ever shows.
+        """
+        key = ("cut", scale)
+        if key not in self.cache:
+            level = self.mul(self.noise(xyz, scale, 2, 1), 9.0, 2)
+            even = self.mul(self.op("MaterialExpressionFloor", 4, {"Input": self.add(self.mul(level, 0.5, 2), 0.5, 3)}), 2.0, 5)
+            odd = self.add(self.mul(self.op("MaterialExpressionFloor", 4, {"Input": self.mul(level, 0.5, 3)}), 2.0, 5), 1.0, 6)
+            far = self.op("MaterialExpressionAbs", 8, {"Input": self.sub(level, odd, 7)})
+            share = self.sat(self.add(self.mul(self.sub(0.5, far, 9), 1.8, 10), 0.5, 11), 12)
+            step = (self.node("MaterialExpressionConstant2Vector", 1, r=0.371, g=0.613), "")
+            self.cache[key] = (self.mul(even, step, 6), self.mul(odd, step, 7), share)
+        return self.cache[key]
+
+    def free(self, make, uv, cut, channel: str, col: int):
+        """A texture sampled twice with ``cut`` offsets. ``make(uv, col)`` returns the sample node."""
+        one, two, share = cut
+        return self.lerp((make(self.add(uv, one, col - 1), col), channel), (make(self.add(uv, two, col - 1), col), channel),
+                         share, col + 1)
+
+    def free_tex(self, name: str, uv, cut, channel: str, col: int):
+        return self.free(lambda at, c: self.texture(name, at, c), uv, cut, channel, col)
 
     def switch(self, true_pin, false_pin, col: int, name: str = USE_TEXTURES_PARAM):
         p = self.params[name]
@@ -595,6 +646,172 @@ def _build_graph(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
     return unreal.MaterialEditingLibrary.get_num_material_expressions(material)
 
 
+def ground_fields(g: _Graph, world: Any) -> dict[str, Any]:
+    """Noise, slope and distance that the ground shaders share. Same numbers everywhere, so neighbours agree."""
+    xyz = (world, "XYZ")
+    depth = (g.node("MaterialExpressionPixelDepth", 0), "")
+    return {"xy": (world, "XY"), "xyz": xyz, "up": g.mask((g.node("MaterialExpressionVertexNormalWS", 0), ""), "b", 1),
+            "broad": g.noise(xyz, 0.00022, 3, 1), "patch": g.noise(xyz, 0.0011, 3, 1), "fine": g.noise(xyz, 0.006, 3, 1),
+            "off": g.sat(g.div(depth, 7000.0, 1), 2), "cut": g.cut(xyz, 0.0009), "cut_mid": g.cut(xyz, 0.00025)}
+
+
+def tone(g: _Graph, f: dict[str, Any], col: int) -> Any:
+    """Slow drifts of light, dark, warm and cool, so no two places look the same."""
+    light = g.mul(g.lerp(0.74, 1.24, f["broad"], 2), g.mul(g.lerp(0.84, 1.15, f["patch"], 2), g.lerp(0.92, 1.08, f["fine"], 2), 3), 4)
+    warm = g.lerp(g.const3((1.07, 1.0, 0.90), 1), g.const3((0.94, 1.0, 1.06), 1), f["patch"], 2)
+    return g.lerp(1.0, g.mul(light, warm, 5), g.param("VariationStrength"), col)
+
+
+def tinted(g: _Graph, layer: str) -> Any:
+    tint = g.param(f"{layer}_Tint")
+    hue = g.div(tint, g.max(g.dot(tint, g.const3(LUMA, 1), 5), 0.02, 6), 7)
+    return g.lerp(1.0, hue, g.param("TextureTintStrength"), 8)
+
+
+def flat_layer(g: _Graph, f: dict[str, Any], layer: str, *, mid: bool, height: bool = True) -> dict[str, Any]:
+    """One surface laid over the land from above, without visible repeats."""
+    uv = g.mul(f["xy"], g.param(f"{layer}_Tiling"), 2)
+    out = {"bc": g.free_tex(f"{layer}_BaseColor", uv, f["cut"], "RGB", 4), "n": g.free_tex(f"{layer}_Normal", uv, f["cut"], "RGB", 4)}
+    if mid:  # a larger copy takes over with distance and in patches
+        wide = g.mul(uv, 0.23, 3)
+        share = g.sat(g.add(g.mul(f["off"], 0.5, 3), g.mul(f["patch"], g.param("MacroBlendStrength"), 3), 4), 5)
+        for key, slot in (("bc", "BaseColor"), ("n", "Normal")):
+            out[key] = g.lerp(out[key], g.free_tex(f"{layer}_{slot}", wide, f["cut_mid"], "RGB", 4), share, 6)
+    orm = f"{layer}_ORM"
+    out["r"], out["ao"] = g.free_tex(orm, uv, f["cut"], "G", 4), g.free_tex(orm, uv, f["cut"], "R", 4)
+    if height:
+        out["h"] = g.switch(g.free_tex(orm, uv, f["cut"], "B", 4), g.free_tex(f"{layer}_Height", uv, f["cut"], "R", 4), 6,
+                            name=f"{layer}_{HEIGHT_SWITCH_SUFFIX}")
+    out["bc"] = g.mul(out["bc"], tinted(g, layer), 9)
+    out["r"] = g.mul(out["r"], g.param(f"{layer}_RoughnessMult"), 7)
+    return out
+
+
+def side_layer(g: _Graph, f: dict[str, Any], layer: str) -> dict[str, Any]:
+    """A steep surface textured from the side: laid from above it would smear down the slope."""
+    facing = (g.node("MaterialExpressionVertexNormalWS", 0), "")
+    ax, ay = (g.op("MaterialExpressionAbs", 2, {"Input": g.mask(facing, c, 1)}) for c in "rg")
+    turn = g.sat(g.add(g.mul(g.sub(ax, ay, 3), 4.0, 4), 0.5, 5), 6)
+    tiling, z = g.param(f"{layer}_Tiling"), g.mask(f["xyz"], "b", 1)
+
+    def both(slot: str, channel: str) -> Any:
+        sides = [g.free_tex(f"{layer}_{slot}", g.mul(g.op("MaterialExpressionAppendVector", 2, {
+            "A": g.mask(f["xyz"], axis, 1), "B": z}), tiling, 3), f["cut"], channel, 4) for axis in "rg"]
+        return g.lerp(sides[0], sides[1], turn, 7)
+
+    return {"bc": g.mul(both("BaseColor", "RGB"), tinted(g, layer), 9), "n": both("Normal", "RGB"),
+            "r": g.mul(both("ORM", "G"), g.param(f"{layer}_RoughnessMult"), 8), "ao": both("ORM", "R"),
+            "h": g.switch(both("ORM", "B"), both("Height", "R"), 8, name=f"{layer}_{HEIGHT_SWITCH_SUFFIX}")}
+
+
+def covered(g: _Graph, f: dict[str, Any], color: Any, col: int) -> Any:
+    """Tint the ground like the plants on it, more with distance, so nothing changes where they stop being drawn."""
+    level = g.sat(g.mul(g.sub(f["up"], 0.76, 2), 6.0, 3), 4)
+    share = g.mul(g.mul(level, g.param("CoverAmount"), 5), g.mul(g.lerp(0.45, 1.0, f["off"], 3), g.lerp(0.55, 1.0, f["patch"], 2), 4), 6)
+    plants = g.mul(g.param("CoverColor"), g.mul(g.lerp(0.55, 1.45, f["fine"], 2), g.lerp(0.75, 1.25, f["broad"], 2), 3), 4)
+    return g.lerp(color, plants, share, col)
+
+
+def weathered(g: _Graph, f: dict[str, Any], s: dict[str, Any], col: int, *, puddles: bool = True) -> dict[str, Any]:
+    """Rain darkens and glosses, puddles fill level ground, snow settles on what faces up, dust dulls. ``s``: bc, n, r, spec."""
+    wet, snow, dust, up = g.param("Wetness"), g.param("Snow"), g.param("Dust"), f["up"]
+    flat = g.const3((0.0, 0.0, 1.0), 2)
+    out = dict(s)
+    haze = g.mul(g.mul(dust, 0.75, 1), g.mul(g.sat(g.mul(g.sub(up, 0.35, 2), 1.8, 3), 4), g.lerp(0.5, 1.0, f["patch"], 2), 5), 6)
+    out["bc"] = g.lerp(out["bc"], g.mul(g.param("DustColor"), g.lerp(0.8, 1.15, f["fine"], 2), 3), haze, col)
+    out["r"] = g.lerp(out["r"], 0.95, haze, col)
+    out["bc"] = g.mul(out["bc"], g.lerp(1.0, 0.52, wet, 2), col + 1)
+    out["r"] = g.lerp(out["r"], g.mul(out["r"], 0.45, col), wet, col + 1)
+    if puddles:
+        low = g.add(g.mul(f["patch"], 0.65, 2), g.mul(f["broad"], 0.35, 2), 3)
+        pool = g.mul(g.sat(g.mul(g.sub(low, g.lerp(0.95, 0.56, wet, 2), 4), 14.0, 5), 6), g.sat(g.mul(g.sub(up, 0.965, 2), 60.0, 3), 4), 7)
+        pool = g.mul(pool, g.sat(g.mul(wet, 5.0, 2), 3), 8)
+        out["bc"] = g.lerp(out["bc"], g.mul(out["bc"], 0.45, col + 1), pool, col + 2)
+        out["r"], out["n"] = g.lerp(out["r"], 0.06, pool, col + 2), g.lerp(out["n"], flat, pool, col + 2)
+    # Snow starts in patches on level ground, then joins up and climbs steeper faces.
+    grip = g.sat(g.mul(g.sub(up, g.lerp(0.86, 0.52, snow, 2), 3), 7.0, 4), 5)
+    patches = g.add(g.mul(f["patch"], 0.6, 2), g.mul(f["fine"], 0.4, 2), 3)
+    white = g.mul(g.sat(g.mul(g.sub(patches, g.lerp(0.95, -0.15, snow, 2), 4), 6.0, 5), 6), grip, 7)
+    dry = g.sat(g.div(g.sub(g.mask(f["xyz"], "b", 1), g.param("SnowFloor"), 2), 25.0, 3), 4)
+    white = g.mul(white, g.mul(g.sat(g.mul(snow, 8.0, 2), 3), dry, 5), 8)
+    out["bc"] = g.lerp(out["bc"], g.mul(g.const3((0.78, 0.82, 0.88), 1), g.lerp(0.93, 1.05, f["fine"], 2), 3), white, col + 3)
+    out["r"], out["n"] = g.lerp(out["r"], 0.72, white, col + 3), g.lerp(out["n"], flat, g.mul(white, 0.75, 9), col + 3)
+    return out
+
+
+def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
+    """The material of generated landscapes: the same layers, masks and parameters as the master, better shaded."""
+    g = _Graph(unreal, material, defaults)
+    world = g.node("MaterialExpressionWorldPosition", 0)
+    f = ground_fields(g, world)
+    breakup = g.add(g.mul(g.sub(f["fine"], 0.5, 2), 0.14, 3), g.mul(g.sub(f["patch"], 0.5, 2), 0.16, 3), 4)
+    slope_t = g.sat(g.mul(g.sub(g.param("RockStartNormalZ"), g.add(f["up"], breakup, 5), 6), g.param("RockSharpness"), 7), 8)
+    origin = g.mask(g.param("LandscapeOriginXY"), "rg", 1)
+    extent = g.max(g.mask(g.param("LandscapeExtentXY"), "rg", 1), 1.0, 2)
+    uv = g.sat(g.div(g.sub(f["xy"], origin, 2), extent, 3), 4)
+    m_path, m_shore, m_moist = ((g.texture(n, uv, 5, clamp=True), "R") for n in ("Mask_Path", "Mask_Shoreline", "Mask_Moisture"))
+
+    flat_normal, variation = g.const3((0.0, 0.0, 1.0), 9), tone(g, f, 6)
+    layers: dict[str, dict[str, Any]] = {}
+    for layer in LAYERS:
+        tex = side_layer(g, f, layer) if layer == "Cliff" else flat_layer(g, f, layer, mid=layer == "Ground")
+        plain = {"bc": g.param(f"{layer}_Tint"), "n": flat_normal, "ao": 1.0, "h": NEUTRAL_HEIGHT,
+                 "r": g.mul(UNTEXTURED_ROUGHNESS[layer], g.param(f"{layer}_RoughnessMult"), 5)}
+        layers[layer] = {k: g.switch(g.switch(tex[k], plain[k], 10, name=f"{layer}_{LAYER_TEXTURED_SUFFIX}"), plain[k], 11)
+                         for k in plain}
+    layers["Ground"]["bc"] = covered(g, f, g.mul(layers["Ground"]["bc"], variation, 12), 13)
+    for layer in ("Cliff", "Path"):
+        layers[layer]["bc"] = g.mul(layers[layer]["bc"], variation, 12)
+
+    mix = {}
+    for key in ("bc", "n", "r", "ao", "h"):
+        v = g.lerp(layers["Ground"][key], layers["Cliff"][key], slope_t, 14)
+        mix[key] = g.lerp(g.lerp(v, layers["Path"][key], m_path, 15), layers["Shoreline"][key], m_shore, 16)
+    wet = g.mul(m_shore, g.param("ShorelineWetness"), 12)
+    damp = g.mul(g.lerp(1.0, g.param("WetDarkenFactor"), wet, 13), g.lerp(1.0, g.param("MoistureDarken"), m_moist, 13), 14)
+    rough = g.max(g.mul(mix["r"], g.lerp(1.0, g.param("MoistureRoughnessMult"), m_moist, 13), 17), g.param("DryRoughnessMin"), 18)
+    s = weathered(g, f, {"bc": g.mul(mix["bc"], damp, 17), "n": mix["n"], "r": g.lerp(rough, g.param("WetRoughness"), wet, 19)}, 20)
+    g.output(s["bc"], "MP_BASE_COLOR")
+    g.output(s["n"], "MP_NORMAL")
+    g.output(g.clamp(s["r"], *ROUGHNESS_CLAMP, 24), "MP_ROUGHNESS")
+    g.output(g.pin(0.5, 24), "MP_SPECULAR")
+    g.output(mix["ao"], "MP_AMBIENT_OCCLUSION")
+    g.output(g.lerp(NEUTRAL_HEIGHT, mix["h"], g.param("DisplacementStrength"), 17), "MP_DISPLACEMENT")
+    return unreal.MaterialEditingLibrary.get_num_material_expressions(material)
+
+
+def ensure_ground_material(unreal: Any, defaults: dict[str, Any] | None = None, force: bool = False) -> Any:
+    """Create or update the landscape material of generated biomes."""
+    eal, mel = unreal.EditorAssetLibrary, unreal.MaterialEditingLibrary
+    mat, created = _get_or_create(unreal, GROUND_MATERIAL_NAME, unreal.Material, unreal.MaterialFactoryNew())
+    if not created and not force and eal.get_metadata_tag(mat, VERSION_TAG) == GROUND_BUILD_VERSION:
+        return mat
+    mel.delete_all_material_expressions(mat)
+    configure_tessellation(unreal, mat)
+    count = _build_ground(unreal, mat, defaults or ensure_default_textures(unreal))
+    errors = compile_errors(unreal, mat)
+    LAST_COMPILE_ERRORS[:] = errors
+    eal.set_metadata_tag(mat, VERSION_TAG, GROUND_BUILD_VERSION)
+    eal.save_loaded_asset(mat, False)
+    _log(f"Built {GROUND_MATERIAL_NAME} v{GROUND_BUILD_VERSION} ({count} expressions, {len(errors)} compile errors).")
+    for err in errors:
+        _log(f"  material error: {err}")
+    return mat
+
+
+def copy_ground(unreal: Any, source: Any, target: Any) -> None:
+    """Give another material instance everything the ground next to it is shaded with."""
+    mel = unreal.MaterialEditingLibrary
+    for name in SHARED_TEXTURES:
+        tex = mel.get_material_instance_texture_parameter_value(source, name)
+        if tex is not None:
+            mel.set_material_instance_texture_parameter_value(target, name, tex)
+    for name in SHARED_SCALARS:
+        mel.set_material_instance_scalar_parameter_value(target, name, mel.get_material_instance_scalar_parameter_value(source, name))
+    for name in SHARED_VECTORS:
+        mel.set_material_instance_vector_parameter_value(target, name, mel.get_material_instance_vector_parameter_value(source, name))
+
+
 def _get_or_create(unreal: Any, name: str, cls: Any, factory: Any) -> tuple[Any, bool]:
     path = f"{CONTENT_ROOT}/{name}"
     if unreal.EditorAssetLibrary.does_asset_exist(path):
@@ -675,7 +892,9 @@ def ensure_biome_instance(unreal: Any, master: Any, slug: str) -> Any:
     """This biome's own landscape instance, so biomes in other levels keep their look.
 
     A new one starts as a copy of the shared instance, which carries the surfaces already wired in this project.
+    It always uses the ground material; ``master`` is what the shared instance keeps using.
     """
+    master = ensure_ground_material(unreal)
     eal = unreal.EditorAssetLibrary
     path = biome_instance_path(slug)
     if eal.does_asset_exist(path):

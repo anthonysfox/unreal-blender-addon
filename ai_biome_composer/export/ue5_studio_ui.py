@@ -789,8 +789,8 @@ class StudioUI:
         self._fill_combo("cmb_place", PLACES, NEW_LEVEL)
         self._fill_combo("cmb_fab_mode", [label for label, _ in FAB_MODES], FAB_MODES[0][0])
         has_env_key = bool(os.environ.get(API_KEY_ENV, "").strip())
-        self._set_text("txt_api_note", f"Using {API_KEY_ENV} unless you type a key here. Keys are never saved."
-                       if has_env_key else f"Needed for prompts only. {API_KEY_ENV} is not set. Keys are never saved.")
+        self._set_text("txt_api_note", f"Using {API_KEY_ENV} unless you type a key here. The key is remembered until Unreal closes and never saved."
+                       if has_env_key else f"Needed for prompts only. {API_KEY_ENV} is not set. The key is remembered until Unreal closes and never saved.")
 
         for name, method in BUTTON_HANDLERS.items():
             self._connect(find(name), "on_clicked", getattr(self, method))
@@ -821,6 +821,7 @@ class StudioUI:
         self._render_results()
         self._render_choice()
         self._restore_form()
+        self.widget("txt_api_key").set_text(getattr(_runtime(), "api_key", ""))
         self.scan = None
         self.recipe = None
         self._refresh_buttons()
@@ -841,7 +842,7 @@ class StudioUI:
     # -- generate --
 
     def _remember_form(self) -> None:
-        """Opening a level recreates the tab, so keep what was filled in (never the API key)."""
+        """Opening a level recreates the tab, so keep what was filled in. ``_api_key`` handles the key."""
         self.form = {name: str(self.widget(name).get_text()) for name in ("txt_prompt", "txt_change")}
         self.form.update({name: str(self.widget(name).get_selected_option())
                           for name in ("cmb_preset", "cmb_resolution", "cmb_tier", "cmb_place")})
@@ -854,7 +855,10 @@ class StudioUI:
                 self.widget(name).set_text(value)
 
     def _api_key(self) -> str:
-        return str(self.widget("txt_api_key").get_text()).strip() or os.environ.get(API_KEY_ENV, "").strip()
+        """The key in the box. It is remembered until Unreal closes, because opening a level empties the box."""
+        typed = str(self.widget("txt_api_key").get_text()).strip()
+        _runtime().api_key = typed
+        return typed or os.environ.get(API_KEY_ENV, "").strip()
 
     def _confirmed(self, action: str) -> bool:
         """True on the second press of the same action within CONFIRM_SECONDS."""
@@ -943,7 +947,20 @@ class StudioUI:
             result = self.session.import_new(pack_dir, new_level=new_level, resolution=resolution, tier=tier)
             self._scan(result["slug"])
             where = f"in a new level, {result['slug']}" if new_level else "in this level"
-            self.say(f"{result['name']} is ready {where}. On the Fab Assets tab, scatter what the project has or find what is missing.")
+            self.say(f"{result['name']} is ready {where}. Now planting it with what this project has. The editor will pause again.")
+        except Exception:
+            self._set_generating(False)
+            raise
+        self._later(lambda: self._plant_new(f"{result['name']} is ready {where}.", result["slug"], new_level))
+
+    def _plant_new(self, message: str, slug: str, new_level: bool) -> None:
+        """Dress a fresh landscape with the project's trees, plants and rocks, then save a level made for it."""
+        try:
+            result = self.session.auto_discover_and_scatter({**(self._current_state() or {}), "slug": slug, "density_scale": 1.0})
+            missing = ", ".join(s.replace("Meshes", "").lower() for s in result.get("unsuited") or [])
+            if missing:
+                message += f" Nothing in this project suits it for {missing}; Find Missing Assets can look for it."
+            self._report_scatter(slug, message, save=new_level)
         finally:
             self._set_generating(False)
 
@@ -1429,11 +1446,13 @@ class StudioUI:
             counts += f". {result['distant_trees']:,} trees on the hills"
         self._report_scatter(result["slug"], f"Scatter rebuilt for {result['slug']}. Meshes used: {counts}.")
 
-    def _report_scatter(self, slug: str, message: str) -> None:
+    def _report_scatter(self, slug: str, message: str, save: bool = False) -> None:
         """Say what was done now, and the instance count once PCG has actually placed them."""
         self.say(f"{message} Placing them...")
 
         def _done(count: int | None) -> None:
+            if save and slug in self.session.level_biomes():
+                self.session.save_level()
             if count is None:
                 self.say(f"{message} Nothing was placed: select the {slug} PCG volume and press Generate in Details.")
             else:

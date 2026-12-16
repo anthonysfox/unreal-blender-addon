@@ -73,6 +73,7 @@ def build_fab_wire_plan(
     density_scale: float = 1.0,
     disable_foliage_nanite: bool = True,
     tree_proxy: bool = True,
+    slot_options: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Pure plan dict describing UE Content Browser surfaces and PCG scatter slots."""
     clean_layers: dict[str, dict[str, Any]] = {}
@@ -100,6 +101,7 @@ def build_fab_wire_plan(
         "density_scale": max(0.0, float(density_scale)),
         "disable_foliage_nanite": bool(disable_foliage_nanite),
         "tree_proxy": bool(tree_proxy),
+        "slot_options": {slot: dict(options) for slot, options in (slot_options or {}).items()},
     }
 
 
@@ -159,7 +161,9 @@ def apply_fab_scene(
     defaults = mat_mod.ensure_default_textures(unreal)
     master, rebuilt = mat_mod.build_master_material(unreal, defaults)
     landscape, slug = wirer.find_landscape(unreal, landscape_slug or plan["slug"])
-    mi = mat_mod.landscape_instance(unreal, landscape) or mat_mod.ensure_biome_instance(unreal, master, slug)
+    mi = mat_mod.landscape_instance(unreal, landscape)
+    if mi is None or mi.get_path_name().split(".", 1)[0] == mat_mod.biome_instance_path(slug):
+        mi = mat_mod.ensure_biome_instance(unreal, master, slug)  # also moves older biomes to the current material
 
     wired_layers = wire_surfaces(unreal, plan, mi)
 
@@ -186,7 +190,7 @@ def apply_fab_scene(
     pcg_res = wirer.wire_scatter(
         unreal, scatter, mat_mod, slots_payload, tree_meshes,
         landscape_slug or plan["slug"], plan["density_scale"], fern_meshes=fern_meshes,
-        tree_proxy=plan.get("tree_proxy", True),
+        tree_proxy=plan.get("tree_proxy", True), slot_options=plan.get("slot_options"),
     )
 
     light_res = None

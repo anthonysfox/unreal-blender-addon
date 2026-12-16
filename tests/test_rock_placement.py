@@ -109,7 +109,7 @@ class TestRockPlacement(unittest.TestCase):
         self.assertLess(self.worst(land, shape, spots), 0.0)
 
     def test_graph_record_round_trips(self):
-        slots = {"BoulderMeshes": {"entries": [("/G/Rock", 5)], "proxy": False}}
+        slots = {"BoulderMeshes": {"entries": [("/G/Rock", 5)], "proxy": False, "density": 1.0, "looks": {}}}
         plan = sc.scatter_plan("x", slots, water_z_cm=None, path_mask=None, projection=None, z_range_cm=(0, 1), density_scale=0.5)
         self.assertEqual(sc.slots_from_record(sc.slots_record(plan)), (slots, 0.5))
         self.assertIsNone(sc.slots_from_record(""))

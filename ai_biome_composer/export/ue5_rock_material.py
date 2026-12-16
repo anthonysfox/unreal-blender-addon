@@ -14,7 +14,7 @@ from typing import Any
 
 CONTENT_ROOT = "/Game/AIBiome"
 MATERIAL_NAME = "M_AIBiome_GroundedRock"
-GRAPH_VERSION = "3"
+GRAPH_VERSION = "4"
 VERSION_TAG = "AIBiomeRockGraph"
 # Texture parameters of the Megascans/Fab materials -> ours.
 ROCK_TEXTURES = {"BaseColorTexture": "Rock_BaseColor", "NormalTexture": "Rock_Normal",
@@ -98,26 +98,26 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any, height_tex: Any) -> None:
                  scalar("Dust", 0.2), 7)
     cover = g.max(base, dust, 13)
 
-    tiling, tint = g.param("Ground_Tiling"), g.param("Ground_Tint")
-    ground_uv = g.mul(xy, tiling, 2)
-    ground_tex, ground_orm = g.texture("Ground_BaseColor", ground_uv, 4), g.texture("Ground_ORM", ground_uv, 4)
-    hue = g.div(tint, g.max(g.dot(tint, g.const3(mat_mod.LUMA, 1), 5), 0.02, 6), 7)
-    ground = g.mul((ground_tex, "RGB"), g.lerp(1.0, hue, g.param("TextureTintStrength"), 8), 9)
+    f = mat_mod.ground_fields(g, world)
+    layer = mat_mod.flat_layer(g, f, "Ground", mid=True, height=False)
+    ground = mat_mod.covered(g, {**f, "up": g.pin(1.0, 1)}, g.mul(layer["bc"], mat_mod.tone(g, f, 6), 10), 11)
 
     # Pull the scan's overall colour toward the ground's, so tan rock does not glow on black ash. The smallest mips
     # are each texture's average colour.
     average = {"mip_value_mode": unreal.TextureMipValueMode.TMVM_MIP_LEVEL, "const_mip_value": 11}
-    ground_avg = g.mul((rock("Ground_BaseColor", "Ground_BaseColor", **average), "RGB"),
-                       g.lerp(1.0, hue, g.param("TextureTintStrength"), 8), 9)
+    ground_avg = g.mul((rock("Ground_BaseColor", "Ground_BaseColor", **average), "RGB"), mat_mod.tinted(g, "Ground"), 9)
     rock_avg = g.max((rock("Rock_BaseColor", "Ground_BaseColor", **average), "RGB"), 0.02, 9)
     shift = g.clamp(g.div(ground_avg, rock_avg, 10), 0.2, 1.5, 11)
     match = g.lerp(1.0, shift, scalar("GroundMatch", 0.5), 13)
 
     color, normal, orm = rock("Rock_BaseColor", "Ground_BaseColor"), rock("Rock_Normal", "Ground_Normal"), \
         rock("Rock_ORM", "Ground_ORM")
-    g.output(g.lerp(g.mul((color, "RGB"), match, 13), ground, cover, 14), "MP_BASE_COLOR")
-    g.output(g.lerp((normal, "RGB"), ground_normal, g.mul(cover, 0.92, 13), 14), "MP_NORMAL")
-    g.output(g.lerp((orm, "G"), g.max((ground_orm, "G"), 0.7, 5), cover, 14), "MP_ROUGHNESS")
+    s = mat_mod.weathered(g, f, {"bc": g.lerp(g.mul((color, "RGB"), match, 13), ground, cover, 14),
+                                 "n": g.lerp((normal, "RGB"), ground_normal, g.mul(cover, 0.92, 13), 14),
+                                 "r": g.lerp((orm, "G"), g.max(layer["r"], 0.7, 8), cover, 14)}, 15, puddles=False)
+    g.output(s["bc"], "MP_BASE_COLOR")
+    g.output(s["n"], "MP_NORMAL")
+    g.output(s["r"], "MP_ROUGHNESS")
     g.output(g.lerp((orm, "R"), 1.0, base, 14), "MP_AMBIENT_OCCLUSION")
     g.output(g.lerp(0.35, 0.18, cover, 14), "MP_SPECULAR")
 
@@ -183,15 +183,7 @@ def ground_rocks(unreal: Any, mat_mod: Any, slug: str, heights: Any, tall_cm: di
         mel.set_material_instance_parent(mi, master)
         for param, tex in {**maps, "GroundHeight": height_tex}.items():
             mel.set_material_instance_texture_parameter_value(mi, param, tex)
-        for param in ("Ground_BaseColor", "Ground_ORM"):
-            tex = mel.get_material_instance_texture_parameter_value(landscape_mi, param)
-            if tex is not None:
-                mel.set_material_instance_texture_parameter_value(mi, param, tex)
-        for param in ("Ground_Tiling", "TextureTintStrength"):
-            mel.set_material_instance_scalar_parameter_value(
-                mi, param, mel.get_material_instance_scalar_parameter_value(landscape_mi, param))
-        mel.set_material_instance_vector_parameter_value(
-            mi, "Ground_Tint", mel.get_material_instance_vector_parameter_value(landscape_mi, "Ground_Tint"))
+        mat_mod.copy_ground(unreal, landscape_mi, mi)
         # Texel centres sit on the terrain's vertices, so the image starts half a step before the first one.
         mel.set_material_instance_vector_parameter_value(mi, "HeightOrigin", unreal.LinearColor(
             heights.ox - heights.sx / 2.0, heights.oy - heights.sy / 2.0, 0.0, 0.0))

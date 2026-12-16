@@ -53,6 +53,13 @@ def weather_settings(sky: dict[str, float]) -> dict[str, Any]:
             "MaterialWetness": wet, "MaterialSnowCoverage": white, "MaterialDustCoverage": min(1.0, sky["dust"] / 10.0)}
 
 
+def ground_weather(sky: dict[str, float] | None) -> dict[str, float]:
+    """How wet, snowy and dusty the ground is under a sky, for this add-on's own ground materials."""
+    sky = rules.clean_sky(sky or {})
+    return {"Wetness": round(min(1.0, sky["rain"] / 4.0), 3), "Snow": round(min(1.0, sky["snow"] / 6.0), 3),
+            "Dust": round(min(1.0, sky["dust"] / 10.0), 3)}
+
+
 def sky_from_settings(main: dict[str, float], weather: dict[str, float] | None) -> dict[str, float]:
     """The other way round, so the sliders start from what is in the level, also after edits in the Details panel."""
     hour = float(main["TimeOfDay"]) / 100.0 % 24.0

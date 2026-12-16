@@ -3099,13 +3099,16 @@ class TestUE5CatalogWirer(unittest.TestCase):
                  "CliffMeshes": {"entries": []}}
         plan = sc.scatter_plan("alpine", slots, water_z_cm=660.0, path_mask="/Game/AIBiome/alpine/T_alpine_Mask_Path",
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
-        self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", "GrassMeshes"])   # empty slots dropped
-        tree, grass = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "15")
+        self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", *["GrassMeshes"] * 3])   # empty slots dropped
+        tree, grass, *farther = plan["branches"]
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "16")
         self.assertEqual((tree["proxy"], tree["scale"], tree["upright"]), (True, sc.TREE_PROXY_SCALE, True))
         self.assertEqual(grass["scale"], ((1.05, 1.05, 1.05), (1.55, 1.55, 1.55)))
         self.assertFalse(grass["self_prune"])
-        self.assertEqual(grass["cull_distance"], (2800, 5400))
+        ends = [b["cull_distance"][1] for b in (grass, *farther)]
+        self.assertEqual(ends, sorted(set(ends)))                                                  # cover thins in steps
+        self.assertEqual(len({b["seed"] for b in plan["branches"]}), 4)                             # no plant twice
+        self.assertEqual({b["gap_seed"] for b in (grass, *farther)}, {grass["seed"]})               # clearings line up
         self.assertFalse(grass["cast_shadow"])
         self.assertFalse(grass["affect_distance_field"])
         self.assertFalse(grass["visible_in_ray_tracing"])
@@ -3113,7 +3116,7 @@ class TestUE5CatalogWirer(unittest.TestCase):
         self.assertIn("FernMeshes", sc.SLOT_RULES)
         self.assertEqual(len(sc.SLOT_RULES["GrassMeshes"]["gap_layers"]), 1)
         self.assertEqual(len(sc.SLOT_RULES["BoulderMeshes"]["gap_layers"]), 1)
-        self.assertAlmostEqual(grass["density"], sc.SLOT_RULES["GrassMeshes"]["density"] * 0.5)
+        self.assertAlmostEqual(sum(b["density"] for b in (grass, *farther)), sc.SLOT_RULES["GrassMeshes"]["density"] * 0.5, 4)
         self.assertTrue(grass["avoid_path"] and grass["avoid_water"])
         self.assertEqual((plan["tag"], plan["graph"]), ("AIBiome:alpine", "/Game/AIBiome/alpine/PCG_alpine_Scatter"))
         self.assertEqual(sc.volume_label("alpine"), "AI_Biome_alpine_PCG_Scatter")
@@ -3125,6 +3128,14 @@ class TestUE5CatalogWirer(unittest.TestCase):
         self.assertNotEqual(dry["signature"], plan["signature"])
         self.assertFalse(dry["branches"][1]["avoid_path"] or dry["branches"][1]["avoid_water"])
         self.assertIsNone(dry["mask_transform"])
+        self.assertEqual(set(sc.SLOT_ORDER), set(sc.SLOT_RULES))
+        for rule in sc.SLOT_RULES.values():
+            self.assertAlmostEqual(sum(t[0] for t in rule.get("tiers", ((1.0,),))), 1.0)
+        looks = {"/Game/G1": ["/Game/M"]}
+        dressed = sc.scatter_plan("alpine", {"GrassMeshes": {**slots["GrassMeshes"], "density": 0.1, "looks": looks}},
+                                  water_z_cm=None, path_mask=None, projection=None, z_range_cm=(0.0, 1.0))
+        back, _scale = sc.slots_from_record(sc.slots_record(dressed))                             # a re-scatter keeps both
+        self.assertEqual((back["GrassMeshes"]["density"], back["GrassMeshes"]["looks"]), (0.1, looks))
         for slot in sc.SLOT_ORDER:
             lo, hi = sc.SLOT_RULES[slot]["normal_z"]
             self.assertLess(lo, hi)
@@ -3585,7 +3596,10 @@ class TestUE5StudioController(unittest.TestCase):
             "/Game/Fab/Megascans/Plants/Tall_Grass_rbEkI/High/rbEkI_tier_1/StaticMeshes/SM_rbEkI_VarA",
             "/Game/PN_GrassLibrary/Meshes/grassMesh/lowGrass_01_02_SM",
             "/Game/PN_Fern/Meshes/fern_01_01",
-            "/Game/PN_GroundFoliage/Meshes/groundPlantMesh/ground_02_05",                # cyan family -> excluded
+            "/Game/PN_GroundFoliage/Meshes/groundPlantMesh/ground_02_05",
+            "/Game/Megaplant_Library/Tree_Hornbeam/Instances/Branch_Hornbeam_Dead_01",
+            "/Game/Megaplant_Library/Tree_Hornbeam/Instances/Branch_Hornbeam_Small_01",  # a part of a tree -> excluded
+            "/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Sapling_04_PP",
             "/Game/BiomeLibrary/nature/woodland/debris/debris_mossy_rock_roots_patch/Patch_01", # patch -> excluded
             "/Game/PN_Fern/Meshes/fern_01_01_LOD2",                                      # LOD -> excluded
             "/Game/BiomeLibrary/nature/woodland/rocks/boulder_angular_granite_moss/Mossy_Forest_Boulder_wfstcdnaw_High/StaticMeshes/Mossy_Forest_Boulder_wfstcdnaw_High",
@@ -3597,6 +3611,9 @@ class TestUE5StudioController(unittest.TestCase):
             "/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Forest_01_PP": (48.5, 31.8),
             "/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Forest_06_PP": (15.3, 7.0),
             "/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Seedling_04_PP": (0.2, 0.2),
+            "/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Sapling_04_PP": (2.1, 2.0),
+            "/Game/Megaplant_Library/Tree_Hornbeam/Instances/Branch_Hornbeam_Dead_01": (2.8, 2.4),
+            "/Game/Megaplant_Library/Tree_Hornbeam/Instances/Branch_Hornbeam_Small_01": (0.9, 0.6),
         }
         slots = ue5_studio.auto_classify_project_assets(meshes, bounds_m=bounds)
         self.assertEqual(slots["TreeMeshes"], [
@@ -3615,7 +3632,61 @@ class TestUE5StudioController(unittest.TestCase):
         ])
         self.assertEqual(len(slots["BoulderMeshes"]), 1)
         self.assertEqual(len(slots["CliffMeshes"]), 1)
-        self.assertEqual(len(slots["DebrisMeshes"]), 1)
+        for slot, name in (("DebrisMeshes", None), ("PlantMeshes", "ground_02_05"), ("LeafMeshes", "SM_rbtpO_VarA"),
+                           ("DeadwoodMeshes", "Branch_Hornbeam_Dead_01"), ("ShrubMeshes", "SM_EuropeanBeech_Sapling_04_PP")):
+            self.assertEqual([p.rsplit("/", 1)[-1] for p in slots[slot]], [name] if name else [], slot)
+
+    def test_each_kind_of_land_gets_its_own_small_things(self):
+        assets = _load_module("aibiome_test_ue5_biome_assets", PKG_DIR / "export" / "ue5_biome_assets.py")
+        plants = {"GrassMeshes": [f"/Game/g{i}" for i in range(60)], "PlantMeshes": ["/Game/p"], "ShrubMeshes": ["/Game/oak_sapling"],
+                  "LeafMeshes": ["/Game/leaves"], "DeadwoodMeshes": ["/Game/Tree_Hornbeam/Branch_Dead_01"],
+                  "BoulderMeshes": ["/Game/Desert_Rock_1", "/Game/Desert_Rock_2"], "DebrisMeshes": []}
+        widths = {"/Game/Desert_Rock_1": 1.2, "/Game/Desert_Rock_2": 6.0}
+        desert = {"groundcover_style": "ARID_SCRUB_PEBBLES"}
+        picked, unsuited = assets.pick_meshes(plants, desert)
+        self.assertEqual(unsuited, [])                                     # extras are never reported as missing
+        slots, amounts = assets.dress_scene(picked, desert, widths)
+        self.assertFalse({"PlantMeshes", "ShrubMeshes", "LeafMeshes"} & set(slots))
+        self.assertEqual(slots["PebbleMeshes"], ["/Game/Desert_Rock_1"])   # only small rocks shrink to pebbles
+        self.assertTrue(slots["ScrubMeshes"] and slots["DeadwoodMeshes"])
+        self.assertLess(amounts["GrassMeshes"], 0.2)
+        forest = {"groundcover_style": "FOREST_MOSS_FERNS", "biome_name": "Autumn River Valley"}
+        slots, amounts = assets.dress_scene(assets.pick_meshes(plants, forest)[0], forest, widths)
+        self.assertTrue(slots["PlantMeshes"] and slots["ShrubMeshes"])
+        self.assertNotIn("ScrubMeshes", slots)
+        self.assertEqual(len(slots["GrassMeshes"]), assets.MOST_KINDS["GrassMeshes"])
+        self.assertGreater(amounts["LeafMeshes"], 1.0)
+        self.assertEqual([assets.season_of(s) for s in (forest, desert, None, {"mood_summary": "a tall waterfall"})],
+                         ["autumn", "dry", None, None])
+
+    def test_plant_looks(self):
+        looks = _load_module("aibiome_test_ue5_plant_looks", PKG_DIR / "export" / "ue5_plant_looks.py")
+        self.assertIsNone(looks.edits("MI_Beech_TwoSided", "MA_Foliage", None, 0))
+        self.assertIsNone(looks.edits("MI_Beech_Trunk", "MA_Foliage", "autumn", 0))            # bark keeps its colour
+        near, far = (looks.edits(n, b, "autumn", 4)["vectors"] for n, b in
+                     (("MI_Beech_TwoSided", "MA_Foliage"), ("MI_Impostor_1", "MA_Impostor_SimpleOffset_MS")))
+        self.assertEqual(near["Albedo Tint Leaves"], far["Albedo Tint"])                       # a tree keeps its colour far away
+        self.assertLess(looks.edits("x_imposter", "MA_Imposter", None, 0)["scalars"]["Brightness"], 1.0)
+
+    def test_new_noise_hides_its_grid_and_old_recipes_keep_their_shape(self):
+        import numpy as np
+        from ai_biome_composer.core.schema import BiomeSpec, get_builtin_preset
+        from ai_biome_composer.core.terrain_heightfield import _settle as hills_settle
+
+        spec = get_builtin_preset("ALPINE_LAKE")
+        self.assertEqual(spec.terrain.noise_version, 2)
+        data = spec.to_dict()
+        self.assertEqual(BiomeSpec.from_dict(data).terrain.noise_version, 2)
+        del data["terrain"]["noise_version"]
+        old = BiomeSpec.from_dict(data)
+        self.assertEqual(old.terrain.noise_version, 1)
+        rng = np.random.default_rng(3)
+        y, x = np.mgrid[0:120, 0:120] * 0.5
+        land = np.where(x < 30.0, 0.0, (x - 30.0) * 1.5)                                       # level ground, then a steep face
+        pits = land + rng.normal(0.0, 0.05, land.shape)
+        done = hills_settle(pits, 0.5)
+        self.assertLess(np.abs(done - land)[10:-10, 10:45].mean(), 0.4 * 0.04)                 # pits filled on level ground
+        np.testing.assert_allclose(done[10:-10, 75:110], pits[10:-10, 75:110])                 # a face keeps every gully
 
     def test_fab_search_and_install_helpers(self):
         ts, tool, payload = ue5_studio.build_fab_search_request("mossy fern", mode="free_packs", count=8)
@@ -3720,7 +3791,12 @@ class _FakeSession:
 
     def import_new(self, pack, **kwargs):
         self.calls.append(("import_new", pack, kwargs))
+        self.biomes = ["lake"]
         return {"slug": "lake", "name": "Lake", "replaced": [], "new_level": kwargs["new_level"]}
+
+    def save_level(self):
+        self.calls.append(("save",))
+        return True
 
     def import_revision(self, pack, slug, recipe):
         self.calls.append(("import_revision", pack, slug, recipe))
@@ -4091,8 +4167,13 @@ class TestUE5StudioUI(unittest.TestCase):
         env.widgets["btn_generate"].on_clicked.broadcast()
         env.ui.session.calls[-1][1]["on_done"]("C:/pack", "")
         env.pump()
-        kind, pack, options = env.ui.session.calls[-1]
+        env.pump()
+        calls = env.ui.session.calls
+        kind, pack, options = next(c for c in calls if c[0] == "import_new")
         self.assertEqual((kind, pack, options["new_level"]), ("import_new", "C:/pack", True))
+        after = [c[0] for c in calls[[c[0] for c in calls].index("import_new") + 1:]]
+        self.assertEqual(after, ["scatter", "watch", "save"])      # planted by itself, saved once everything is placed
+        self.assertIn("placed", env.widgets["txt_status"].text)
         self.assertTrue(env.widgets["btn_generate"].enabled)
 
     def test_replacing_a_biome_takes_two_presses(self):
@@ -4157,7 +4238,7 @@ class TestUE5StudioUI(unittest.TestCase):
         self.assertNotIn("import_revision", [c[0] for c in env.ui.session.calls])
         self.assertIn("no longer in the open level", env.widgets["txt_status"].text)
 
-    def test_opening_a_level_keeps_the_form_but_not_the_key(self):
+    def test_opening_a_level_keeps_the_form_and_the_key_stays_in_memory(self):
         env = self._open()
         env.widgets["txt_api_key"].text = "secret"
         env.widgets["txt_prompt"].text = "fjord"
@@ -4167,8 +4248,13 @@ class TestUE5StudioUI(unittest.TestCase):
         env.ui._next_watch = 0.0
         env.pump()
         self.assertEqual((fresh["txt_prompt"].text, fresh["cmb_tier"].get_selected_option(), fresh["txt_api_key"].text),
-                         ("fjord", "FAST", ""))
+                         ("fjord", "FAST", "secret"))
         self.assertNotIn("secret", json.dumps(env.ui.form))
+        fresh["txt_api_key"].text = ""                     # emptying the box forgets it
+        fresh["txt_prompt"].text = ""
+        env.ui.generating = False
+        fresh["btn_generate"].on_clicked.broadcast()
+        self.assertEqual(ue5_studio_ui._runtime().api_key, "")
 
     def test_unmoved_sliders_do_not_overwrite_the_level(self):
         synced = {"sun_pitch": -25.0, "fog_density": 0.008}
@@ -4438,7 +4524,7 @@ class TestWaterAndSurroundings(unittest.TestCase):
 
         for preset, trees, skipped in (
             ("ALPINE_LAKE", True, []),
-            ("DESERT_RUINS", False, ["TreeMeshes", "FernMeshes", "GrassMeshes"]),
+            ("DESERT_RUINS", False, ["TreeMeshes", "FernMeshes"]),
             ("VOLCANIC_CALDERA", False, ["TreeMeshes", "FernMeshes", "GrassMeshes"]),
         ):
             spec = get_builtin_preset(preset)

@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 
 from .erosion_solver import solve_terrain_erosion
+from .noise import turned_fbm
 from .schema import BiomeSpec
 
 
@@ -145,6 +146,20 @@ def _shape_landform(
     return raw
 
 
+def _settle(z: np.ndarray, cell: float) -> np.ndarray:
+    """Fill the pits that single water drops leave on gentle ground. Steep faces keep every gully."""
+    def blur(a: np.ndarray) -> np.ndarray:
+        for axis in (0, 1):
+            p = np.pad(a, [(2, 2) if k == axis else (0, 0) for k in (0, 1)], mode="edge")
+            take = [np.take(p, np.arange(k, k + a.shape[axis]), axis=axis) for k in range(5)]
+            a = (take[0] + take[4] + 4.0 * (take[1] + take[3]) + 6.0 * take[2]) / 16.0
+        return a
+
+    soft = blur(blur(z))
+    steep = np.hypot(*np.gradient(blur(soft), cell))
+    return soft + (z - soft) * _smoothstep(0.30, 0.75, steep)
+
+
 def generate_biome_heightfield(
     spec: BiomeSpec,
     *,
@@ -167,13 +182,17 @@ def generate_biome_heightfield(
     macro_f = max(0.004, float(spec.terrain.macro_scale))
     detail_f = max(0.02, float(spec.terrain.detail_scale))
 
-    warp_a = _fbm_2d(nx * 1.45, ny * 1.45, octaves=4, seed=seed + 19)
-    warp_b = _fbm_2d(nx * 2.1 + 4.2, ny * 2.1 - 3.1, octaves=3, seed=seed + 41)
+    # Version 1 noise sits on a square grid, which shows as straight ridges and egg-carton bumps. It stays for
+    # recipes made with it, so updating such a biome does not change its shape.
+    modern = int(spec.terrain.noise_version) >= 2
+    fbm = turned_fbm if modern else _fbm_2d
+    warp_a = fbm(nx * 1.45, ny * 1.45, octaves=4, seed=seed + 19)
+    warp_b = fbm(nx * 2.1 + 4.2, ny * 2.1 - 3.1, octaves=3, seed=seed + 41)
     dist = float(spec.terrain.macro_distortion)
     wx = gx + (warp_a - 0.5) * size * 0.14 * max(0.2, dist)
     wy = gy + (warp_b - 0.5) * size * 0.14 * max(0.2, dist)
 
-    macro_noise = _fbm_2d(
+    macro_noise = fbm(
         wx * macro_f,
         wy * macro_f,
         octaves=octaves,
@@ -182,10 +201,11 @@ def generate_biome_heightfield(
         seed=seed,
         ridged=ridged,
     )
-    detail_noise = _fbm_2d(gx * detail_f, gy * detail_f, octaves=3, seed=seed + 137)
-    base_noise = macro_noise * (1.0 - 0.3 * float(spec.terrain.detail_strength)) + detail_noise * (
-        0.3 * float(spec.terrain.detail_strength)
-    )
+    detail_noise = fbm(gx * detail_f, gy * detail_f, octaves=3, seed=seed + 137)
+    detail_share = 0.3 * float(spec.terrain.detail_strength)
+    if modern:  # rough here, smooth there, instead of the same bumps everywhere
+        detail_share *= 0.15 + 0.85 * _smoothstep(0.42, 0.68, fbm(gx / 38.0, gy / 38.0, octaves=3, seed=seed + 139))
+    base_noise = macro_noise * (1.0 - detail_share) + detail_noise * detail_share
 
     raw = _shape_landform(nx, ny, base_noise, warp_a, warp_b, spec)
     r_min, r_max = float(raw.min()), float(raw.max())
@@ -226,6 +246,7 @@ def generate_biome_heightfield(
     # Hydraulic + thermal erosion
     erosion = solve_terrain_erosion(z.astype(np.float32), spec.terrain, performance_tier=performance_tier)
     z = erosion.heightmap.astype(np.float64)
+    z = _settle(z, size / max(1, res - 1))
     z_min, z_max = float(z.min()), float(z.max())
     z_norm = (z - z_min) / max(z_max - z_min, 1e-6)
 

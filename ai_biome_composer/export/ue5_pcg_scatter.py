@@ -32,25 +32,28 @@ import math
 import random
 from typing import Any
 
-SCATTER_BUILD_VERSION = "15"
+SCATTER_BUILD_VERSION = "16"
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 SLOTS_TAG = "AIBiome.ScatterSlots"   # what the graph was built from; seated rocks have no sampler to read it back from
 CONTENT_ROOT = "/Game/AIBiome"
 ACTOR_TAG_PREFIX = "AIBiome:"
-SLOT_ORDER = ("TreeMeshes", "CliffMeshes", "BoulderMeshes", "DebrisMeshes", "FernMeshes", "GrassMeshes")
+SLOT_ORDER = ("TreeMeshes", "CliffMeshes", "BoulderMeshes", "LitterMeshes", "DeadwoodMeshes", "ScrubMeshes", "ShrubMeshes",
+              "DebrisMeshes", "PebbleMeshes", "LeafMeshes", "FernMeshes", "PlantMeshes", "GrassMeshes")
 WEIGHT_UNIT = 60                     # per-asset weight, split evenly across its variants (60 = lcm 1..6)
 WATER_MARGIN_CM = 15.0               # points this close above the water plane count as underwater
 PATH_KEEP_THRESHOLD = 0.5            # density after subtracting the path mask
-THINNED_SLOTS = ("DebrisMeshes", "FernMeshes", "GrassMeshes")   # these only grow on the tile, so they must fade out
+THINNED_SLOTS = ("FernMeshes", "PlantMeshes", "GrassMeshes")   # these thin out at the tile edge, where the sparser land begins
 
 # Per-slot scatter rules. density = points per m^2 before filtering; normal_z = allowed window of
 # the landscape normal's Z (1 = flat); extent = half-size of a point for self-pruning (cm);
 # sink = Z offset along the point's up axis (cm); upright = ignore the landscape tilt.
+# tiers = (share of the plants, distance where they start to fade, distance where they are gone) in cm. Cover thins out
+# bit by bit that way instead of ending in a line. Measured in the lake scene: drawing all of it costs under 1 ms.
 SLOT_RULES: dict[str, dict[str, Any]] = {
-    "TreeMeshes": {"density": 0.028, "normal_z": (0.86, 1.0), "extent": 155.0, "scale": (0.75, 1.40),
+    "TreeMeshes": {"density": 0.036, "normal_z": (0.77, 1.0), "extent": 155.0, "scale": (0.75, 1.40),
                    "sink": (-25.0, -8.0), "looseness": 1.1, "self_prune": True, "tilt_deg": 0.0,
                    "cull_distance": (0, 0), "cast_shadow": True, "affect_distance_field": True,
-                   "wpo_disable_distance": 2200, "visible_in_ray_tracing": True,
+                   "wpo_disable_distance": 6000, "visible_in_ray_tracing": True,
                    "affect_dynamic_indirect_lighting": True, "upright": True, "avoid_path": True,
                    "avoid_water": True, "seed": 1101},
     "CliffMeshes": {"density": 0.0022, "normal_z": (0.0, 0.72), "extent": 420.0, "scale": (0.5, 1.0),
@@ -61,33 +64,58 @@ SLOT_RULES: dict[str, dict[str, Any]] = {
                     "avoid_water": False, "seed": 2203},
     "BoulderMeshes": {"density": 0.032, "normal_z": (0.68, 1.0), "extent": 85.0, "scale": (0.55, 1.85),
                       "sink": (-45.0, -15.0), "looseness": 1.6, "self_prune": True, "tilt_deg": 14.0,
-                      "cull_distance": (12000, 18000), "cast_shadow": True, "affect_distance_field": True,
+                      "cull_distance": (0, 0), "cast_shadow": True, "affect_distance_field": True,
                       "wpo_disable_distance": 0, "visible_in_ray_tracing": True,
                       "affect_dynamic_indirect_lighting": True,
                       "gap_layers": ((0.008, 450.0, 0.8, 1.6),),
                       "upright": False, "avoid_path": True, "avoid_water": False, "seed": 3307},
     "DebrisMeshes": {"density": 0.35, "normal_z": (0.93, 1.0), "extent": 38.0, "scale": (0.75, 1.35),
                      "sink": (-16.0, -6.0), "looseness": 1.3, "self_prune": True, "tilt_deg": 5.0,
-                     "cull_distance": (3000, 5500), "cast_shadow": False, "affect_distance_field": False,
+                     "cull_distance": (9000, 14000), "cast_shadow": False, "affect_distance_field": False,
                      "wpo_disable_distance": 0, "visible_in_ray_tracing": False,
                      "affect_dynamic_indirect_lighting": False,
                      "gap_layers": ((0.012, 340.0, 0.75, 1.55),),
                      "upright": False, "avoid_path": True, "avoid_water": True, "seed": 4409},
-    "FernMeshes": {"density": 0.75, "normal_z": (0.78, 1.0), "extent": 28.0, "scale": (0.70, 1.25),
+    "FernMeshes": {"density": 1.1, "normal_z": (0.78, 1.0), "extent": 28.0, "scale": (0.70, 1.25),
                    "sink": (-6.0, -2.0), "looseness": 1.1, "self_prune": True, "tilt_deg": 8.0,
-                   "cull_distance": (3200, 6000), "cast_shadow": False, "affect_distance_field": False,
-                   "wpo_disable_distance": 1800, "visible_in_ray_tracing": False,
+                   "cull_distance": (6000, 9000), "tiers": ((0.5, 7000, 11000), (0.5, 13000, 20000)), "cast_shadow": False, "affect_distance_field": False,
+                   "wpo_disable_distance": 3500, "visible_in_ray_tracing": False,
                    "affect_dynamic_indirect_lighting": False,
-                   "gap_layers": ((0.010, 260.0, 0.7, 1.4),),
+                   "gap_layers": ((0.006, 240.0, 0.7, 1.4),),
                    "upright": False, "avoid_path": True, "avoid_water": True, "seed": 4951},
-    "GrassMeshes": {"density": 3.2, "normal_z": (0.73, 1.0), "extent": 13.5, "scale": (1.05, 1.55),
+    "GrassMeshes": {"density": 6.0, "normal_z": (0.73, 1.0), "extent": 13.5, "scale": (1.05, 1.55),
                     "sink": (-4.0, -1.0), "looseness": 1.0, "self_prune": False, "tilt_deg": 7.0,
-                    "cull_distance": (2800, 5400), "cast_shadow": False, "affect_distance_field": False,
-                    "wpo_disable_distance": 1500, "visible_in_ray_tracing": False,
+                    "cull_distance": (6000, 9000),
+                    "tiers": ((0.45, 5500, 8500), (0.30, 9000, 13500), (0.25, 14000, 21000)), "cast_shadow": False, "affect_distance_field": False,
+                    "wpo_disable_distance": 3000, "visible_in_ray_tracing": False,
                     "affect_dynamic_indirect_lighting": False,
                     "clearing_gaps": True, "gap_layers": ((0.003, 130.0, 0.7, 1.2),),
                     "upright": False, "avoid_path": True, "avoid_water": True, "seed": 5501},
 }
+
+
+def _small(density: float, normal_z: tuple[float, float], extent: float, scale: tuple[float, float], sink: tuple[float, float],
+           cull: tuple[int, int], seed: int, **more: Any) -> dict[str, Any]:
+    """Rule for a smaller prop; only what differs from the usual has to be given."""
+    return {"density": density, "normal_z": normal_z, "extent": extent, "scale": scale, "sink": sink, "looseness": 1.4,
+            "self_prune": True, "tilt_deg": 5.0, "cull_distance": cull, "cast_shadow": False, "affect_distance_field": False,
+            "wpo_disable_distance": 3000, "visible_in_ray_tracing": False, "affect_dynamic_indirect_lighting": False,
+            "upright": False, "avoid_path": True, "avoid_water": True, "seed": seed, **more}
+
+
+SLOT_RULES.update({
+    "ShrubMeshes": _small(0.06, (0.80, 1.0), 85.0, (0.8, 1.6), (-8.0, -3.0), (15000, 22000), 1601, upright=True, cast_shadow=True,
+                          gap_layers=((0.005, 500.0, 0.7, 1.5),)),
+    "ScrubMeshes": _small(0.035, (0.80, 1.0), 80.0, (0.35, 0.95), (-12.0, -4.0), (15000, 22000), 1709, upright=True, cast_shadow=True,
+                          gap_layers=((0.005, 600.0, 0.7, 1.6),)),
+    "DeadwoodMeshes": _small(0.014, (0.84, 1.0), 130.0, (0.7, 1.35), (12.0, 26.0), (12000, 18000), 1811, lay=True, cast_shadow=True),
+    "LitterMeshes": _small(0.016, (0.90, 1.0), 150.0, (0.7, 1.2), (-10.0, -5.0), (12000, 18000), 1907),
+    "PebbleMeshes": _small(0.9, (0.74, 1.0), 9.0, (0.10, 0.34), (-4.0, -1.0), (6000, 9000), 4201, self_prune=False, tilt_deg=25.0,
+                           avoid_water=False, tiers=((0.6, 4500, 7500), (0.4, 10000, 15000)), gap_layers=((0.006, 320.0, 0.7, 1.6),)),
+    "LeafMeshes": _small(0.45, (0.80, 1.0), 45.0, (0.40, 0.75), (0.0, 1.0), (6000, 9000), 4603, self_prune=False, tilt_deg=1.0),
+    "PlantMeshes": _small(1.0, (0.78, 1.0), 18.0, (0.8, 1.5), (-3.0, 0.0), (6000, 9000), 5107,
+                          tiers=((0.6, 4500, 7500), (0.4, 9000, 14000)), gap_layers=((0.010, 300.0, 0.7, 1.5),)),
+})
 # Engine proxy for an empty Trees folder: the 100 cm cone stretched to a ~3.5 m x 10 m conifer.
 TREE_PROXY_MESH = "/Engine/BasicShapes/Cone"
 TREE_PROXY_SCALE = ((3.0, 3.0, 8.0), (4.0, 4.0, 12.0))
@@ -168,7 +196,8 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
         if not entries:
             continue
         rule = dict(SLOT_RULES[slot])
-        rule["density"] = round(rule["density"] * max(0.0, float(density_scale)), 6)
+        share = max(0.0, float(info.get("density", 1.0)))
+        rule["density"] = round(rule["density"] * share * max(0.0, float(density_scale)), 6)
         proxy = bool(info.get("proxy"))
         if proxy:
             rule["scale"] = TREE_PROXY_SCALE
@@ -177,7 +206,11 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
             rule["scale"] = ((lo, lo, lo), (hi, hi, hi))
         rule["avoid_path"] = rule["avoid_path"] and bool(path_mask)
         rule["avoid_water"] = rule["avoid_water"] and water_z_cm is not None
-        branches.append({"slot": slot, "entries": entries, "proxy": proxy, **rule})
+        tiers = rule.pop("tiers", None) or ((1.0, *rule["cull_distance"]),)
+        extra = {"slot_density": share, "looks": dict(info.get("looks") or {}), "gap_seed": rule["seed"]}
+        for k, (part, start, end) in enumerate(tiers):
+            branches.append({"slot": slot, "entries": entries, "proxy": proxy, **rule, **extra, "cull_distance": (start, end),
+                             "density": round(rule["density"] * part, 6), "seed": rule["seed"] + 17 * k})
     plan = {
         "version": SCATTER_BUILD_VERSION,
         "slug": slug,
@@ -219,7 +252,8 @@ def slots_from_nodes(nodes: list[tuple[str, Any]]) -> dict[str, dict[str, Any]]:
 
 def slots_record(plan: dict[str, Any]) -> str:
     return json.dumps({"density": plan["density_scale"],
-                       "slots": {b["slot"]: {"entries": b["entries"], "proxy": b["proxy"]} for b in plan["branches"]}})
+                       "slots": {b["slot"]: {"entries": b["entries"], "proxy": b["proxy"], "density": b["slot_density"],
+                                             "looks": b["looks"]} for b in plan["branches"]}})
 
 
 def slots_from_record(raw: str) -> tuple[dict[str, dict[str, Any]], float] | None:
@@ -227,7 +261,8 @@ def slots_from_record(raw: str) -> tuple[dict[str, dict[str, Any]], float] | Non
     if not str(raw or "").strip():
         return None
     data = json.loads(str(raw))
-    return ({slot: {"entries": [(str(m), int(w)) for m, w in info["entries"]], "proxy": bool(info["proxy"])}
+    return ({slot: {"entries": [(str(m), int(w)) for m, w in info["entries"]], "proxy": bool(info["proxy"]),
+                    "density": float(info.get("density", 1.0)), "looks": dict(info.get("looks") or {})}
              for slot, info in data["slots"].items()}, float(data["density"]))
 
 
@@ -430,10 +465,11 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
     spawned = 0
     for row, br in enumerate(plan["branches"]):
         r = row * 2
+        materials = {**plan["materials"], **br.get("looks", {})}
         if br["slot"] in plan["seated"]:
             for k, (mesh, places) in enumerate(sorted(plan["seated"][br["slot"]].items())):
                 if places:
-                    _seated_branch(unreal, g, br, mesh, places, plan["materials"].get(mesh), path_tex, r + k * 0.5)
+                    _seated_branch(unreal, g, br, mesh, places, materials.get(mesh), path_tex, r + k * 0.5)
             spawned += 1
             continue
         sampler, ss = g.node("PCGSurfaceSamplerSettings", 1, r, points_per_squared_meter=float(br["density"]),
@@ -453,7 +489,7 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
                                       points_per_squared_meter=float(gap_dens),
                                       point_extents=_vec(unreal, (gap_ext, gap_ext, 500.0)),
                                       looseness=2.4, unbounded=True)
-            gss.set_editor_property("seed", int(br["seed"]) + 777 + idx * 131)
+            gss.set_editor_property("seed", int(br.get("gap_seed", br["seed"])) + 777 + idx * 131)
             g.edge(landscape, gap_sampler, "Surface")
             gap_xform, _ = g.node("PCGTransformPointsSettings", 2, r + 1 + idx,
                                   rotation_min=unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0),
@@ -490,10 +526,11 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         g.edge(n2d, slope, "In")
         (smin, smax), (zmin, zmax) = br["scale"], br["sink"]
         tilt = float(br.get("tilt_deg", 0.0))
+        pitch = (80.0, 92.0) if br.get("lay") else (-tilt, tilt)  # a fallen branch lies on its side
         xform, _ = g.node("PCGTransformPointsSettings", 6, r,
                           offset_min=unreal.Vector(0.0, 0.0, float(zmin)), offset_max=unreal.Vector(0.0, 0.0, float(zmax)),
-                          rotation_min=unreal.Rotator(roll=-tilt, pitch=-tilt, yaw=0.0),
-                          rotation_max=unreal.Rotator(roll=tilt, pitch=tilt, yaw=360.0),
+                          rotation_min=unreal.Rotator(roll=-tilt, pitch=pitch[0], yaw=0.0),
+                          rotation_max=unreal.Rotator(roll=tilt, pitch=pitch[1], yaw=360.0),
                           absolute_rotation=bool(br["upright"]),
                           scale_min=_vec(unreal, smin), scale_max=_vec(unreal, smax),
                           uniform_scale=not br["proxy"])
@@ -512,7 +549,7 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
                 ps.set_editor_property("randomized_pruning", True)
             g.edge(xform, prune, "In")
             spawner_src = prune
-        _spawner(unreal, g, br, br["entries"], plan["materials"], spawner_src, r)
+        _spawner(unreal, g, br, br["entries"], materials, spawner_src, r)
         spawned += 1
     return spawned
 
@@ -548,7 +585,7 @@ def _seated_branch(unreal: Any, g: _PCG, br: dict[str, Any], mesh: str, places: 
     _spawner(unreal, g, br, [(mesh, WEIGHT_UNIT)], {mesh: material} if material else {}, source, row)
 
 
-def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, int]], materials: dict[str, str],
+def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, int]], materials: dict[str, Any],
              source: Any, row: float) -> None:
     spawner, sps = g.node("PCGStaticMeshSpawnerSettings", 8, row)
     selector = sps.get_editor_property("mesh_selector_parameters")
@@ -578,7 +615,8 @@ def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, i
             except Exception:
                 pass
         if materials.get(mesh_path):
-            desc.set_editor_property("override_materials", [unreal.EditorAssetLibrary.load_asset(materials[mesh_path])])
+            wanted = materials[mesh_path] if isinstance(materials[mesh_path], (list, tuple)) else [materials[mesh_path]]
+            desc.set_editor_property("override_materials", [unreal.EditorAssetLibrary.load_asset(m) if m else None for m in wanted])
         entry.set_editor_property("descriptor", desc)
         entry.set_editor_property("weight", int(weight))
         entries.append(entry)

@@ -47,6 +47,10 @@ CONTENT_ROOT = "/Game/AIBiome"
 LEVEL_FOLDER = f"{CONTENT_ROOT}/Levels"
 RECIPE_TAG = "AIBiome.Recipe"
 MAX_HISTORY = 5
+WEATHERED_MATERIALS = {"M_AIBiome_Ground", "M_AIBiome_Surroundings", "M_AIBiome_GroundedRock"}
+PLANT_SLOTS = ("TreeMeshes", "ShrubMeshes", "LeafMeshes", "FernMeshes", "PlantMeshes", "GrassMeshes")
+DUST_COLORS = {"desert": (0.36, 0.27, 0.17), "volcanic": (0.15, 0.14, 0.13), "snow": (0.30, 0.27, 0.23)}
+MESH_WIDTHS: dict[str, float] = {}  # metres, filled whenever the project is searched for meshes
 # The package __init__ imports bpy, so plain Python needs a stand-in package before loading the pack generator.
 NATIVE_PACK_BOOTSTRAP = (
     "import sys, types; root = sys.argv.pop(1); pkg = types.ModuleType('ai_biome_composer'); "
@@ -77,7 +81,9 @@ def slots_to_skip(spec: dict[str, Any] | None) -> list[str]:
     if not any(p.get("archetype") in LIVING_TREES for p in spec.get("props") or []):
         skip.append("TreeMeshes")
     if spec.get("groundcover_style") in BARE_GROUND:
-        skip += ["FernMeshes", "GrassMeshes"]
+        skip.append("FernMeshes")
+        if spec["groundcover_style"] != "ARID_SCRUB_PEBBLES":  # a desert keeps a few dry tufts
+            skip.append("GrassMeshes")
     return skip
 
 
@@ -161,6 +167,11 @@ def auto_classify_project_assets(
         "BoulderMeshes": [],
         "CliffMeshes": [],
         "DebrisMeshes": [],
+        "ShrubMeshes": [],
+        "PlantMeshes": [],
+        "LeafMeshes": [],
+        "LitterMeshes": [],
+        "DeadwoodMeshes": [],
     }
     raw_trees: list[str] = []
 
@@ -169,9 +180,27 @@ def auto_classify_project_assets(
         stem = raw.rsplit("/", 1)[-1]
         stem_low = stem.lower()
 
-        if "/surfaces/" in low or "/textures/" in low or "/pn_groundfoliage/" in low:
+        if "/surfaces/" in low or "/textures/" in low:
+            continue
+        size = bounds.get(raw, bounds.get(f"{raw}.{stem}"))
+        # Whole dead branches pass as fallen wood and dead bushes; the tiny twigs are only parts of trees.
+        if re.search(r"^branch_.*_dead_\d+$", stem_low) and "hanging" not in stem_low and size and max(size) >= 1.2:
+            slots["DeadwoodMeshes"].append(raw)
             continue
         if lod_re.search(stem_low):
+            continue
+        if "/pn_groundfoliage/" in low:
+            slots["PlantMeshes"].append(raw)
+            continue
+        if "fallen_leaves" in low:
+            slots["LeafMeshes"].append(raw)
+            continue
+        if re.search(r"ground_root|ground_rock|rocky_ground|/debris_mossy_(tree_roots|pebble)", low):
+            slots["LitterMeshes"].append(raw)
+            continue
+        # Young trees make the shrub layer. One build of each is enough.
+        if size and 0.35 <= float(size[0]) < 3.0 and re.search(r"sapling|seedling|/small/", low) and "/simplewind/" not in low:
+            slots["ShrubMeshes"].append(raw)
             continue
 
         h_m = None
@@ -223,7 +252,7 @@ def auto_classify_project_assets(
             continue
 
         # 5. Debris
-        if any(k in low for k in ("debris_mossy_rock_cluster", "rbtpo", "fallen_leaves")):
+        if "debris_mossy_rock_cluster" in low:
             slots["DebrisMeshes"].append(raw)
 
     # Prefer PivotPainter (_PP) over SimpleWind when both exist for the same tree species
@@ -605,6 +634,8 @@ class StudioSession:
                 b = sm.get_bounds()
                 bounds_m[pkg] = (round(b.box_extent.z * 2.0 / 100.0, 2), round(max(b.box_extent.x, b.box_extent.y) * 2.0 / 100.0, 2))
 
+        MESH_WIDTHS.clear()
+        MESH_WIDTHS.update({path: width for path, (_height, width) in bounds_m.items()})
         return auto_classify_project_assets(mesh_paths, bounds_m=bounds_m)
 
     # -- filling gaps from Fab --
@@ -770,7 +801,18 @@ class StudioSession:
         skipped = slots_to_skip(spec)
         for slot in skipped:
             classified.pop(slot, None)
-        classified, unsuited = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio").pick_meshes(classified, spec)
+        assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
+        classified, unsuited = assets.pick_meshes(classified, spec)
+        classified, amounts = assets.dress_scene(classified, spec, MESH_WIDTHS)
+        season = assets.season_of(spec)
+        looks = _load_sibling("ue5_plant_looks.py", "aibiome_looks_studio")
+        made = looks.build_looks(unreal, slug, [m for s in PLANT_SLOTS for m in classified.get(s, [])], season)
+        options: dict[str, dict[str, Any]] = {slot: {"density": amount} for slot, amount in amounts.items()}
+        for slot in PLANT_SLOTS:
+            own = {m: made[m] for m in classified.get(slot, []) if m in made}
+            if own:
+                options.setdefault(slot, {})["looks"] = own
+        self._set_cover(slug, bool(classified.get("GrassMeshes")) and season != "dry", season, spec)
         plan = fab_wirer.build_fab_wire_plan(
             slug,
             layers=layers,
@@ -778,6 +820,7 @@ class StudioSession:
             tree_proxy="TreeMeshes" not in skipped,
             density_scale=float(merged["density_scale"]),
             disable_foliage_nanite=True,
+            slot_options=options,
         )
         res = fab_wirer.apply_fab_scene(unreal, plan, landscape_slug=slug, lighting=False)
 
@@ -785,6 +828,27 @@ class StudioSession:
         distant = self._plant_hills(slug)
         return {"slug": slug, "slot_counts": {k: len(v) for k, v in classified.items()}, "result": res,
                 "skipped": skipped, "unsuited": unsuited, "distant_trees": distant}
+
+    def _set_cover(self, slug: str, planted: bool, season: str | None, spec: dict[str, Any] | None) -> None:
+        """Tint the biome's ground like its plants, so nothing changes where they stop being drawn."""
+        import unreal
+
+        mat_mod = _load_sibling("ue5_landscape_material.py", "aibiome_landscape_material_studio")
+        mi = self._biome_materials(slug)[0]
+        if mi is None or mi.get_path_name().split(".", 1)[0] != mat_mod.biome_instance_path(slug):
+            return  # the shared material of older levels keeps its look
+        mi = mat_mod.ensure_biome_instance(unreal, None, slug)
+        looks = _load_sibling("ue5_plant_looks.py", "aibiome_looks_studio")
+        climate = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio").biome_climate(spec)
+        color, amount = looks.COVER.get(season, looks.COVER[None])
+        mel = unreal.MaterialEditingLibrary
+        mel.set_material_instance_vector_parameter_value(mi, "CoverColor", unreal.LinearColor(*color, 1.0))
+        mel.set_material_instance_vector_parameter_value(mi, "DustColor", unreal.LinearColor(*DUST_COLORS.get(climate, DUST_COLORS["desert"]), 1.0))
+        mel.set_material_instance_scalar_parameter_value(mi, "CoverAmount", amount if planted else 0.0)
+        water = self._water_z(slug)
+        mel.set_material_instance_scalar_parameter_value(mi, "SnowFloor", -1.0e6 if water is None else water + 5.0)
+        mel.update_material_instance(mi)
+        unreal.EditorAssetLibrary.save_loaded_asset(mi, False)
 
     @staticmethod
     def _surface_layers(spec: dict[str, Any] | None, tiling: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], bool]:
@@ -867,19 +931,46 @@ class StudioSession:
             return 0
         hills = _load_sibling("ue5_surroundings.py", "aibiome_surroundings_studio")
         scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
-        hills.match_ground(unreal, unreal.load_asset(hills_mi), self._biome_materials(slug)[0])
+        mat_mod = _load_sibling("ue5_landscape_material.py", "aibiome_landscape_material_studio")
+        for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
+            if actor.get_actor_label() == f"AI_Biome_{slug}{hills.LABEL_END}" and isinstance(actor, unreal.StaticMeshActor):
+                hills.let_light_through(actor.static_mesh_component)
+        hills.match_ground(unreal, mat_mod, unreal.load_asset(hills_mi), self._biome_materials(slug)[0])
         spec = (self.read_recipe(slug) or {}).get("spec")
         if spec:
             assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
             own = assets.biome_climate(spec) != "temperate" and self._surface_layers(spec, default_studio_state(slug))[1]
-            hills.set_far_colors(unreal, unreal.load_asset(hills_mi), spec, hills.read_pack(path), bright=own)
+            hills.set_far_colors(unreal, unreal.load_asset(hills_mi), spec, hills.read_pack(path), bright=own,
+                                 woods=_load_sibling("ue5_plant_looks.py", "aibiome_looks_studio").WOODS.get(assets.season_of(spec)))
         slots = scatter.read_scatter_slots(unreal, slug)
         trees = slots.get("TreeMeshes") or {}
         paths = [] if trees.get("proxy") else [mesh for mesh, _weight in trees.get("entries", [])]
         pack = hills.read_pack(path)
-        planted = hills.plant_trees(unreal, slug, pack["trees"], paths)
+        planted = hills.plant_trees(unreal, slug, pack["trees"], paths, trees.get("looks"))
         self._plant_far_rocks(slug, hills, pack, slots, bool(planted))
+        self._plant_near(slug, hills, pack, slots, scatter.SLOT_RULES)
         return planted
+
+    def _plant_near(self, slug: str, hills: Any, pack: dict[str, Any], slots: dict[str, Any], rules: dict[str, Any]) -> int:
+        """Let the small plants and stones run on past the edge of the tile."""
+        import unreal
+
+        placement = _load_sibling("ue5_rock_placement.py", "aibiome_placement_studio")
+        heights = hills.near_heights(placement, pack)
+        if heights is None or not slots:
+            return 0
+        spots = hills.near_spots(placement, heights, hills.tile_half_cm(pack), slots, rules, self._water_z(slug), sum(map(ord, slug)))
+        looks = {mesh: made for info in slots.values() for mesh, made in (info.get("looks") or {}).items()}
+        return hills.plant_near(unreal, slug, spots, rules, looks)
+
+    @staticmethod
+    def _water_z(slug: str) -> float | None:
+        import unreal
+
+        for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
+            if isinstance(actor, unreal.StaticMeshActor) and actor.get_actor_label() == f"AI_Biome_{slug}_Water":
+                return float(actor.get_actor_location().z)
+        return None
 
     def _plant_far_rocks(self, slug: str, hills: Any, pack: dict[str, Any], slots: dict[str, Any], wooded: bool) -> int:
         """Carry the biome's boulders and cliffs on past the edge of the tile."""
@@ -892,10 +983,8 @@ class StudioSession:
             return 0
         meshes = {m: unreal.load_asset(m) for entries in rocks.values() for m, _weight in entries}
         shapes = {m: placement.read_shape(unreal, a) for m, a in meshes.items() if isinstance(a, unreal.StaticMesh)}
-        level = [a for a in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
-                 if isinstance(a, unreal.StaticMeshActor) and a.get_actor_label() == f"AI_Biome_{slug}_Water"]
         spots = hills.rock_spots(placement, heights, hills.tile_half_cm(pack), shapes, rocks,
-                                 level[0].get_actor_location().z if level else None, sum(map(ord, slug)), wooded)
+                                 self._water_z(slug), sum(map(ord, slug)), wooded)
         rock_mat = _load_sibling("ue5_rock_material.py", "aibiome_rock_material_studio")
         mat_mod = _load_sibling("ue5_landscape_material.py", "aibiome_landscape_material_studio")
         materials = rock_mat.ground_rocks(
@@ -1042,7 +1131,6 @@ class StudioSession:
         self._keep_hills(pack_dir, slug)
         own_ground = self._dress_ground(slug, layout["biome_spec"])
         self._write_recipe(slug, {"spec": layout["biome_spec"], "resolution": resolution, "tier": tier, "history": []})
-        self._plant_hills(slug)
         self.sky_from_recipe(slug)
         if new_level:
             unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).save_current_level()
@@ -1129,13 +1217,44 @@ class StudioSession:
         result = self._sky().apply(unreal, sky)
         if result["missing"]:
             unreal.log_warning(f"[AI Biome] This Ultra Dynamic Sky version has no {', '.join(result['missing'])}.")
+        self.weather_on_ground(result["sky"])
         return result["sky"]
+
+    def weather_on_ground(self, sky: dict[str, float] | None) -> int:
+        """Wet, whiten or dust the ground, rocks and hills of the open level's biomes. Returns the materials changed."""
+        import unreal
+
+        mel, eal, changed = unreal.MaterialEditingLibrary, unreal.EditorAssetLibrary, 0
+        wanted = self._sky().ground_weather(sky)
+        for slug in self.level_biomes():
+            for path in eal.list_assets(f"{CONTENT_ROOT}/{slug}", recursive=False):
+                if "/MI_" not in path:
+                    continue
+                mi = eal.load_asset(path)
+                base = mi.get_base_material() if isinstance(mi, unreal.MaterialInstanceConstant) else None
+                if base is None or base.get_name() not in WEATHERED_MATERIALS:
+                    continue
+                if all(abs(mel.get_material_instance_scalar_parameter_value(mi, k) - v) < 1e-3 for k, v in wanted.items()):
+                    continue
+                for key, value in wanted.items():
+                    mel.set_material_instance_scalar_parameter_value(mi, key, value)
+                mel.update_material_instance(mi)
+                changed += 1
+        return changed
 
     def use_level_lights(self) -> bool:
         import unreal
 
         with unreal.ScopedEditorTransaction("AI Biome Sky"):
-            return self._sky().remove(unreal)
+            removed = self._sky().remove(unreal)
+        self.weather_on_ground(None)
+        return removed
+
+    @staticmethod
+    def save_level() -> bool:
+        import unreal
+
+        return bool(unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).save_current_level())
 
     def recipe_sky(self, slug: str) -> dict[str, float]:
         return self._sky().rules.sky_for_biome((self.read_recipe(slug) or {}).get("spec"))

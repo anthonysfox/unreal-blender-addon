@@ -530,6 +530,7 @@ def generate_biome_spec(
         timeout_sec=timeout_sec,
     )
     spec = BiomeSpec.from_dict(parsed)
+    spec.terrain.noise_version = 2
     spec.style_mode = clean_style if clean_style in {"PHOTOREAL", "STYLIZED"} else "PHOTOREAL"
     _sanitize_selected_asset_ids(spec, polyhaven_candidates)
     validate_and_repair_spec(spec)
@@ -568,6 +569,7 @@ def revise_biome_spec(
     revised.biome_name = spec.biome_name
     revised.style_mode = spec.style_mode
     revised.terrain.seed = spec.terrain.seed
+    revised.terrain.noise_version = spec.terrain.noise_version
     _sanitize_selected_asset_ids(revised, None)
     validate_and_repair_spec(revised)
     return revised

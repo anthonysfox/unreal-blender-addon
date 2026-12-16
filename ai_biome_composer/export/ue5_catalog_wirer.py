@@ -563,18 +563,30 @@ def _seat_rocks(unreal: Any, scatter: Any, mat_mod: Any, landscape: Any, slug: s
     plan["seated"] = seated
     tall = {m: s["tall"] for m, s in shapes.items()}
     for branch in plan["branches"]:  # loose stones are scattered by PCG, but should match the rocks they came from
-        for path, _ in branch["entries"] if branch["slot"] == "DebrisMeshes" else ():
+        for path, _ in branch["entries"] if branch["slot"] in ("DebrisMeshes", "LitterMeshes") else ():
             tall[path] = _mesh_size(unreal, path)[1]
     plan["materials"] = rock_mat.ground_rocks(unreal, mat_mod, slug, heights, tall, ground, saved / "AIBiome" / "work",
                                               dust=0.08 if planted else 0.3, match=0.2 if planted else 0.6)
+    # Pebbles are boulders made small, so the ground may only creep up a pebble's height.
+    small = [b for b in plan["branches"] if b["slot"] == "PebbleMeshes"]
+    if small:
+        sizes = {path: 0.2 * _mesh_size(unreal, path)[1] for path, _ in small[0]["entries"]}
+        looks = rock_mat.ground_rocks(unreal, mat_mod, slug, heights, sizes, ground, saved / "AIBiome" / "work",
+                                      dust=0.0, match=0.3 if planted else 0.6, suffix="_Pebble")
+        for branch in small:
+            branch["looks"] = looks
     plan["signature"] = scatter.plan_signature(plan)
 
 
 def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str, list[list[str]]],
                  tree_meshes: list[str], slug_hint: str | None, density_scale: float,
                  fern_meshes: list[str] | None = None,
-                 slots_override: dict[str, dict[str, Any]] | None = None, tree_proxy: bool = True) -> dict[str, Any]:
-    """Build and generate the PCG scatter. ``slots_override`` (scatter_plan slots) replaces the mesh arguments."""
+                 slots_override: dict[str, dict[str, Any]] | None = None, tree_proxy: bool = True,
+                 slot_options: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Build and generate the PCG scatter. ``slots_override`` (scatter_plan slots) replaces the mesh arguments.
+
+    ``slot_options`` adds "density" (a multiplier) and "looks" ({mesh: [materials]}) to slots.
+    """
     landscape, slug = find_landscape(unreal, slug_hint)
     tag = f"AIBiome:{slug}"
     origin, half = _landscape_world_bounds(unreal, landscape)
@@ -595,6 +607,9 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
     if slots_override is not None:
         slots = dict(slots_override)
         proxy = bool(slots.get("TreeMeshes", {}).get("proxy"))
+    for slot, options in (slot_options or {}).items():
+        if slots.get(slot):
+            slots[slot] = {**slots[slot], **options}
     slots = rock_piles_to_boulders(slots, lambda path: _mesh_size(unreal, path))
     plan = scatter.scatter_plan(slug, slots, water_z_cm=_water_z(unreal, scatter, tag), path_mask=mask_path,
                                 projection=projection, z_range_cm=(origin.z - half.z, origin.z + half.z),

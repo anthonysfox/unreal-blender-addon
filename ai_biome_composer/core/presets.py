@@ -380,4 +380,6 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
 
 def get_builtin_preset(preset_id: str) -> BiomeSpec:
     data = BUILTIN_PRESETS.get(preset_id) or BUILTIN_PRESETS["BASALT_CANYON"]
-    return BiomeSpec.from_dict(data)
+    spec = BiomeSpec.from_dict(data)
+    spec.terrain.noise_version = 2
+    return spec

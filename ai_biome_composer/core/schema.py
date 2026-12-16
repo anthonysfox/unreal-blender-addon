@@ -197,6 +197,7 @@ class TerrainSpec:
     rock_angularity: float = 0.60
     rock_stratification: float = 0.35
     seed: int = 42
+    noise_version: int = 1  # 2: no visible grid. New biomes get 2; see terrain_heightfield.py
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "TerrainSpec":
@@ -223,6 +224,7 @@ class TerrainSpec:
             rock_angularity=_clamp(d.get("rock_angularity"), 0.15, 0.95, 0.60),
             rock_stratification=_clamp(d.get("rock_stratification"), 0.0, 1.0, 0.35),
             seed=_clamp_int(d.get("seed"), 0, 99999, 42),
+            noise_version=_clamp_int(d.get("noise_version"), 1, 2, 1),
         )
 
 

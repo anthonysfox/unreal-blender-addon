@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 
 from ..core.ai_client import generate_biome_spec, revise_biome_spec
-from ..core.presets import BUILTIN_PRESETS
+from ..core.presets import BUILTIN_PRESETS, get_builtin_preset
 from ..core.schema import BiomeSpec
 from ..core.surroundings import build_surroundings, encode_surroundings, tree_spots
 from ..core.terrain_heightfield import generate_biome_heightfield
@@ -247,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--change needs --spec")
 
     if args.preset:
-        spec = BiomeSpec.from_dict(BUILTIN_PRESETS[args.preset])
+        spec = get_builtin_preset(args.preset)
     elif args.spec:
         spec = BiomeSpec.from_dict(json.loads(Path(args.spec).read_text(encoding="utf-8")))
     else:

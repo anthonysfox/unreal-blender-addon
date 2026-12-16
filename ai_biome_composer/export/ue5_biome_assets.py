@@ -27,6 +27,18 @@ LAYER_WORDS = {
     "Path": ("path", "trail", "floor", "dirt", "gravel", "packed"),
     "Ground": ("ground", "sand", "moss", "soil", "grass", "snow", "ash", "dirt", "floor"),
 }
+# Small things on top of trees, rocks and grass. Left out without a word where a project has none.
+EXTRA_SLOTS = ("ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes", "LitterMeshes", "PebbleMeshes", "LeafMeshes", "PlantMeshes")
+ANYWHERE_SLOTS = ("DeadwoodMeshes",)
+SCENES: dict[str, dict[str, float]] = {  # how much of each a kind of land has; 0 leaves it out
+    "temperate": {"ScrubMeshes": 0.0, "PebbleMeshes": 0.5, "LeafMeshes": 0.4},
+    "desert": {"ShrubMeshes": 0.0, "PlantMeshes": 0.0, "LeafMeshes": 0.0, "LitterMeshes": 0.0, "DeadwoodMeshes": 0.5,
+               "GrassMeshes": 0.10, "PebbleMeshes": 1.5},
+    "volcanic": {"ShrubMeshes": 0.0, "PlantMeshes": 0.0, "LeafMeshes": 0.0, "LitterMeshes": 0.0, "DeadwoodMeshes": 0.4,
+                 "ScrubMeshes": 0.25, "PebbleMeshes": 4.0},
+    "snow": {"PlantMeshes": 0.0, "LeafMeshes": 0.0, "LitterMeshes": 0.0, "ScrubMeshes": 0.4, "PebbleMeshes": 0.5},
+}
+MOST_KINDS = {"GrassMeshes": 22, "FernMeshes": 16, "PlantMeshes": 22, "ShrubMeshes": 12, "PebbleMeshes": 6, "TreeMeshes": 14}
 LAYER_ORDER = ("Ground", "Cliff", "Path", "Shoreline")
 
 
@@ -61,6 +73,9 @@ def pick_meshes(slots: dict[str, list[str]], spec: dict[str, Any] | None) -> tup
     picked: dict[str, list[str]] = {}
     unsuited: list[str] = []
     for slot, paths in slots.items():
+        if slot in ANYWHERE_SLOTS or (slot == "GrassMeshes" and climate == "desert"):
+            picked[slot] = list(paths)  # dead wood is dead wood, and desert grass is recoloured
+            continue
         fitting = [p for p in paths if climate_of(p) in (climate, None)]
         own = [p for p in fitting if climate_of(p) == climate]
         # A desert with its own rocks should not mix in unnamed ones; a forest may.
@@ -72,9 +87,41 @@ def pick_meshes(slots: dict[str, list[str]], spec: dict[str, Any] | None) -> tup
                 choice = [p for p in choice if is_conifer(p) == wants_conifer] or choice
         if paths and not choice:
             unsuited.append(slot)
-            choice = [] if slot == "DebrisMeshes" else list(paths)
+            choice = [] if slot == "DebrisMeshes" or slot in EXTRA_SLOTS else list(paths)
+            if slot in EXTRA_SLOTS:
+                unsuited.remove(slot)  # nice to have, so nothing to report
         picked[slot] = choice
     return picked, unsuited
+
+
+def season_of(spec: dict[str, Any] | None) -> str | None:
+    """"autumn" or "dry" when the recipe asks for such plants, else None."""
+    if biome_climate(spec) == "desert":
+        return "dry"
+    text = " ".join(str((spec or {}).get(k) or "") for k in ("biome_name", "mood_summary", "art_direction_notes")).lower()
+    return "autumn" if re.search(r"\bautumn|\bfall (foliage|colou?rs|leaves)", text) else None
+
+
+def spread(paths: list[str], most: int) -> list[str]:
+    """At most ``most`` of the paths, taken evenly from the whole list so every family is represented."""
+    return paths if len(paths) <= most else [paths[i * len(paths) // most] for i in range(most)]
+
+
+def dress_scene(picked: dict[str, list[str]], spec: dict[str, Any] | None, width_m: dict[str, float]
+                ) -> tuple[dict[str, list[str]], dict[str, float]]:
+    """Fill in the small things each kind of land has. Returns (meshes per slot, density multiplier per slot)."""
+    slots, climate = {k: list(v) for k, v in picked.items()}, biome_climate(spec)
+    mix = dict(SCENES[climate])
+    if season_of(spec) == "autumn":
+        mix.update(LeafMeshes=2.6, GrassMeshes=0.7)
+    slots["ScrubMeshes"] = list(slots.get("DeadwoodMeshes") or [])
+    rocks = {*(slots.get("BoulderMeshes") or []), *(slots.get("DebrisMeshes") or [])}
+    slots["PebbleMeshes"] = sorted(p for p in rocks if width_m.get(p, 9.0) <= 2.5 and "pile" not in p.lower())
+    for slot, most in MOST_KINDS.items():
+        if slots.get(slot):
+            slots[slot] = spread(slots[slot], most)
+    out = {slot: paths for slot, paths in slots.items() if mix.get(slot, 1.0) > 0.0 or slot not in EXTRA_SLOTS}
+    return out, {slot: mix[slot] for slot in out if mix.get(slot, 1.0) not in (0.0, 1.0)}
 
 
 def pick_surfaces(surfaces: dict[str, dict[str, str]], spec: dict[str, Any] | None,
