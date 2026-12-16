@@ -874,9 +874,14 @@ class StudioUI:
             result = self._scan()
         except Exception as exc:
             self.scan = None
-            self._set_text("txt_scan", "No AI Biome landscape found in this level.")
-            _log(traceback.format_exc())
-            self.say(f"Scan found nothing to edit: {exc}")
+            if type(exc).__name__ != "WirerError":
+                raise
+            if "Several" in str(exc):
+                note = "This level has several biomes. Keep one to edit it here."
+            else:
+                note = "No biome in this level yet. Generate one, or open a level that has one."
+            self._set_text("txt_scan", note)
+            self.say(note)
             return
         self.say(f"Scanned {result['slug']}.")
 
@@ -1131,7 +1136,7 @@ class StudioVerifier:
         if detail:
             self._record(True, detail)
         elif time.monotonic() > self.deadline or self.ui.status.startswith(
-                ("Failed", "Fab search failed", "Scan found nothing", "Scan the level", "Could not read")):
+                ("Failed", "Fab search failed", "No biome", "This level has several", "Scan the level", "Could not read")):
             self._record(False, self.ui.status or "Timed out.")
 
 

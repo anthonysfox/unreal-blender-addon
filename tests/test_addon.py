@@ -3927,6 +3927,19 @@ class TestUE5StudioUI(unittest.TestCase):
         env.pump()
         self.assertEqual(old["btn_profile"].on_clicked.callables, [])
 
+    def test_scanning_an_empty_level_says_what_to_do(self):
+        env = self._open()
+
+        def _nothing(slug=None):
+            raise ue5_wirer.WirerError("Run import_to_unreal.py first.")
+
+        env.ui.session.scan_level = _nothing
+        env.widgets["btn_scan"].on_clicked.broadcast()
+        self.assertIn("No biome in this level yet", env.widgets["txt_status"].text)
+        env.widgets["btn_scatter"].on_clicked.broadcast()
+        env.pump()
+        self.assertEqual(env.ui.session.calls, [])
+
     def test_unmoved_sliders_do_not_overwrite_the_level(self):
         synced = {"sun_pitch": -25.0, "fog_density": 0.008}
         self.assertEqual(ue5_studio_ui.changed_sliders({"sun_pitch": -25.0, "fog_density": 0.01, "density_scale": 1.0}, synced),
