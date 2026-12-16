@@ -18,6 +18,7 @@ KEY_SECONDS = 0.5
 CLEARANCE_CM = 1800.0  # above the ground, and above the trees where there are any
 TREE_CM = 2300.0
 FOCAL_MM = 22.0
+VALLEY_CM_PER_S = 1500.0  # an unhurried drone; faster smears what is near and outruns falling snow and rain
 
 
 def _ease(t: float) -> float:
@@ -97,6 +98,23 @@ def _along(line: list[tuple[float, float]], t: float) -> tuple[float, float]:
                         + (3 * p[1][a] - p[0][a] - 3 * p[2][a] + p[3][a]) * u ** 3) for a in (0, 1))
 
 
+def _stretch(line: list[tuple[float, float]], length: float) -> tuple[float, float]:
+    """Shares of the line where a piece this long starts and ends, with the tile's middle just past halfway."""
+    runs = [0.0]
+    for a, b in zip(line, line[1:]):
+        runs.append(runs[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+    if length >= runs[-1]:
+        return 0.0, 1.0
+    near = runs[min(range(len(line)), key=lambda i: math.hypot(*line[i]))]
+    start = max(0.0, min(runs[-1] - length, near - 0.55 * length))
+
+    def share(run: float) -> float:
+        i = max(k for k in range(len(runs) - 1) if runs[k] <= run)
+        return (i + (run - runs[i]) / ((runs[i + 1] - runs[i]) or 1.0)) / (len(line) - 1)
+
+    return share(start), share(start + length)
+
+
 def flyover(height: Height, style: str, seconds: float, *, reach: float, tile: float, water_z: float | None = None,
             wooded: bool = False, heading: float = 45.0) -> list[Key]:
     """Camera keys for one flight. ``reach``: how far out the land is known. ``tile``: half the tile's width."""
@@ -109,8 +127,10 @@ def flyover(height: Height, style: str, seconds: float, *, reach: float, tile: f
     far = reach * 0.9
     a0 = math.radians(heading)
     line: list[tuple[float, float]] = []
+    first, last = 0.0, 1.0
     if style == "Follow the valley":
         line = valley_line(height, far, floor)
+        first, last = _stretch(line, VALLEY_CM_PER_S * seconds)
     elif style == "Sweep in":
         ahead, side = (math.cos(a0), math.sin(a0)), (-math.sin(a0), math.cos(a0))
         line = [(ahead[0] * u * far + side[0] * v * far, ahead[1] * u * far + side[1] * v * far)
@@ -124,7 +144,7 @@ def flyover(height: Height, style: str, seconds: float, *, reach: float, tile: f
             flat.append((math.cos(turn) * out, math.sin(turn) * out))
             want.append(middle + tile * (1.5 - 0.75 * _ease(t)))
         else:
-            flat.append(_along(line, t * 0.97))
+            flat.append(_along(line, first + (last - first) * t * 0.97))
             if style == "Sweep in":
                 low = 1.0 - _ease(abs(t - 0.56) / 0.5)
                 want.append(middle + tile * (2.3 * (1.0 - low) + 0.42 * low))

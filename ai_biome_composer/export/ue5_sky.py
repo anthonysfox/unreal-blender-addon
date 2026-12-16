@@ -10,7 +10,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 FOLDERS = ("/Game/UltraDynamicSky/Blueprints", "/UltraDynamicSky/Blueprints")
 SKY_CLASS, WEATHER_CLASS = "Ultra_Dynamic_Sky", "Ultra_Dynamic_Weather"
@@ -19,6 +19,14 @@ OFF_TAG = "AIBiome.SkyOff"  # on the level's own lights while Ultra Dynamic Sky 
 SKY_PROPS = {"brightness": "OverallIntensity", "saturation": "Saturation", "stars": "StarsIntensity", "moon": "MoonPhase"}
 WEATHER_PROPS = {"clouds": "CloudCoverage", "fog": "Fog", "dust": "Dust", "rain": "Rain", "snow": "Snow",
                  "lightning": "ThunderAndLightning", "wind": "WindIntensity"}
+
+
+# Ultra Dynamic Sky drops snow and rain in a small box around someone walking. A flying camera leaves that box before
+# anything has fallen into view, so a render uses a larger, fuller one, with nothing right in front of the lens.
+FLIGHT_WEATHER = {"MaxSpawnDistance": 6000.0, "SpawnBoxHeight": 3000.0, "SnowParticleSpawnCount": 160000.0,
+                  "RainParticleSpawnCount": 120000.0, "SnowFlakesScale": 2.2, "RainDropsScale": 1.5,
+                  "MinimumParticleDistance": 500.0, "WeatherParticleMotionStretch": 0.4,
+                  "ParticleSpriteMotionBlurWithCameraMovement": 0.2}
 
 
 def _rules() -> Any:
@@ -174,6 +182,32 @@ def apply(unreal: Any, sky: dict[str, float]) -> dict[str, Any]:
         missing += _set(main, sky_settings(sky))
     refresh(unreal)
     return {"sky": rules.clean_sky(sky), "missing": missing}
+
+
+def weather_for_flight(unreal: Any) -> Callable[[], None]:
+    """Make falling weather fill the view of a moving camera. Returns what puts the level's own settings back.
+
+    The level is not marked as changed: a render copies the open level, so it sees these values all the same.
+    """
+    weather, quiet = actor_of(unreal, WEATHER_CLASS), unreal.PropertyAccessChangeNotifyMode.NEVER
+    before: dict[str, Any] = {}
+    for name, value in FLIGHT_WEATHER.items() if weather is not None else ():
+        try:
+            now = weather.get_editor_property(name)
+            weather.set_editor_property(name, value, quiet)
+            before[name] = now
+        except Exception:  # a version without this setting
+            continue
+
+    def restore() -> None:
+        while before:
+            name, value = before.popitem()
+            try:
+                weather.set_editor_property(name, value, quiet)
+            except Exception:  # the level was closed meanwhile
+                return
+
+    return restore
 
 
 def refresh(unreal: Any) -> None:

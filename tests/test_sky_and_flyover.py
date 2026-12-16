@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import math
+import types
 import unittest
 from pathlib import Path
 
@@ -85,6 +86,36 @@ class TestSky(unittest.TestCase):
         json.dumps(schema)
 
 
+class TestWeatherForFlight(unittest.TestCase):
+    def test_settings_come_back_and_the_level_stays_unchanged(self):
+        own = {name: 1.0 for name in uds.FLIGHT_WEATHER if name != "RainDropsScale"}  # one this version lacks
+        modes = []
+
+        class Weather:
+            def get_class(self):
+                return types.SimpleNamespace(get_name=lambda: f"{uds.WEATHER_CLASS}_C")
+
+            def get_editor_property(self, name):
+                return own[name]
+
+            def set_editor_property(self, name, value, mode=None):
+                own[name] = value
+                modes.append(mode)
+
+        actors = [Weather()]
+        unreal = types.SimpleNamespace(
+            PropertyAccessChangeNotifyMode=types.SimpleNamespace(NEVER="never"), EditorActorSubsystem=None,
+            get_editor_subsystem=lambda _cls: types.SimpleNamespace(get_all_level_actors=lambda: actors))
+        before = dict(own)
+        restore = uds.weather_for_flight(unreal)
+        self.assertEqual(own["MaxSpawnDistance"], uds.FLIGHT_WEATHER["MaxSpawnDistance"])
+        restore()
+        self.assertEqual(own, before)
+        self.assertEqual(set(modes), {"never"})
+        actors.clear()
+        uds.weather_for_flight(unreal)()  # no Ultra Dynamic Sky in the level
+
+
 class TestFlyover(unittest.TestCase):
     @staticmethod
     def land(x, y):
@@ -114,6 +145,13 @@ class TestFlyover(unittest.TestCase):
         line = fly.valley_line(self.land, 80000.0, -1e9)
         off = [abs(x - 4000 * math.sin(y / 20000)) for x, y in line]
         self.assertLess(sum(off) / len(off), 4500.0)
+
+    def test_valley_flight_keeps_a_drones_pace_over_the_tile(self):
+        places = [p for _, p, _ in self.flight("Follow the valley", water_z=-500.0)]
+        pace = [math.hypot(b[0] - a[0], b[1] - a[1]) / fly.KEY_SECONDS for a, b in zip(places, places[1:])]
+        self.assertLess(max(pace), fly.VALLEY_CM_PER_S * 1.35)
+        self.assertGreater(min(pace), fly.VALLEY_CM_PER_S * 0.6)
+        self.assertLess(min(math.hypot(p[0], p[1]) for p in places), 7000.0)
 
     def test_it_still_works_with_only_the_tile(self):
         small = lambda x, y: 100.0 if max(abs(x), abs(y)) <= 7000 else None

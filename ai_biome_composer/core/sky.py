@@ -38,7 +38,7 @@ LOOKS: dict[str, dict[str, float]] = {
     "Misty dawn": {"hour": 6.45, "clouds": 3.0, "fog": 4.5, "wind": 0.6},
     "Overcast": {"hour": 11.0, "clouds": 8.8, "fog": 2.2},
     "Thunderstorm": {"hour": 15.0, "clouds": 9.6, "fog": 3.4, "rain": 7.5, "lightning": 6.5, "wind": 6.5},
-    "Snowfall": {"hour": 10.0, "clouds": 8.5, "fog": 3.4, "snow": 5.5, "wind": 2.5},
+    "Snowfall": {"hour": 8.2, "clouds": 6.0, "fog": 3.0, "snow": 5.0, "wind": 2.5, "brightness": 1.7},
     "Sandstorm": {"hour": 16.0, "clouds": 4.0, "fog": 3.0, "dust": 7.0, "wind": 8.0},
     "Starry night": {"hour": 23.5, "clouds": 0.6, "fog": 0.5, "stars": 1.6},
     "Northern lights": {"hour": 23.0, "clouds": 0.8, "fog": 0.5, "aurora": 0.55, "stars": 1.3, "moon": 12.0},
