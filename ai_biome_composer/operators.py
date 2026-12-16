@@ -1,10 +1,12 @@
-"""Blender 5.0 operators (Poly Haven PBR/HDRI/3D curation, Vercel AI generation, Vision Critique & Polish)."""
+"""Blender 5.0 operators (Poly Haven + ambientCG PBR/HDRI/3D curation, Vercel AI generation, Vision Critique & Polish)."""
 
 from __future__ import annotations
 
 import json
+import os
 import random
 import threading
+from pathlib import Path
 from typing import Any
 
 import bpy
@@ -22,6 +24,7 @@ from .core.ai_client import (
 from .core.asset_loader import DownloadedAssetBundle, download_biome_assets
 from .blender.camera import apply_camera_preset
 from .blender.assembler import (
+    TERRAIN_OBJECT_NAME,
     apply_atmosphere_only,
     apply_vision_critique,
     build_biome_in_scene,
@@ -31,8 +34,11 @@ from .blender.assembler import (
     sync_camera_keepout,
 )
 from .blender.node_graph import logger
+from .core.ambientcg_client import build_ambientcg_candidates, merge_ambientcg_candidates
 from .core.polyhaven_client import build_candidate_shortlist
+from .core.reference_fetcher import fetch_wikimedia_reference_photos
 from .core.schema import AtmosphereSpec, BiomeSpec, CameraPresetSpec, VisionCritiqueSpec, get_builtin_preset
+from .export.ue5_exporter import export_ue5_pack, format_landscape_report, resolve_export_dir, spec_from_scene
 
 
 def _get_addon_prefs(context: bpy.types.Context):
@@ -76,6 +82,14 @@ def _collect_reference_images(props: Any) -> list[str]:
         if resolved and resolved not in paths:
             paths.append(resolved)
     return paths[:3]
+
+
+def _with_auto_reference(ref_imgs: list[str], auto_path: str) -> list[str]:
+    """Append the auto-fetched Wikimedia photo (if it still exists) after user references, capped at 3."""
+    clean = (auto_path or "").strip()
+    if clean and os.path.isfile(clean) and clean not in ref_imgs and len(ref_imgs) < 3:
+        return [*ref_imgs, clean]
+    return list(ref_imgs)
 
 
 def _tag_redraw_view3d(context: bpy.types.Context) -> None:
@@ -205,8 +219,18 @@ class AIBIOME_OT_generate(_AsyncAIBaseOperator):
         use_hdri = props.use_real_hdri and style_mode == "PHOTOREAL"
         size_hint = float(props.terrain_size_override) if props.use_size_override else None
         seed_hint = random.randint(1, 99999) if props.randomize_seed else int(props.seed)
+        auto_fetch_ref = bool(getattr(props, "auto_fetch_reference_photo", False)) and len(ref_imgs) < 3
 
-        def _task() -> tuple[BiomeSpec, DownloadedAssetBundle]:
+        def _task() -> tuple[BiomeSpec, DownloadedAssetBundle, str]:
+            gen_refs = list(ref_imgs)
+            auto_ref_path = ""
+            if auto_fetch_ref:
+                self._set_progress("Fetching Wikimedia reference photo...")
+                photos = fetch_wikimedia_reference_photos(prompt, max_images=1)  # returns [] on any failure
+                if photos:
+                    auto_ref_path = str(photos[0])
+                    gen_refs = _with_auto_reference(gen_refs, auto_ref_path)
+
             candidates = None
             if use_ph or use_hdri:
                 self._set_progress("Searching Poly Haven CC0 catalog...")
@@ -215,6 +239,14 @@ class AIBIOME_OT_generate(_AsyncAIBaseOperator):
                 except Exception as exc:
                     logger.warning("Poly Haven catalog lookup failed, continuing procedurally: %s", exc)
                     candidates = None
+            if use_ph:
+                self._set_progress("Searching ambientCG CC0 materials...")
+                try:
+                    acg_candidates = build_ambientcg_candidates(prompt)
+                    if any(acg_candidates.values()):
+                        candidates = merge_ambientcg_candidates(candidates, acg_candidates)
+                except Exception as exc:
+                    logger.warning("ambientCG lookup failed, continuing with Poly Haven only: %s", exc)
 
             self._set_progress(f"Designing biome with {model}...")
             spec = generate_biome_spec(
@@ -222,7 +254,7 @@ class AIBIOME_OT_generate(_AsyncAIBaseOperator):
                 api_key=api_key,
                 model=model,
                 base_url=base_url,
-                reference_image_paths=ref_imgs,
+                reference_image_paths=gen_refs,
                 style_mode=style_mode,
                 terrain_size_hint=size_hint,
                 seed_hint=seed_hint,
@@ -240,13 +272,15 @@ class AIBIOME_OT_generate(_AsyncAIBaseOperator):
                     progress_cb=self._set_progress,
                 )
             self._set_progress("Assembling Blender scene...")
-            return spec, bundle
+            return spec, bundle, auto_ref_path
 
         return self._start_worker(context, "Starting biome generation...", _task)
 
-    def _on_complete(self, context: bpy.types.Context, result: tuple[BiomeSpec, DownloadedAssetBundle]) -> None:
-        spec, bundle = result
+    def _on_complete(self, context: bpy.types.Context, result: tuple[BiomeSpec, DownloadedAssetBundle, str]) -> None:
+        spec, bundle, auto_ref_path = result
         props = context.scene.ai_biome
+        # Always overwrite so Vision Critique never reuses a photo fetched for an earlier prompt.
+        props.last_auto_reference_path = auto_ref_path
         if props.use_size_override:
             spec.terrain.size = float(props.terrain_size_override)
 
@@ -303,7 +337,8 @@ class AIBIOME_OT_vision_polish(_AsyncAIBaseOperator):
             self.report({"ERROR"}, f"Preview render failed: {exc}")
             return {"CANCELLED"}
 
-        ref_imgs = _collect_reference_images(props)
+        # Reuse the exact Wikimedia photo the biome was generated against, alongside user references.
+        ref_imgs = _with_auto_reference(_collect_reference_images(props), getattr(props, "last_auto_reference_path", ""))
         orig_prompt = props.prompt.strip() or spec.biome_name
         perf_tier = props.performance_tier
         use_hdri = props.use_real_hdri and spec.style_mode == "PHOTOREAL"
@@ -702,6 +737,65 @@ class AIBIOME_OT_import_json(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
+def ue5_import_command(script_path: str) -> str:
+    """Output Log command that runs a pack's import script inside the Unreal Editor."""
+    return f'py "{Path(script_path).as_posix()}"'
+
+
+class AIBIOME_OT_copy_ue5_import_command(bpy.types.Operator):
+    """Copy the Unreal Output Log command that imports the last exported UE5 pack"""
+
+    bl_idname = "aibiome.copy_ue5_import_command"
+    bl_label = "Copy Unreal Import Command"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return bool(context.scene.ai_biome.ue5_last_import_script)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        command = ue5_import_command(context.scene.ai_biome.ue5_last_import_script)
+        context.window_manager.clipboard = command
+        self.report({"INFO"}, f"Copied: {command}")
+        return {"FINISHED"}
+
+
+class AIBIOME_OT_export_ue5_pack(bpy.types.Operator):
+    """Export a UE5 Landscape pack: 16-bit heightmap, 8-bit masks and layout.json with exact import settings"""
+
+    bl_idname = "aibiome.export_ue5_pack"
+    bl_label = "Export UE5 Pack"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return bpy.data.objects.get(TERRAIN_OBJECT_NAME) is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        props = context.scene.ai_biome
+        spec = spec_from_scene(context.scene)
+        biome_name = spec.biome_name if spec is not None else (props.last_biome_name or "biome")
+        out_dir = resolve_export_dir(props.ue5_export_dir, biome_name)
+        try:
+            summary = export_ue5_pack(str(out_dir), resolution=int(props.ue5_resolution), spec=spec, context=context)
+        except Exception as exc:
+            logger.exception("UE5 pack export failed")
+            self.report({"ERROR"}, f"UE5 export failed: {exc}")
+            return {"CANCELLED"}
+        s = summary["landscape"]
+        loc = s["location_cm"]
+        props.ue5_last_export_report = "\n".join(
+            (
+                f"Resolution {s['resolution']} ({s['components']}x{s['components']} comp, 63 quads, 2x2 sect)",
+                f"Scale X {s['scale_x_cm']:.4f}  Y {s['scale_y_cm']:.4f}  Z {s['scale_z_cm']:.4f}",
+                f"Location X {loc[0]:.1f}  Y {loc[1]:.1f}  Z {s['location_z_cm']:.2f}",
+            )
+        )
+        script = summary["files"].get("unreal_import_script")
+        props.ue5_last_import_script = str(Path(summary["output_dir"]) / script) if script else ""
+        props.status_message = f"UE5 pack exported: {out_dir.name}"
+        self.report({"INFO"}, format_landscape_report(summary))
+        return {"FINISHED"}
+
+
 class AIBIOME_OT_uninstall(bpy.types.Operator):
     """Uninstall the AI Biome Composer extension from Blender"""
 
@@ -771,5 +865,7 @@ OPERATOR_CLASSES = (
     AIBIOME_OT_test_connection,
     AIBIOME_OT_export_json,
     AIBIOME_OT_import_json,
+    AIBIOME_OT_export_ue5_pack,
+    AIBIOME_OT_copy_ue5_import_command,
     AIBIOME_OT_uninstall,
 )

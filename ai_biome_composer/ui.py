@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import textwrap
 
 import bpy
 
 from .core.ai_client import DEFAULT_VERCEL_BASE_URL, DEFAULT_VERCEL_MODEL, RECOMMENDED_MODELS
+from .export.ue5_format import slugify_biome_name
 
 
 class AIBiomePreferences(bpy.types.AddonPreferences):
@@ -82,7 +84,7 @@ class AIBiomeSceneProperties(bpy.types.PropertyGroup):
     )
     use_polyhaven_assets: bpy.props.BoolProperty(
         name="Real PBR & 3D Scans",
-        description="Auto-curate & download free CC0 PBR textures and 3D photogrammetry models from Poly Haven",
+        description="Auto-curate & download free CC0 PBR textures (Poly Haven + ambientCG) and 3D photogrammetry models from Poly Haven",
         default=True,
     )
     use_real_hdri: bpy.props.BoolProperty(
@@ -122,6 +124,20 @@ class AIBiomeSceneProperties(bpy.types.PropertyGroup):
         description="Optional third reference photo for hero landmarks, rock formations, or vegetation style",
         default="",
         subtype="FILE_PATH",
+    )
+    auto_fetch_reference_photo: bpy.props.BoolProperty(
+        name="Auto-Fetch Reference Photo (Wikimedia)",
+        description=(
+            "When fewer than 3 reference images are set, download 1 real-world landscape photo matching the prompt "
+            "from Wikimedia Commons and use it for generation and Vision Critique (used only as AI reference input)"
+        ),
+        default=False,
+    )
+    last_auto_reference_path: bpy.props.StringProperty(
+        name="Last Auto-Fetched Reference Photo",
+        description="Internal: Wikimedia photo fetched during the last generation, reused by Vision Critique & Polish",
+        default="",
+        options={"HIDDEN"},
     )
     builtin_preset: bpy.props.EnumProperty(
         name="Preset",
@@ -198,6 +214,34 @@ class AIBiomeSceneProperties(bpy.types.PropertyGroup):
         min=0,
         max=10,
     )
+    ue5_resolution: bpy.props.EnumProperty(
+        name="Resolution",
+        description="UE5 Landscape heightmap resolution (Epic-recommended sizes, 63x63-quad sections, 2x2 per component)",
+        items=[
+            ("505", "505 \u00d7 505", "4x4 components - fast iteration"),
+            ("1009", "1009 \u00d7 1009", "8x8 components - UE5 recommended default"),
+            ("2017", "2017 \u00d7 2017", "16x16 components - highest detail"),
+        ],
+        default="1009",
+    )
+    ue5_export_dir: bpy.props.StringProperty(
+        name="Export Directory",
+        description="Root folder for UE5 packs; each export goes into a <biome_slug> subfolder ('//' = next to the .blend)",
+        subtype="DIR_PATH",
+        default="//ue5_exports/",
+    )
+    ue5_last_import_script: bpy.props.StringProperty(
+        name="Last UE5 Import Script",
+        description="Path of import_to_unreal.py in the most recent UE5 pack export",
+        default="",
+        options={"HIDDEN"},
+    )
+    ue5_last_export_report: bpy.props.StringProperty(
+        name="Last UE5 Export",
+        description="Landscape import values from the most recent UE5 pack export",
+        default="",
+        options={"HIDDEN"},
+    )
 
 
 class AIBIOME_PT_main_panel(bpy.types.Panel):
@@ -244,6 +288,10 @@ class AIBIOME_PT_main_panel(bpy.types.Panel):
         gen_box.label(text="Vercel AI Environment Prompt", icon="WORLD_DATA")
         gen_box.prop(props, "prompt", text="")
         gen_box.prop(props, "reference_image", text="Ref 1 (Mood)")
+        auto_row = gen_box.row(align=True)
+        auto_row.prop(props, "auto_fetch_reference_photo", icon="URL")
+        if props.auto_fetch_reference_photo and props.last_auto_reference_path:
+            gen_box.label(text=f"Auto ref: {os.path.basename(props.last_auto_reference_path)}", icon="IMAGE_DATA")
         if props.reference_image.strip() or props.reference_image_2.strip():
             gen_box.prop(props, "reference_image_2", text="Ref 2 (Style)")
         if props.reference_image_2.strip() or props.reference_image_3.strip():
@@ -329,8 +377,46 @@ class AIBIOME_PT_main_panel(bpy.types.Panel):
             status_row.label(text=props.status_message[:64], icon=icon)
 
 
+class AIBIOME_PT_ue5_export(bpy.types.Panel):
+    bl_label = "Unreal Engine 5 Export"
+    bl_idname = "AIBIOME_PT_ue5_export"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "AI Biome"
+    bl_parent_id = "AIBIOME_PT_main_panel"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        props = context.scene.ai_biome
+        layout.prop(props, "ue5_resolution")
+        layout.prop(props, "ue5_export_dir", text="Directory")
+        slug = slugify_biome_name(props.last_biome_name)
+        target = layout.row()
+        target.enabled = False
+        target.label(text=f"\u2192 {props.ue5_export_dir.rstrip('/').rstrip(chr(92))}/{slug}/", icon="FILE_FOLDER")
+
+        row = layout.row()
+        row.scale_y = 1.3
+        row.enabled = bpy.data.objects.get("AI_Biome_Terrain") is not None and not props.is_busy
+        row.operator("aibiome.export_ue5_pack", text="Export UE5 Pack", icon="EXPORT")
+
+        if props.ue5_last_import_script:
+            box = layout.box()
+            box.label(text="In Unreal: Tools > Execute Python Script...", icon="INFO")
+            box.label(text="pick import_to_unreal.py in the pack folder,")
+            box.label(text="or paste this into the Output Log Cmd box:")
+            box.operator("aibiome.copy_ue5_import_command", text="Copy Unreal Import Command", icon="COPYDOWN")
+        if props.ue5_last_export_report:
+            box = layout.box()
+            box.label(text="Manual import values (not needed with the script):", icon="PREFERENCES")
+            for line in props.ue5_last_export_report.splitlines():
+                box.label(text=line)
+
+
 UI_CLASSES = (
     AIBiomePreferences,
     AIBiomeSceneProperties,
     AIBIOME_PT_main_panel,
+    AIBIOME_PT_ue5_export,
 )

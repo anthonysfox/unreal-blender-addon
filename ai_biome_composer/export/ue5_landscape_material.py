@@ -1,0 +1,747 @@
+"""Master landscape material + active instance builder for AI Biome Composer UE5 packs.
+
+Copied into every exported pack next to ``import_to_unreal.py``; the importer loads it
+from its own folder. It can also be run on its own inside the Unreal Editor to rebuild
+the master material in place (``py ".../ue5_landscape_material.py"``).
+
+Assets it owns (all under ``/Game/AIBiome``):
+  * ``M_AIBiome_Landscape_Auto``     master material, rebuilt idempotently when its
+                                       build version changes (or on ``--rebuild-material``)
+  * ``MI_AIBiome_Landscape_Active``  the instance assigned to landscapes; each import
+                                       updates only bounds, masks, tints and wetness on it
+  * ``Defaults/T_AIBiome_Default_*`` tiny neutral textures so every texture slot has a
+                                       valid default of the right sampler type
+  * ``<biome>/T_<biome>_Mask_*``      the Blender masks, imported as linear data
+
+Shader layout: four surface layers (Ground, Cliff, Path, Shoreline), each with
+BaseColor / Normal / ORM / Height texture slots, tint, tiling and roughness multiplier. Layer UVs
+are world-aligned (AbsoluteWorldPosition.XY * Tiling) and BaseColor/Normal are sampled
+at two scales blended by low-frequency world noise. Ground/Cliff split by world normal Z
+with noise breakup, then Path and Shoreline are laid on top from the Blender masks,
+which are projected straight from world XY (no weightmaps). ``UseTextures`` (static
+switch, off by default) selects textured layers vs. tinted procedural variation, so the
+material looks right before any Megascans textures are assigned; ``<Layer>_UseTextures``
+(default on) lets a layer without textures stay procedural while the others are textured.
+
+Nanite tessellation is enabled on the master (Displacement Scaling 10 cm, centre 0.5) and
+Displacement = Lerp(0.5, blended layer height, DisplacementStrength), blended through the
+same Ground/Cliff/Path/Shoreline chain as BaseColor. Each layer's height comes from ORM.B
+(UE/Fab ORDp textures) or, when its static switch ``<Layer>_HeightFromORM`` is off, from
+the R channel of its own ``<Layer>_Height`` texture (Megascans ``_H`` maps, whose ORM.B is
+metallic). The Height default is neutral grey, so a layer without a height map stays flat. It only moves the surface on a Nanite
+landscape in a project with r.Nanite.AllowTessellation=1.
+
+Everything above the "Unreal side" banner is plain Python (unit-tested without Unreal).
+"""
+
+from __future__ import annotations
+
+import colorsys
+import struct
+import zlib
+from pathlib import Path
+from typing import Any
+
+MATERIAL_BUILD_VERSION = "4"   # 3: Nanite displacement from ORM.B; 4: per-layer Height slot + HeightFromORM
+VERSION_TAG = "AIBiome.MaterialVersion"
+CONTENT_ROOT = "/Game/AIBiome"
+DEFAULTS_FOLDER = f"{CONTENT_ROOT}/Defaults"
+MASTER_MATERIAL_NAME = "M_AIBiome_Landscape_Auto"
+ACTIVE_INSTANCE_NAME = "MI_AIBiome_Landscape_Active"
+
+LAYERS = ("Ground", "Cliff", "Path", "Shoreline")
+LAYER_TEXTURE_SLOTS = ("BaseColor", "Normal", "ORM", "Height")
+HEIGHT_SWITCH_SUFFIX = "HeightFromORM"   # static switch per layer, True = height from ORM.B
+LAYER_TEXTURED_SUFFIX = "UseTextures"    # static switch per layer, ANDed with the global UseTextures
+MASK_PARAMS = {"path": "Mask_Path", "shoreline": "Mask_Shoreline", "moisture": "Mask_Moisture"}
+USE_TEXTURES_PARAM = "UseTextures"
+
+GROUP_BOUNDS = "1. Bounds & Masks"
+GROUP_BLEND = "6. Blending & Detail"
+
+DEFAULT_LAYER_TILING = 0.0025          # 1 / 400 cm -> ~4 m world-space tiles
+DEFAULT_SHORELINE_WETNESS = 0.75
+UNTEXTURED_ROUGHNESS = {"Ground": 0.88, "Cliff": 0.78, "Path": 0.93, "Shoreline": 0.72}
+BLEND_SCALARS = (
+    ("RockStartNormalZ", 0.84),
+    ("RockSharpness", 7.0),
+    ("MacroTilingScale", 0.22),
+    ("MacroBlendStrength", 0.45),
+    ("ShorelineWetness", DEFAULT_SHORELINE_WETNESS),
+    ("WetDarkenFactor", 0.42),
+    ("WetRoughness", 0.10),
+    ("MoistureDarken", 0.86),          # BaseColor multiplier in fully damp pockets
+    ("MoistureRoughnessMult", 0.85),   # roughness multiplier in fully damp pockets
+    ("TextureTintStrength", 0.35),     # hue-only tint strength on textured layers
+    ("DisplacementStrength", 1.0),     # 0 = flat (0.5 everywhere), 1 = full blended ORM.B height
+)
+ROUGHNESS_CLAMP = (0.06, 0.98)
+MACRO_NOISE_SCALE = 0.00035            # ~30 m features (world units are cm)
+DETAIL_NOISE_SCALE = 0.004             # ~2.5 m features
+CLIFF_BREAKUP = 0.10                   # +-0.05 jitter on normal Z before the rock threshold
+LUMA = (0.2126, 0.7152, 0.0722)
+
+DISPLACEMENT_MAGNITUDE_CM = 10.0       # Material > Nanite > Displacement Scaling
+DISPLACEMENT_CENTER = 0.5              # height value that leaves the surface where it is
+NEUTRAL_HEIGHT = 0.5
+
+DEFAULT_LOWLAND = (0.14, 0.18, 0.10)
+DEFAULT_CLIFF = (0.12, 0.12, 0.13)
+
+# Sampler type per slot kind. ORM and masks are linear data imported as TC_MASKS.
+SAMPLER_TYPES = {"color": "SAMPLERTYPE_COLOR", "normal": "SAMPLERTYPE_NORMAL", "orm": "SAMPLERTYPE_MASKS",
+                 "mask": "SAMPLERTYPE_MASKS", "height": "SAMPLERTYPE_LINEAR_GRAYSCALE"}
+DEFAULT_TEXTURES = {
+    "color": {"name": "T_AIBiome_Default_White", "rgb": (255, 255, 255), "srgb": True, "compression": "TC_DEFAULT"},
+    "normal": {"name": "T_AIBiome_Default_Normal", "rgb": (128, 128, 255), "srgb": False, "compression": "TC_NORMALMAP"},
+    # ORDp layout like Megascans: R = AO 1, G = roughness 0.88, B = height 0.5 (neutral displacement)
+    "orm": {"name": "T_AIBiome_Default_ORM", "rgb": (255, 224, 128), "srgb": False, "compression": "TC_MASKS"},
+    "mask": {"name": "T_AIBiome_Default_MaskBlack", "rgb": (0, 0, 0), "srgb": False, "compression": "TC_MASKS"},
+    # Single-channel height, neutral 0.5 (128/255 = 0.502 -> 0.02 cm with 10 cm Nanite magnitude)
+    "height": {"name": "T_AIBiome_Default_Height", "rgb": (128, 128, 128), "srgb": False, "compression": "TC_GRAYSCALE"},
+}
+DEFAULT_TEXTURE_SIZE = 8
+DEFAULT_RGB_TAG = "AIBiome.DefaultRGB"
+LAST_COMPILE_ERRORS: list[str] = []
+
+
+def layer_group(layer: str) -> str:
+    return f"{2 + LAYERS.index(layer)}. Layer - {layer}"
+
+
+def layer_texture_parameter_names() -> tuple[str, ...]:
+    """Slots that belong to the user (Megascans/Fab) or the catalog wirer; the importer never writes them."""
+    return tuple(f"{layer}_{slot}" for layer in LAYERS for slot in LAYER_TEXTURE_SLOTS)
+
+
+def layer_switch_parameter_names() -> tuple[str, ...]:
+    """Per-layer switches (height source, textured); like the texture slots, never written by an import."""
+    return tuple(f"{layer}_{suffix}" for layer in LAYERS for suffix in (HEIGHT_SWITCH_SUFFIX, LAYER_TEXTURED_SUFFIX))
+
+
+def layer_wiring_updates(layer: str, textures: dict[str, str], tiling: float | None,
+                         displacement_source: str | None) -> dict[str, dict[str, Any]]:
+    """MI values that wire one catalog surface into a layer (used by ue5_catalog_wirer).
+
+    ``textures`` maps slot kind (base_color/normal/orm/height) to an asset path. Height:
+    ``orm_b`` reads ORM.B (switch on); ``height_map`` reads ``<Layer>_Height`` (switch off);
+    no source -> switch off with the neutral grey default, so the layer never sinks or rises.
+    """
+    if layer not in LAYERS:
+        raise ValueError(f"Unknown landscape layer {layer!r}")
+    slot_names = {"base_color": "BaseColor", "normal": "Normal", "orm": "ORM", "height": "Height"}
+    out_tex = {f"{layer}_{slot_names[k]}": v for k, v in textures.items() if k in slot_names and v}
+    from_orm = displacement_source == "orm_b"
+    if from_orm or displacement_source != "height_map" or f"{layer}_Height" not in out_tex:
+        out_tex.pop(f"{layer}_Height", None)
+    scalars = {f"{layer}_Tiling": float(tiling)} if tiling else {}
+    return {"textures": out_tex, "scalars": scalars,
+            "switches": {f"{layer}_{HEIGHT_SWITCH_SUFFIX}": from_orm, f"{layer}_{LAYER_TEXTURED_SUFFIX}": True},
+            "reset_height": not from_orm and f"{layer}_Height" not in out_tex}
+
+
+def _rgb(value: Any, default: tuple[float, float, float]) -> tuple[float, float, float]:
+    try:
+        r, g, b = (min(1.0, max(0.0, float(c))) for c in list(value)[:3])
+        return (r, g, b)
+    except (TypeError, ValueError):
+        return default
+
+
+def _hsv_adjust(rgb: tuple[float, float, float], sat: float, val: float) -> tuple[float, float, float]:
+    h, s, v = colorsys.rgb_to_hsv(*rgb)
+    return colorsys.hsv_to_rgb(h, min(1.0, s * sat), min(1.0, v * val))
+
+
+def _multiply_mix(rgb: tuple[float, float, float], factor: float, other: tuple[float, float, float]):
+    return tuple(c * (1.0 - factor + factor * o) for c, o in zip(rgb, other))
+
+
+def biome_layer_tints(biome_spec: dict[str, Any] | None) -> dict[str, tuple[float, float, float]]:
+    """Linear layer tints derived from BiomeSpec exactly like the Blender terrain shader.
+
+    Ground = lowland albedo, Cliff = cliff albedo, Path = the compacted trail tread
+    (lowland desaturated x0.58, value x0.72, multiplied by warm earth at 0.58) and
+    Shoreline = the damp lakeside loam (lowland * 0.56 + 0.02, clamped 0.035..0.46).
+    """
+    material = (biome_spec or {}).get("material") or {}
+    low = _rgb(material.get("lowland_color"), DEFAULT_LOWLAND)
+    cliff = _rgb(material.get("cliff_color"), DEFAULT_CLIFF)
+    path = _multiply_mix(_hsv_adjust(low, 0.58, 0.72), 0.58, (0.58, 0.52, 0.46))
+    shore = tuple(max(0.035, min(0.46, c * 0.56 + 0.020)) for c in low)
+    return {"Ground": low, "Cliff": cliff, "Path": tuple(path), "Shoreline": shore}
+
+
+def biome_water_type(biome_spec: dict[str, Any] | None, layout_water: dict[str, Any] | None = None) -> str:
+    atmosphere = (biome_spec or {}).get("atmosphere") or {}
+    return str(atmosphere.get("water_type") or (layout_water or {}).get("type") or "NONE").upper()
+
+
+def shoreline_wetness_for(biome_spec: dict[str, Any] | None, layout_water: dict[str, Any] | None = None) -> float:
+    """Glossy wet band only next to real water (lava/ice shores and dry biomes stay dry)."""
+    return DEFAULT_SHORELINE_WETNESS if biome_water_type(biome_spec, layout_water) == "WATER" else 0.0
+
+
+def landscape_material_parameters() -> list[dict[str, Any]]:
+    """Every parameter of the master material: name, kind, group, default, sort priority."""
+    params: list[dict[str, Any]] = []
+
+    def add(name: str, kind: str, group: str, default: Any, priority: int, slot: str | None = None) -> None:
+        params.append({"name": name, "kind": kind, "group": group, "default": default, "priority": priority,
+                       "slot": slot})
+
+    add("LandscapeOriginXY", "vector", GROUP_BOUNDS, (0.0, 0.0, 0.0, 0.0), 0)
+    add("LandscapeExtentXY", "vector", GROUP_BOUNDS, (10000.0, 10000.0, 0.0, 0.0), 1)
+    for i, name in enumerate(MASK_PARAMS.values()):
+        add(name, "texture", GROUP_BOUNDS, "mask", 2 + i, slot="mask")
+    tints = biome_layer_tints(None)
+    for layer in LAYERS:
+        group = layer_group(layer)
+        add(f"{layer}_BaseColor", "texture", group, "color", 0, slot="color")
+        add(f"{layer}_Normal", "texture", group, "normal", 1, slot="normal")
+        add(f"{layer}_ORM", "texture", group, "orm", 2, slot="orm")
+        add(f"{layer}_Height", "texture", group, "height", 3, slot="height")
+        add(f"{layer}_{HEIGHT_SWITCH_SUFFIX}", "switch", group, True, 4)
+        add(f"{layer}_{LAYER_TEXTURED_SUFFIX}", "switch", group, True, 5)
+        add(f"{layer}_Tint", "vector", group, (*tints[layer], 1.0), 6)
+        add(f"{layer}_Tiling", "scalar", group, DEFAULT_LAYER_TILING, 7)
+        add(f"{layer}_RoughnessMult", "scalar", group, 1.0, 8)
+    for i, (name, value) in enumerate(BLEND_SCALARS):
+        add(name, "scalar", GROUP_BLEND, value, i)
+    add(USE_TEXTURES_PARAM, "switch", GROUP_BLEND, False, len(BLEND_SCALARS))
+    return params
+
+
+def mask_projection_params(actor_location_cm: Any, scale_cm: Any, resolution: int) -> dict[str, tuple[float, float]]:
+    """LandscapeOriginXY / LandscapeExtentXY so that mask texel i lands exactly on vertex i.
+
+    Landscape vertex i sits at ``actor + i * scale``; the shader computes
+    ``uv = (world - origin) / extent`` and texel i is centred at ``(i + 0.5) / res``.
+    Solving both gives ``origin = actor - scale / 2`` and ``extent = res * scale``:
+    the masks cover each vertex's texel footprint, half a quad beyond the outer vertices.
+    """
+    res = int(resolution)
+    sx, sy = float(scale_cm[0]), float(scale_cm[1])
+    return {
+        "origin": (float(actor_location_cm[0]) - 0.5 * sx, float(actor_location_cm[1]) - 0.5 * sy),
+        "extent": (res * sx, res * sy),
+    }
+
+
+def mask_uv(world_xy: Any, projection: dict[str, tuple[float, float]]) -> tuple[float, float]:
+    """Python mirror of the shader's mask UV (for tests and debugging)."""
+    ox, oy = projection["origin"]
+    ex, ey = projection["extent"]
+    u = (float(world_xy[0]) - ox) / max(ex, 1.0)
+    v = (float(world_xy[1]) - oy) / max(ey, 1.0)
+    return (min(1.0, max(0.0, u)), min(1.0, max(0.0, v)))
+
+
+def active_instance_updates(biome_spec: dict[str, Any] | None, layout_water: dict[str, Any] | None,
+                            projection: dict[str, tuple[float, float]],
+                            mask_assets: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """The only values an import writes onto MI_AIBiome_Landscape_Active."""
+    ox, oy = projection["origin"]
+    ex, ey = projection["extent"]
+    vectors: dict[str, tuple[float, ...]] = {
+        "LandscapeOriginXY": (ox, oy, 0.0, 0.0),
+        "LandscapeExtentXY": (ex, ey, 0.0, 0.0),
+    }
+    for layer, rgb in biome_layer_tints(biome_spec).items():
+        vectors[f"{layer}_Tint"] = (*rgb, 1.0)
+    textures = {MASK_PARAMS[stem]: path for stem, path in mask_assets.items() if stem in MASK_PARAMS}
+    return {
+        "vectors": vectors,
+        "scalars": {"ShorelineWetness": shoreline_wetness_for(biome_spec, layout_water)},
+        "textures": textures,
+    }
+
+
+def encode_png_rgb(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
+    """Solid-colour 8-bit RGB PNG (used for the default slot textures)."""
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+    row = b"\x00" + bytes(rgb) * width
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(row * height, 9)) + chunk(b"IEND", b"")
+
+
+def default_texture_is_stale(kind: str, recorded_rgb_tag: str) -> bool:
+    """True when an existing default texture holds old pixels.
+
+    Defaults made before the colour was recorded carry no tag; their pixels still match
+    except the ORM default, whose B channel moved from 0 (metal) to 128 (neutral height).
+    The height default has always been tagged, so an untagged one is treated as stale.
+    """
+    current = ",".join(str(c) for c in DEFAULT_TEXTURES[kind]["rgb"])
+    if recorded_rgb_tag == current:
+        return False
+    return bool(recorded_rgb_tag) or kind in ("orm", "height")
+
+
+def needs_rebuild(recorded_version: str) -> bool:
+    """Rebuild only an older (or untagged) master: a newer one, built by a newer copy of this
+    script (e.g. ue5_catalog_wirer.py next to an old pack's importer), is never downgraded."""
+    try:
+        return int(recorded_version) < int(MATERIAL_BUILD_VERSION)
+    except (TypeError, ValueError):
+        return True
+
+
+def mask_asset_name(slug: str, stem: str) -> str:
+    return f"T_{slug}_Mask_{stem.title()}"
+
+
+# ----------------------------------------------------------------------------
+# Unreal side
+# ----------------------------------------------------------------------------
+
+def _log(message: str) -> None:
+    line = f"[AI Biome] {message}"
+    print(line)
+    try:
+        import unreal
+        unreal.log(line)
+    except Exception:
+        pass
+
+
+def _configure_texture(unreal: Any, tex: Any, *, srgb: bool, compression: str, clamp: bool = False,
+                       stretch_pot: bool = False) -> bool:
+    wanted: dict[str, Any] = {
+        "srgb": srgb,
+        "compression_settings": getattr(unreal.TextureCompressionSettings, compression),
+    }
+    if clamp:
+        wanted["address_x"] = unreal.TextureAddress.TA_CLAMP
+        wanted["address_y"] = unreal.TextureAddress.TA_CLAMP
+    if stretch_pot:  # 505/1009/2017 masks -> power of two so they get mips (no shimmer at distance)
+        wanted["power_of_two_mode"] = unreal.TexturePowerOfTwoSetting.STRETCH_TO_POWER_OF_TWO
+    changed = False
+    for key, value in wanted.items():
+        if tex.get_editor_property(key) != value:
+            tex.set_editor_property(key, value)
+            changed = True
+    return changed
+
+
+def _import_texture(unreal: Any, source: Path, folder: str, name: str, **settings: Any) -> Any:
+    task = unreal.AssetImportTask()
+    task.set_editor_property("filename", str(source))
+    task.set_editor_property("destination_path", folder)
+    task.set_editor_property("destination_name", name)
+    task.set_editor_property("replace_existing", True)
+    task.set_editor_property("automated", True)
+    task.set_editor_property("save", False)
+    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    asset_path = f"{folder}/{name}"
+    tex = unreal.EditorAssetLibrary.load_asset(asset_path)
+    if tex is None:
+        raise RuntimeError(f"Texture import failed: {source} -> {asset_path}")
+    _configure_texture(unreal, tex, **settings)
+    unreal.EditorAssetLibrary.save_loaded_asset(tex, False)
+    return tex
+
+
+def ensure_default_textures(unreal: Any) -> dict[str, Any]:
+    """Neutral defaults per slot kind: white sRGB, flat normal, ORDp (AO 1, rough 0.88, height 0.5), black mask."""
+    scratch = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())) / "AIBiome" / "defaults"
+    out: dict[str, Any] = {}
+    for kind, info in DEFAULT_TEXTURES.items():
+        settings = {"srgb": info["srgb"], "compression": info["compression"]}
+        asset_path = f"{DEFAULTS_FOLDER}/{info['name']}"
+        rgb_tag = ",".join(str(c) for c in info["rgb"])
+        tex = None
+        if unreal.EditorAssetLibrary.does_asset_exist(asset_path):
+            tex = unreal.EditorAssetLibrary.load_asset(asset_path)
+            if default_texture_is_stale(kind, unreal.EditorAssetLibrary.get_metadata_tag(tex, DEFAULT_RGB_TAG)):
+                tex = None  # pixels changed between builder versions: re-import over it
+            elif _configure_texture(unreal, tex, **settings):
+                unreal.EditorAssetLibrary.save_loaded_asset(tex, False)
+        if tex is None:
+            scratch.mkdir(parents=True, exist_ok=True)
+            png = scratch / f"{info['name']}.png"
+            png.write_bytes(encode_png_rgb(DEFAULT_TEXTURE_SIZE, DEFAULT_TEXTURE_SIZE, info["rgb"]))
+            tex = _import_texture(unreal, png, DEFAULTS_FOLDER, info["name"], **settings)
+            unreal.EditorAssetLibrary.set_metadata_tag(tex, DEFAULT_RGB_TAG, rgb_tag)
+            unreal.EditorAssetLibrary.save_loaded_asset(tex, False)
+        out[kind] = tex
+    return out
+
+
+def import_mask_textures(unreal: Any, mask_files: dict[str, str], slug: str) -> dict[str, Any]:
+    """Import (or re-import over) the Blender masks as linear, clamped TC_MASKS textures."""
+    folder = f"{CONTENT_ROOT}/{slug}"
+    out: dict[str, Any] = {}
+    for stem in MASK_PARAMS:
+        source = mask_files.get(stem)
+        if not source or not Path(source).is_file():
+            continue
+        out[stem] = _import_texture(unreal, Path(source), folder, mask_asset_name(slug, stem), srgb=False,
+                                    compression="TC_MASKS", clamp=True, stretch_pot=True)
+    return out
+
+
+class _Graph:
+    """Small helper over MaterialEditingLibrary that lays nodes out in columns."""
+
+    COL_W = 340
+    ROW_H = 150
+
+    def __init__(self, unreal: Any, material: Any, defaults: dict[str, Any]) -> None:
+        self.u = unreal
+        self.mat = material
+        self.mel = unreal.MaterialEditingLibrary
+        self.defaults = defaults
+        self.rows: dict[int, int] = {}
+        self.params = {p["name"]: p for p in landscape_material_parameters()}
+        self.cache: dict[Any, Any] = {}
+
+    def node(self, cls: str, col: int, **props: Any) -> Any:
+        y = self.rows.get(col, 0)
+        self.rows[col] = y + self.ROW_H
+        expr = self.mel.create_material_expression(self.mat, getattr(self.u, cls), -5200 + col * self.COL_W, y - 2400)
+        for key, value in props.items():
+            expr.set_editor_property(key, value)
+        return expr
+
+    def pin(self, value: Any, col: int) -> tuple[Any, str]:
+        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], str):
+            return value
+        if isinstance(value, (int, float)):
+            key = ("const", float(value), col)
+            if key not in self.cache:
+                self.cache[key] = (self.node("MaterialExpressionConstant", col, r=float(value)), "")
+            return self.cache[key]
+        return (value, "")
+
+    def link(self, src: Any, dst: Any, input_name: str, col: int) -> None:
+        node, output = self.pin(src, col)
+        if not self.mel.connect_material_expressions(node, output, dst, input_name):
+            raise RuntimeError(f"Could not connect {node.get_name()}.{output!r} -> {dst.get_name()}.{input_name!r}")
+
+    def op(self, cls: str, col: int, inputs: dict[str, Any], **props: Any) -> tuple[Any, str]:
+        expr = self.node(cls, col, **props)
+        for name, src in inputs.items():
+            self.link(src, expr, name, col - 1)
+        return (expr, "")
+
+    def mul(self, a, b, col): return self.op("MaterialExpressionMultiply", col, {"A": a, "B": b})
+    def add(self, a, b, col): return self.op("MaterialExpressionAdd", col, {"A": a, "B": b})
+    def sub(self, a, b, col): return self.op("MaterialExpressionSubtract", col, {"A": a, "B": b})
+    def div(self, a, b, col): return self.op("MaterialExpressionDivide", col, {"A": a, "B": b})
+    def max(self, a, b, col): return self.op("MaterialExpressionMax", col, {"A": a, "B": b})
+    def dot(self, a, b, col): return self.op("MaterialExpressionDotProduct", col, {"A": a, "B": b})
+    def lerp(self, a, b, t, col): return self.op("MaterialExpressionLinearInterpolate", col, {"A": a, "B": b, "Alpha": t})
+    def sat(self, x, col): return self.op("MaterialExpressionSaturate", col, {"Input": x})
+
+    def clamp(self, x, lo: float, hi: float, col: int):
+        return self.op("MaterialExpressionClamp", col, {"Input": x}, min_default=float(lo), max_default=float(hi))
+
+    def mask(self, x, channels: str, col: int):
+        flags = {c: c in channels for c in "rgba"}
+        return self.op("MaterialExpressionComponentMask", col, {"Input": x}, **flags)
+
+    def const3(self, rgb, col: int):
+        return (self.node("MaterialExpressionConstant3Vector", col, constant=self.u.LinearColor(*rgb, 0.0)), "")
+
+    def noise(self, position, scale: float, levels: int, col: int):
+        return self.op("MaterialExpressionNoise", col, {"World Position": position}, scale=float(scale),
+                       levels=int(levels), output_min=0.0, output_max=1.0, turbulence=False, quality=1,
+                       noise_function=self.u.NoiseFunction.NOISEFUNCTION_SIMPLEX_TEX)
+
+    def param(self, name: str):
+        """Scalar/vector parameter node from the table (one node per name)."""
+        if name in self.cache:
+            return self.cache[name]
+        p = self.params[name]
+        common = {"parameter_name": name, "group": p["group"], "sort_priority": p["priority"]}
+        if p["kind"] == "scalar":
+            pin = (self.node("MaterialExpressionScalarParameter", 0, default_value=float(p["default"]), **common), "")
+        elif p["kind"] == "vector":
+            pin = (self.node("MaterialExpressionVectorParameter", 0, default_value=self.u.LinearColor(*p["default"]),
+                             **common), "RGB")
+        else:
+            raise KeyError(f"{name} is not a scalar/vector parameter")
+        self.cache[name] = pin
+        return pin
+
+    def texture(self, name: str, uv, col: int, clamp: bool = False) -> Any:
+        """TextureSampleParameter2D with the slot's default texture, sampler type and shared sampler."""
+        p = self.params[name]
+        expr = self.node(
+            "MaterialExpressionTextureSampleParameter2D", col,
+            parameter_name=name, group=p["group"], sort_priority=p["priority"],
+            texture=self.defaults[p["slot"]],
+            sampler_type=getattr(self.u.MaterialSamplerType, SAMPLER_TYPES[p["slot"]]),
+            # Shared world-group samplers lift the 16-sampler limit (up to 35 samples here).
+            sampler_source=(self.u.SamplerSourceMode.SSM_CLAMP_WORLD_GROUP_SETTINGS if clamp
+                            else self.u.SamplerSourceMode.SSM_WRAP_WORLD_GROUP_SETTINGS),
+        )
+        self.link(uv, expr, "UVs", col - 1)
+        return expr
+
+    def switch(self, true_pin, false_pin, col: int, name: str = USE_TEXTURES_PARAM):
+        p = self.params[name]
+        return self.op("MaterialExpressionStaticSwitchParameter", col, {"True": true_pin, "False": false_pin},
+                       parameter_name=name, group=p["group"], sort_priority=p["priority"],
+                       default_value=bool(p["default"]))
+
+    def output(self, pin, prop: str) -> None:
+        node, out = pin
+        if not self.mel.connect_material_property(node, out, getattr(self.u.MaterialProperty, prop)):
+            raise RuntimeError(f"Could not connect material output {prop}")
+
+
+def _build_graph(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
+    g = _Graph(unreal, material, defaults)
+    world = g.node("MaterialExpressionWorldPosition", 0)
+    world_xy, world_xyz = (world, "XY"), (world, "XYZ")
+
+    # Shared low-frequency fields
+    noise_macro = g.noise(world_xyz, MACRO_NOISE_SCALE, 3, 1)
+    noise_detail = g.noise(world_xyz, DETAIL_NOISE_SCALE, 2, 1)
+    macro_alpha = g.sat(g.mul(noise_macro, g.param("MacroBlendStrength"), 2), 3)
+    variation = g.mul(g.lerp(0.80, 1.15, noise_macro, 2), g.lerp(0.93, 1.06, noise_detail, 2), 3)
+
+    # Ground vs cliff: world normal Z with noise breakup so the transition is not a ruler line
+    normal_z = g.mask((g.node("MaterialExpressionVertexNormalWS", 0), ""), "b", 1)
+    breakup = g.mul(g.sub(noise_detail, 0.5, 2), CLIFF_BREAKUP, 3)
+    slope_t = g.sat(g.mul(g.sub(g.param("RockStartNormalZ"), g.add(normal_z, breakup, 4), 5),
+                          g.param("RockSharpness"), 6), 7)
+
+    # World-aligned mask projection: uv = (world.xy - origin) / max(extent, 1), clamped
+    origin = g.mask(g.param("LandscapeOriginXY"), "rg", 1)
+    extent = g.max(g.mask(g.param("LandscapeExtentXY"), "rg", 1), 1.0, 2)
+    mask_uv_pin = g.sat(g.div(g.sub(world_xy, origin, 2), extent, 3), 4)
+    m_path = (g.texture("Mask_Path", mask_uv_pin, 5, clamp=True), "R")
+    m_shore = (g.texture("Mask_Shoreline", mask_uv_pin, 5, clamp=True), "R")
+    m_moist = (g.texture("Mask_Moisture", mask_uv_pin, 5, clamp=True), "R")
+
+    luma = g.const3(LUMA, 1)
+    macro_tiling = g.param("MacroTilingScale")
+    tint_strength = g.param("TextureTintStrength")
+    flat_normal = g.const3((0.0, 0.0, 1.0), 9)
+
+    layer_out: dict[str, dict[str, Any]] = {}
+    for layer in LAYERS:
+        tint = g.param(f"{layer}_Tint")
+        rough_mult = g.param(f"{layer}_RoughnessMult")
+        uv_near = g.mul(world_xy, g.param(f"{layer}_Tiling"), 2)
+        uv_far = g.mul(uv_near, macro_tiling, 3)
+
+        bc_near = g.texture(f"{layer}_BaseColor", uv_near, 4)
+        bc_far = g.texture(f"{layer}_BaseColor", uv_far, 4)
+        n_near = g.texture(f"{layer}_Normal", uv_near, 4)
+        n_far = g.texture(f"{layer}_Normal", uv_far, 4)
+        orm = g.texture(f"{layer}_ORM", uv_near, 4)
+        orm_far = g.texture(f"{layer}_ORM", uv_far, 4)
+
+        # Textured: dual-scale samples blended by macro noise; tint is luminance-normalised so it shifts
+        # hue without crushing a scan's brightness (TextureTintStrength 0 = untouched texture).
+        tint_hue = g.div(tint, g.max(g.dot(tint, luma, 5), 0.02, 6), 7)
+        tint_factor = g.lerp(1.0, tint_hue, tint_strength, 8)
+        bc_tex = g.mul(g.lerp((bc_near, "RGB"), (bc_far, "RGB"), macro_alpha, 5), tint_factor, 9)
+        n_tex = g.lerp((n_near, "RGB"), (n_far, "RGB"), macro_alpha, 5)
+        r_tex = g.mul((orm, "G"), rough_mult, 5)
+        # Height, same macro blend as BaseColor: ORDp B channel, or the layer's own _H map (R). The
+        # static switch compiles out the unused branch, so each layer pays for one source only.
+        h_orm = g.lerp((orm, "B"), (orm_far, "B"), macro_alpha, 5)
+        h_near = g.texture(f"{layer}_Height", uv_near, 4)
+        h_far = g.texture(f"{layer}_Height", uv_far, 4)
+        h_map = g.lerp((h_near, "R"), (h_far, "R"), macro_alpha, 5)
+        h_tex = g.switch(h_orm, h_map, 6, name=f"{layer}_{HEIGHT_SWITCH_SUFFIX}")
+
+        # Untextured fallback: BiomeSpec tint with procedural macro/detail variation
+        bc_flat = g.mul(tint, variation, 5)
+        r_flat = g.mul(UNTEXTURED_ROUGHNESS[layer], rough_mult, 5)
+
+        # Textured only when both the global UseTextures and this layer's <Layer>_UseTextures are on.
+        textured = f"{layer}_{LAYER_TEXTURED_SUFFIX}"
+        pairs = {"bc": (bc_tex, bc_flat), "n": (n_tex, flat_normal), "r": (r_tex, r_flat),
+                 "ao": ((orm, "R"), 1.0), "h": (h_tex, NEUTRAL_HEIGHT)}
+        layer_out[layer] = {key: g.switch(g.switch(tex, flat, 9, name=textured), flat, 10)
+                            for key, (tex, flat) in pairs.items()}
+
+    # Layer stack: Ground -> Cliff (slope) -> Path (mask) -> Shoreline (mask)
+    blended: dict[str, Any] = {}
+    for key in ("bc", "n", "r", "ao", "h"):
+        v = g.lerp(layer_out["Ground"][key], layer_out["Cliff"][key], slope_t, 11)
+        v = g.lerp(v, layer_out["Path"][key], m_path, 12)
+        blended[key] = g.lerp(v, layer_out["Shoreline"][key], m_shore, 13)
+
+    # Shoreline wetness + damp pockets
+    wet = g.mul(m_shore, g.param("ShorelineWetness"), 12)
+    wet_darken = g.lerp(1.0, g.param("WetDarkenFactor"), wet, 13)
+    moist_darken = g.lerp(1.0, g.param("MoistureDarken"), m_moist, 13)
+    base_color = g.mul(g.mul(blended["bc"], wet_darken, 14), moist_darken, 15)
+    damp_rough = g.mul(blended["r"], g.lerp(1.0, g.param("MoistureRoughnessMult"), m_moist, 13), 14)
+    roughness = g.clamp(g.lerp(damp_rough, g.param("WetRoughness"), wet, 15), *ROUGHNESS_CLAMP, 16)
+    displacement = g.lerp(NEUTRAL_HEIGHT, blended["h"], g.param("DisplacementStrength"), 14)
+
+    g.output(base_color, "MP_BASE_COLOR")
+    g.output(blended["n"], "MP_NORMAL")
+    g.output(roughness, "MP_ROUGHNESS")
+    g.output(blended["ao"], "MP_AMBIENT_OCCLUSION")
+    g.output(displacement, "MP_DISPLACEMENT")
+    return unreal.MaterialEditingLibrary.get_num_material_expressions(material)
+
+
+def _get_or_create(unreal: Any, name: str, cls: Any, factory: Any) -> tuple[Any, bool]:
+    path = f"{CONTENT_ROOT}/{name}"
+    if unreal.EditorAssetLibrary.does_asset_exist(path):
+        return unreal.EditorAssetLibrary.load_asset(path), False
+    return unreal.AssetToolsHelpers.get_asset_tools().create_asset(name, CONTENT_ROOT, cls, factory), True
+
+
+def configure_tessellation(unreal: Any, mat: Any) -> bool:
+    """Nanite tessellation + displacement scaling (UE 5.4+). Returns False on engines without it."""
+    try:
+        mat.set_editor_property("enable_tessellation", True)
+        scaling = mat.get_editor_property("displacement_scaling")
+        scaling.set_editor_property("magnitude", DISPLACEMENT_MAGNITUDE_CM)
+        scaling.set_editor_property("center", DISPLACEMENT_CENTER)
+        mat.set_editor_property("displacement_scaling", scaling)
+        return True
+    except Exception as exc:
+        _log(f"Nanite tessellation settings unavailable on this engine ({exc}); displacement output is ignored.")
+        return False
+
+
+def build_master_material(unreal: Any, defaults: dict[str, Any] | None = None, force: bool = False) -> tuple[Any, bool]:
+    """Create or rebuild M_AIBiome_Landscape_Auto. Returns (material, rebuilt)."""
+    mat, created = _get_or_create(unreal, MASTER_MATERIAL_NAME, unreal.Material, unreal.MaterialFactoryNew())
+    eal = unreal.EditorAssetLibrary
+    recorded = eal.get_metadata_tag(mat, VERSION_TAG)
+    if not created and not force and not needs_rebuild(recorded):
+        if recorded != MATERIAL_BUILD_VERSION:
+            _log(f"{MASTER_MATERIAL_NAME} is v{recorded}, newer than this script (v{MATERIAL_BUILD_VERSION}); "
+                 f"kept as is. Re-export the pack to update its scripts.")
+        return mat, False
+    defaults = defaults or ensure_default_textures(unreal)
+    mel = unreal.MaterialEditingLibrary
+    mel.delete_all_material_expressions(mat)
+    mat.set_editor_property("use_material_attributes", False)
+    configure_tessellation(unreal, mat)
+    count = _build_graph(unreal, mat, defaults)
+    eal.set_metadata_tag(mat, VERSION_TAG, MATERIAL_BUILD_VERSION)
+    errors = compile_errors(unreal, mat)
+    LAST_COMPILE_ERRORS[:] = errors
+    eal.save_loaded_asset(mat, False)
+    _log(f"Built {MASTER_MATERIAL_NAME} v{MATERIAL_BUILD_VERSION} ({count} expressions, {len(errors)} compile errors).")
+    for err in errors:
+        _log(f"  material error: {err}")
+    return mat, True
+
+
+def compile_errors(unreal: Any, mat: Any) -> list[str]:
+    """Recompile and return error strings (UE 5.9 returns them from recompile_material)."""
+    mel = unreal.MaterialEditingLibrary
+    try:
+        result = mel.recompile_material(mat)
+    except Exception as exc:  # e.g. -nullrhi: the editor compiles it on first use instead
+        _log(f"{mat.get_name()} will compile on first use ({exc}).")
+        return []
+    errors = [str(e) for e in (result or [])]
+    try:
+        nodes = mel.get_material_error_expressions(mat)
+        errors = [f"{n.get_name() if n else 'material'}: {e}" for n, e in zip(nodes, errors)] or errors
+    except Exception:
+        pass
+    return errors
+
+
+def ensure_active_instance(unreal: Any, master: Any) -> Any:
+    mi, _ = _get_or_create(unreal, ACTIVE_INSTANCE_NAME, unreal.MaterialInstanceConstant,
+                           unreal.MaterialInstanceConstantFactoryNew())
+    if mi.get_editor_property("parent") != master:
+        unreal.MaterialEditingLibrary.set_material_instance_parent(mi, master)
+    return mi
+
+
+def layer_texture_overrides(mi: Any) -> dict[str, str]:
+    """Layer texture slots the user has overridden on the instance (e.g. Megascans from Fab)."""
+    names = set(layer_texture_parameter_names())
+    out: dict[str, str] = {}
+    for value in mi.get_editor_property("texture_parameter_values"):
+        name = str(value.get_editor_property("parameter_info").get_editor_property("name"))
+        tex = value.get_editor_property("parameter_value")
+        if name in names and tex is not None:
+            out[name] = tex.get_path_name()
+    return out
+
+
+def layer_switch_overrides(unreal: Any, mi: Any) -> dict[str, bool]:
+    """Current value of every per-layer switch (HeightFromORM, UseTextures) on the instance."""
+    mel = unreal.MaterialEditingLibrary
+    out: dict[str, bool] = {}
+    for name in layer_switch_parameter_names():
+        try:
+            out[name] = bool(mel.get_material_instance_static_switch_parameter_value(mi, name))
+        except Exception:
+            pass
+    return out
+
+
+def layer_unwired_updates(layer: str) -> dict[str, dict[str, Any]]:
+    """A layer the catalog has no surface for: keep it procedural (tinted) even with UseTextures on."""
+    return {"textures": {}, "scalars": {}, "switches": {f"{layer}_{LAYER_TEXTURED_SUFFIX}": False}, "reset_height": False}
+
+
+def apply_layer_wiring(unreal: Any, mi: Any, wiring: dict[str, dict[str, Any]],
+                       defaults: dict[str, Any] | None = None) -> None:
+    """Write one layer's textures, tiling and height switch (from layer_wiring_updates)."""
+    mel = unreal.MaterialEditingLibrary
+    for name, path in wiring["textures"].items():
+        tex = unreal.EditorAssetLibrary.load_asset(path) if isinstance(path, str) else path
+        if tex is None:
+            raise RuntimeError(f"Texture {path} not found for {name}")
+        mel.set_material_instance_texture_parameter_value(mi, name, tex)
+    for name, value in wiring["scalars"].items():
+        mel.set_material_instance_scalar_parameter_value(mi, name, float(value))
+    for name, value in wiring["switches"].items():
+        mel.set_material_instance_static_switch_parameter_value(mi, name, bool(value))
+        if wiring.get("reset_height") and name.endswith(HEIGHT_SWITCH_SUFFIX):
+            layer = name[: -len(HEIGHT_SWITCH_SUFFIX) - 1]
+            neutral = (defaults or {}).get("height")
+            if neutral is not None:  # forget a previous surface's _H map
+                mel.set_material_instance_texture_parameter_value(mi, f"{layer}_Height", neutral)
+
+
+def apply_instance_updates(unreal: Any, mi: Any, updates: dict[str, dict[str, Any]],
+                           textures: dict[str, Any]) -> dict[str, Any]:
+    """Write bounds, masks, tints and wetness; never touches layer texture slots or height switches."""
+    mel = unreal.MaterialEditingLibrary
+    before = layer_texture_overrides(mi)
+    switches_before = layer_switch_overrides(unreal, mi)
+    for name, value in updates["vectors"].items():
+        mel.set_material_instance_vector_parameter_value(mi, name, unreal.LinearColor(*value))
+    for name, value in updates["scalars"].items():
+        mel.set_material_instance_scalar_parameter_value(mi, name, float(value))
+    for name, tex in textures.items():
+        mel.set_material_instance_texture_parameter_value(mi, name, tex)
+    mel.update_material_instance(mi)
+    unreal.EditorAssetLibrary.save_loaded_asset(mi, False)
+    after = layer_texture_overrides(mi)
+    switches_after = layer_switch_overrides(unreal, mi)
+    try:
+        use_textures = bool(mel.get_material_instance_static_switch_parameter_value(mi, USE_TEXTURES_PARAM))
+    except Exception:
+        use_textures = None
+    if after and use_textures is False:
+        _log(f"Textures are assigned to {', '.join(sorted(after))} but {USE_TEXTURES_PARAM} is off on "
+             f"{ACTIVE_INSTANCE_NAME}; tick it to see them.")
+    return {"user_texture_slots": sorted(after), "megascans_slots_preserved": before == after,
+            "height_switches": switches_after, "height_switches_preserved": switches_before == switches_after,
+            "use_textures": use_textures}
+
+
+if __name__ == "__main__":
+    import sys
+
+    import unreal  # noqa: F401  (only inside the Unreal Editor)
+
+    _mat, _rebuilt = build_master_material(unreal, force="--keep" not in sys.argv[1:])
+    _log(f"{MASTER_MATERIAL_NAME}: {'rebuilt' if _rebuilt else 'already current'}")

@@ -6,3 +6,6 @@ dist/
 .idea/
 *.blend1
 *.blend2
+
+# Generated NAS asset catalog (index_nas_assets.py)
+catalog/

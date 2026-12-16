@@ -1,0 +1,399 @@
+"""PCG scatter graph builder for AI Biome Composer landscapes (UE 5.9, PCG plugin).
+
+Loaded by ``ue5_catalog_wirer.py`` from its own folder. It owns, per imported landscape:
+
+  * ``/Game/AIBiome/<slug>/PCG_<slug>_Scatter``  a PCG graph rebuilt idempotently whenever
+    its build version or inputs (slot meshes, water level, path mask, projection) change
+  * a ``PCGVolume`` actor ``AI_Biome_<slug>_PCG_Scatter`` tagged ``AIBiome:<slug>`` over the landscape,
+    so ``import_to_unreal.py`` removes it with the rest of that landscape on a re-import
+
+Graph, one branch per slot (TreeMeshes, CliffMeshes, BoulderMeshes, DebrisMeshes, GrassMeshes):
+
+    Get Landscape Data (tag AIBiome:<slug>) -> Surface Sampler (unbounded, per-slot density)
+      -> Difference (Mask_Path texture, below-water box) -> Density Filter (keep >= 0.5)
+      -> Normal To Density (Set) -> Density Filter (slope window)
+      -> Transform Points (yaw, scale, sink) -> Self Pruning -> Static Mesh Spawner
+
+Each slot's meshes are written straight into its Static Mesh Spawner's weighted entries
+(PCG graph parameters cannot hold mesh arrays from Python), so a slot change means re-running
+the wirer, which rebuilds the graph and regenerates in seconds.
+
+Everything above the "Unreal side" banner is plain Python (unit-tested without Unreal).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+SCATTER_BUILD_VERSION = "1"
+SIGNATURE_TAG = "AIBiome.ScatterSignature"
+CONTENT_ROOT = "/Game/AIBiome"
+ACTOR_TAG_PREFIX = "AIBiome:"
+SLOT_ORDER = ("TreeMeshes", "CliffMeshes", "BoulderMeshes", "DebrisMeshes", "GrassMeshes")
+WEIGHT_UNIT = 60                     # per-asset weight, split evenly across its variants (60 = lcm 1..6)
+WATER_MARGIN_CM = 15.0               # points this close above the water plane count as underwater
+PATH_KEEP_THRESHOLD = 0.5            # density after subtracting the path mask
+
+# Per-slot scatter rules. density = points per m^2 before filtering; normal_z = allowed window of
+# the landscape normal's Z (1 = flat); extent = half-size of a point for self-pruning (cm);
+# sink = Z offset along the point's up axis (cm); upright = ignore the landscape tilt.
+SLOT_RULES: dict[str, dict[str, Any]] = {
+    "TreeMeshes": {"density": 0.004, "normal_z": (0.86, 1.0), "extent": 300.0, "scale": (0.8, 1.25),
+                   "sink": (-15.0, -5.0), "upright": True, "avoid_path": True, "avoid_water": True, "seed": 1101},
+    "CliffMeshes": {"density": 0.0015, "normal_z": (0.0, 0.74), "extent": 450.0, "scale": (0.45, 0.9),
+                    "sink": (-180.0, -80.0), "upright": False, "avoid_path": True, "avoid_water": False, "seed": 2203},
+    "BoulderMeshes": {"density": 0.006, "normal_z": (0.70, 1.0), "extent": 110.0, "scale": (0.6, 1.3),
+                      "sink": (-25.0, -10.0), "upright": False, "avoid_path": True, "avoid_water": False, "seed": 3307},
+    "DebrisMeshes": {"density": 0.03, "normal_z": (0.80, 1.0), "extent": 60.0, "scale": (0.7, 1.2),
+                     "sink": (-4.0, -1.0), "upright": False, "avoid_path": True, "avoid_water": True, "seed": 4409},
+    "GrassMeshes": {"density": 0.35, "normal_z": (0.82, 1.0), "extent": 22.0, "scale": (0.8, 1.25),
+                    "sink": (-2.0, 0.0), "upright": False, "avoid_path": True, "avoid_water": True, "seed": 5501},
+}
+# Engine proxy for an empty Trees folder: the 100 cm cone stretched to a ~3.5 m x 10 m conifer.
+TREE_PROXY_MESH = "/Engine/BasicShapes/Cone"
+TREE_PROXY_SCALE = ((3.0, 3.0, 8.0), (4.0, 4.0, 12.0))
+
+
+def graph_name(slug: str) -> str:
+    return f"PCG_{slug}_Scatter"
+
+
+def graph_folder(slug: str) -> str:
+    return f"{CONTENT_ROOT}/{slug}"
+
+
+def volume_label(slug: str) -> str:
+    return f"AI_Biome_{slug}_PCG_Scatter"   # same naming/folder as ue5_import.py's actors
+
+
+def weighted_entries(groups: list[list[str]]) -> list[tuple[str, int]]:
+    """[(mesh_path, weight)] where every asset (a group of variant meshes) weighs WEIGHT_UNIT in total."""
+    out: list[tuple[str, int]] = []
+    for meshes in groups:
+        meshes = [m for m in meshes if m]
+        if not meshes:
+            continue
+        w = max(1, WEIGHT_UNIT // len(meshes))
+        out.extend((m, w) for m in meshes)
+    return out
+
+
+def mask_texture_transform(projection: dict[str, tuple[float, float]]) -> dict[str, tuple[float, float, float]]:
+    """World transform for PCG texture data covering the mask projection (PCG textures span local -1..1)."""
+    ox, oy = projection["origin"]
+    ex, ey = projection["extent"]
+    return {"location": (ox + ex / 2.0, oy + ey / 2.0, 0.0), "scale": (ex / 2.0, ey / 2.0, 1.0)}
+
+
+def projection_from_bounds(min_xy: Any, max_xy: Any, scale_xy: Any) -> dict[str, tuple[float, float]]:
+    """Same texel-exact projection as ue5_landscape_material.mask_projection_params, from actor bounds.
+
+    Landscape vertices span ``min .. max``; mask texel i is centred on vertex i, so the
+    projection starts half a quad before the first vertex and spans one quad more.
+    """
+    sx, sy = float(scale_xy[0]), float(scale_xy[1])
+    return {"origin": (float(min_xy[0]) - sx / 2.0, float(min_xy[1]) - sy / 2.0),
+            "extent": (float(max_xy[0]) - float(min_xy[0]) + sx, float(max_xy[1]) - float(min_xy[1]) + sy)}
+
+
+def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: float | None,
+                 path_mask: str | None, projection: dict[str, tuple[float, float]] | None,
+                 z_range_cm: tuple[float, float], density_scale: float = 1.0) -> dict[str, Any]:
+    """Everything the graph builder needs, as plain data (also hashed into the signature).
+
+    ``slots`` maps slot name -> {"entries": [(mesh, weight)], "proxy": bool}. Empty slots are dropped.
+    """
+    branches = []
+    for slot in SLOT_ORDER:
+        info = slots.get(slot) or {}
+        entries = [(str(m), int(w)) for m, w in info.get("entries", []) if m]
+        if not entries:
+            continue
+        rule = dict(SLOT_RULES[slot])
+        rule["density"] = round(rule["density"] * max(0.0, float(density_scale)), 6)
+        proxy = bool(info.get("proxy"))
+        if proxy:
+            rule["scale"] = TREE_PROXY_SCALE
+        else:
+            lo, hi = rule["scale"]
+            rule["scale"] = ((lo, lo, lo), (hi, hi, hi))
+        rule["avoid_path"] = rule["avoid_path"] and bool(path_mask)
+        rule["avoid_water"] = rule["avoid_water"] and water_z_cm is not None
+        branches.append({"slot": slot, "entries": entries, "proxy": proxy, **rule})
+    plan = {
+        "version": SCATTER_BUILD_VERSION,
+        "slug": slug,
+        "tag": f"{ACTOR_TAG_PREFIX}{slug}",
+        "graph": f"{graph_folder(slug)}/{graph_name(slug)}",
+        "water_z_cm": None if water_z_cm is None else round(float(water_z_cm), 3),
+        "path_mask": path_mask,
+        "mask_transform": mask_texture_transform(projection) if (projection and path_mask) else None,
+        "z_range_cm": (round(float(z_range_cm[0]), 3), round(float(z_range_cm[1]), 3)),
+        "branches": branches,
+    }
+    plan["signature"] = plan_signature(plan)
+    return plan
+
+
+def plan_signature(plan: dict[str, Any]) -> str:
+    body = {k: v for k, v in plan.items() if k != "signature"}
+    return "sha256:" + hashlib.sha256(json.dumps(body, sort_keys=True, default=list).encode("utf-8")).hexdigest()[:24]
+
+
+# ----------------------------------------------------------------------------
+# Unreal side
+# ----------------------------------------------------------------------------
+
+def _log(message: str) -> None:
+    line = f"[AI Biome] {message}"
+    print(line)
+    try:
+        import unreal
+        unreal.log(line)
+    except Exception:
+        pass
+
+
+def _enum(unreal: Any, enum_name: str, *candidates: str) -> Any:
+    enum = getattr(unreal, enum_name)
+    for name in candidates:
+        if hasattr(enum, name):
+            return getattr(enum, name)
+    raise AttributeError(f"{enum_name} has none of {candidates}")
+
+
+class _PCG:
+    """Thin helper over UPCGGraph: add nodes in columns, connect pins by label with clear errors."""
+
+    COL_W = 420
+    ROW_H = 260
+
+    def __init__(self, unreal: Any, graph: Any) -> None:
+        self.u = unreal
+        self.graph = graph
+
+    def node(self, cls_name: str, col: int, row: int, **props: Any) -> tuple[Any, Any]:
+        node, settings = self.graph.add_node_of_type(getattr(self.u, cls_name))
+        node.set_node_position(col * self.COL_W, row * self.ROW_H)
+        for key, value in props.items():
+            settings.set_editor_property(key, value)
+        return node, settings
+
+    @staticmethod
+    def labels(pins: Any) -> list[str]:
+        return [str(p.get_editor_property("properties").get_editor_property("label")) for p in pins]
+
+    def edge(self, src: Any, dst: Any, dst_pin: str, src_pin: str | None = None) -> None:
+        outs = self.labels(src.get_editor_property("output_pins"))
+        src_pin = src_pin or outs[0]
+        if dst_pin not in self.labels(dst.get_editor_property("input_pins")):
+            raise RuntimeError(f"{dst.get_name()} has no input pin {dst_pin!r}")
+        if self.graph.add_edge(src, src_pin, dst, dst_pin) is None:
+            raise RuntimeError(f"Could not connect {src.get_name()}.{src_pin} -> {dst.get_name()}.{dst_pin}")
+
+
+def _clear_graph(graph: Any) -> None:
+    keep = {graph.get_input_node(), graph.get_output_node()}
+    nodes = [n for n in list(graph.get_editor_property("nodes")) if n not in keep]
+    if nodes:
+        graph.remove_nodes(nodes)
+
+
+def _get_or_create_graph(unreal: Any, plan: dict[str, Any]) -> tuple[Any, bool]:
+    eal = unreal.EditorAssetLibrary
+    if eal.does_asset_exist(plan["graph"]):
+        return eal.load_asset(plan["graph"]), False
+    folder, name = plan["graph"].rsplit("/", 1)
+    graph = unreal.AssetToolsHelpers.get_asset_tools().create_asset(name, folder, unreal.PCGGraph, unreal.PCGGraphFactory())
+    return graph, True
+
+
+def _vec(unreal: Any, xyz: Any) -> Any:
+    return unreal.Vector(float(xyz[0]), float(xyz[1]), float(xyz[2]))
+
+
+def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
+    g = _PCG(unreal, graph)
+    landscape, ls = g.node("PCGGetLandscapeSettings", 0, 0)
+    try:  # only this import's landscape, even if the level holds others
+        sel = ls.get_editor_property("actor_selector")
+        sel.set_editor_property("actor_filter", _enum(unreal, "PCGActorFilter", "ALL_WORLD_ACTORS"))
+        sel.set_editor_property("actor_selection", _enum(unreal, "PCGActorSelection", "BY_TAG"))
+        sel.set_editor_property("actor_selection_tag", plan["tag"])
+        ls.set_editor_property("actor_selector", sel)
+    except Exception as exc:
+        _log(f"PCG: could not restrict Get Landscape Data to {plan['tag']} ({exc}); using every landscape.")
+
+    path_tex = None
+    if plan["mask_transform"]:
+        tex = unreal.EditorAssetLibrary.load_asset(plan["path_mask"])
+        mt = plan["mask_transform"]
+        path_tex, ts = g.node("PCGTextureSamplerSettings", 0, 2)
+        ts.set_editor_property("texture", tex)
+        ts.set_editor_property("use_absolute_transform", True)
+        ts.set_editor_property("transform", unreal.Transform(_vec(unreal, mt["location"]), unreal.Rotator(0, 0, 0),
+                                                             _vec(unreal, mt["scale"])))
+        ts.set_editor_property("color_channel", _enum(unreal, "PCGTextureColorChannel", "RED"))
+        ts.set_editor_property("density_function", _enum(unreal, "PCGTextureDensityFunction", "MULTIPLY"))
+        ts.set_editor_property("filter", _enum(unreal, "PCGTextureFilter", "BILINEAR"))
+        for key, value in (("force_editor_only_cpu_sampling", True),):
+            try:
+                ts.set_editor_property(key, value)
+            except Exception:
+                pass
+
+    water_box = None
+    if plan["water_z_cm"] is not None:
+        # One huge point whose box spans everything from below the landscape up to the water line.
+        z_lo = min(plan["z_range_cm"][0], plan["water_z_cm"]) - 10000.0
+        z_hi = plan["water_z_cm"] + WATER_MARGIN_CM
+        point = unreal.PCGPoint()
+        point.set_editor_property("transform", unreal.Transform(unreal.Vector(0.0, 0.0, (z_lo + z_hi) / 2.0)))
+        point.set_editor_property("bounds_min", unreal.Vector(-1.0e7, -1.0e7, -(z_hi - z_lo) / 2.0))
+        point.set_editor_property("bounds_max", unreal.Vector(1.0e7, 1.0e7, (z_hi - z_lo) / 2.0))
+        point.set_editor_property("steepness", 1.0)
+        point.set_editor_property("density", 1.0)
+        water_box, ws = g.node("PCGCreatePointsSettings", 0, 3)
+        ws.set_editor_property("points", [point])
+        try:
+            ws.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
+            ws.set_editor_property("cull_points_outside_volume", False)
+        except Exception as exc:
+            _log(f"PCG: water box coordinate space not set ({exc}).")
+
+    spawned = 0
+    for row, br in enumerate(plan["branches"]):
+        r = row * 2
+        sampler, ss = g.node("PCGSurfaceSamplerSettings", 1, r, points_per_squared_meter=float(br["density"]),
+                             point_extents=_vec(unreal, (br["extent"], br["extent"], br["extent"])),
+                             looseness=1.0, unbounded=True)
+        ss.set_editor_property("seed", int(br["seed"]))
+        g.edge(landscape, sampler, "Surface")
+        current = sampler
+        diffs = [n for n, use in ((path_tex, br["avoid_path"]), (water_box, br["avoid_water"])) if n is not None and use]
+        if diffs:
+            diff, ds = g.node("PCGDifferenceSettings", 2, r)
+            ds.set_editor_property("density_function",
+                                   _enum(unreal, "PCGDifferenceDensityFunction", "CLAMPED_SUBSTRACTION",
+                                         "CLAMPED_SUBTRACTION"))
+            g.edge(current, diff, "Source")
+            for d in diffs:
+                g.edge(d, diff, "Differences")
+            keep, _ = g.node("PCGDensityFilterSettings", 3, r, lower_bound=PATH_KEEP_THRESHOLD, upper_bound=1.0)
+            g.edge(diff, keep, "In")
+            current = keep
+        n2d, _ = g.node("PCGNormalToDensitySettings", 4, r, normal=unreal.Vector(0.0, 0.0, 1.0), offset=0.0,
+                        strength=1.0, density_mode=_enum(unreal, "PCGNormalToDensityMode", "SET"))
+        g.edge(current, n2d, "In")
+        lo, hi = br["normal_z"]
+        slope, _ = g.node("PCGDensityFilterSettings", 5, r, lower_bound=float(lo), upper_bound=float(hi))
+        g.edge(n2d, slope, "In")
+        (smin, smax), (zmin, zmax) = br["scale"], br["sink"]
+        xform, _ = g.node("PCGTransformPointsSettings", 6, r,
+                          offset_min=unreal.Vector(0.0, 0.0, float(zmin)), offset_max=unreal.Vector(0.0, 0.0, float(zmax)),
+                          rotation_min=unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0),
+                          rotation_max=unreal.Rotator(roll=0.0, pitch=0.0, yaw=360.0),
+                          absolute_rotation=bool(br["upright"]),
+                          scale_min=_vec(unreal, smin), scale_max=_vec(unreal, smax),
+                          uniform_scale=not br["proxy"])
+        g.edge(slope, xform, "In")
+        prune, ps = g.node("PCGSelfPruningSettings", 7, r)
+        params = ps.get_editor_property("parameters")
+        params.set_editor_property("pruning_type", _enum(unreal, "PCGSelfPruningType", "LARGE_TO_SMALL"))
+        params.set_editor_property("randomized_pruning", True)
+        ps.set_editor_property("parameters", params)
+        g.edge(xform, prune, "In")
+        spawner, sps = g.node("PCGStaticMeshSpawnerSettings", 8, r)
+        selector = sps.get_editor_property("mesh_selector_parameters")
+        entries = []
+        for mesh_path, weight in br["entries"]:
+            mesh = unreal.EditorAssetLibrary.load_asset(mesh_path)
+            if mesh is None:
+                _log(f"PCG: {br['slot']}: mesh {mesh_path} not found, skipped.")
+                continue
+            entry = unreal.PCGMeshSelectorWeightedEntry()
+            desc = entry.get_editor_property("descriptor")
+            desc.set_editor_property("static_mesh", mesh)
+            entry.set_editor_property("descriptor", desc)
+            entry.set_editor_property("weight", int(weight))
+            entries.append(entry)
+        selector.set_editor_property("mesh_entries", entries)
+        g.edge(prune, spawner, "In")
+        spawned += 1
+    return spawned
+
+
+def ensure_scatter_graph(unreal: Any, plan: dict[str, Any], force: bool = False) -> tuple[Any, bool]:
+    """Create or rebuild the graph when its signature changed. Returns (graph, rebuilt)."""
+    eal = unreal.EditorAssetLibrary
+    graph, created = _get_or_create_graph(unreal, plan)
+    if not created and not force and eal.get_metadata_tag(graph, SIGNATURE_TAG) == plan["signature"]:
+        return graph, False
+    _clear_graph(graph)
+    count = _build_graph(unreal, graph, plan)
+    eal.set_metadata_tag(graph, SIGNATURE_TAG, plan["signature"])
+    eal.save_loaded_asset(graph, False)
+    _log(f"Built {plan['graph']} v{SCATTER_BUILD_VERSION} ({count} slot branches).")
+    return graph, True
+
+
+def find_tagged(unreal: Any, tag: str, cls: Any) -> list[Any]:
+    actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    name = unreal.Name(tag)
+    out = []
+    for actor in actor_sub.get_all_level_actors():
+        try:
+            if isinstance(actor, cls) and name in list(actor.tags):
+                out.append(actor)
+        except Exception:
+            continue
+    return out
+
+
+def ensure_volume(unreal: Any, plan: dict[str, Any], graph: Any, bounds: tuple[Any, Any]) -> Any:
+    """Reuse or spawn the tagged PCG Volume covering the landscape and point it at the graph."""
+    vols = find_tagged(unreal, plan["tag"], unreal.PCGVolume)
+    (cx, cy, cz), (ex, ey, ez) = bounds
+    if vols:
+        vol = vols[0]
+    else:
+        actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        vol = actor_sub.spawn_actor_from_class(unreal.PCGVolume, unreal.Vector(cx, cy, cz))
+        vol.set_actor_label(volume_label(plan["slug"]))
+        vol.set_editor_property("tags", [unreal.Name(plan["tag"])])
+        vol.set_folder_path(f"AI_Biome/{plan['slug']}")
+    vol.set_actor_location(unreal.Vector(cx, cy, cz), False, False)
+    # Default PCG Volume brush is a 200 cm cube; sampling is unbounded, so this only frames it in the editor.
+    vol.set_actor_scale3d(unreal.Vector(max(ex, 100.0) / 100.0, max(ey, 100.0) / 100.0, max(ez + 2000.0, 100.0) / 100.0))
+    comp = vol.get_editor_property("pcg_component")
+    if comp.get_graph() != graph:
+        comp.set_graph(graph)
+    return vol
+
+
+def generate(unreal: Any, volume: Any) -> dict[str, Any]:
+    """Clean up and regenerate the volume's PCG component; count spawned instances."""
+    comp = volume.get_editor_property("pcg_component")
+    sub = unreal.get_editor_subsystem(unreal.PCGEditorSubsystem)
+    result: dict[str, Any] = {"generated": False}
+    try:
+        comp.cleanup(True)
+    except Exception:
+        pass
+    try:
+        sub.execute_graph_instance(comp)
+        sub.wait_for_graph_instance(comp)
+        result["generated"] = True
+    except Exception as exc:
+        result["error"] = str(exc)
+        _log(f"PCG: generate the volume from the editor (Details > Generate): {exc}")
+    counts: dict[str, int] = {}
+    for c in volume.get_components_by_class(unreal.InstancedStaticMeshComponent):
+        mesh = c.get_editor_property("static_mesh")
+        key = mesh.get_path_name() if mesh else "None"
+        counts[key] = counts.get(key, 0) + int(c.get_instance_count())
+    result["instances"] = sum(counts.values())
+    result["instances_by_mesh"] = counts
+    return result
