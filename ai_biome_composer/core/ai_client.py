@@ -10,6 +10,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from .biome_reference import format_biome_reference_context, match_biome_references
+from .spec_validator import validate_and_repair_spec
 from .schema import (
     AtmosphereSpec,
     BiomeSpec,
@@ -45,6 +47,7 @@ Before finalizing numeric values, fill `art_direction_notes` with a brief sanity
   * COAST_ISLAND: rocky island headland or coastal cliffs rising out of surrounding water
 - Match `noise_type` & strata: RIDGED_MULTIFRACTAL (alpine/canyons), FBM (hills/dunes/meadows), HYBRID_MULTIFRACTAL (volcanic/craggy cliffs), HETERO_TERRAIN (eroded valleys/badlands). Use `terrace_steps` (5-12) & `terrace_strength` (0.3-0.7) for sedimentary canyons/basalt; 0 for smooth dunes/alpine slopes.
 - Dial hydraulic & thermal erosion (`erosion_strength` & `talus_angle_deg`) to match geology: `erosion_strength` 0.75..0.95 & `talus_angle_deg` 38..46 for carved canyons, badlands, and jagged alpine ridges; `erosion_strength` 0.50..0.70 & `talus_angle_deg` 34..40 for river valleys, lakes, and volcanic calderas; `erosion_strength` 0.20..0.40 & `talus_angle_deg` 26..32 for soft rolling meadows or wind-swept sand dunes.
+- Match `rock_geology`, `rock_angularity` (0.15..0.95), and `rock_stratification` (0.0..1.0) to the prompt's bedrock: `SEDIMENTARY_LAYERED` (high stratification 0.65-0.95) for canyons/mesas/deserts, `VOLCANIC_BASALT` (high angularity 0.78-0.95) for calderas/lava, `SHARP_SLATE` (high angularity 0.75-0.92) for glaciated alpine peaks, `GRANITE_ROUNDED` (craggy weathered angularity 0.45-0.68) for river valleys/forests/coasts, and `LIMESTONE_KARST` for weathered outcrops/cliffs.
 - Only include water/lava/ice when the prompt calls for it (`water_type: "NONE"` and `water_level_ratio: 0.0` for dry biomes; `water_level_ratio` 0.16..0.28 for lakes/rivers/lava pools so 72-84% of the tile remains dry land; up to 0.35 for coastal islands).
 - Keep terrain monumental and true-to-life (`size` 160..220m, `height_scale` 24..42m, `ground_tile_meters` 5.0..10.0m, `cliff_tile_meters` 6.5..14.0m so large terrains never micro-tile; set `peak_roughness` 0.25..0.45 for glossy snow/glacier ice or volcanic obsidian, 0.75..0.95 for rock/soil/sand).
 - Choose `camera_focal_length` to match the biome's drama (20-28mm for sweeping canyons/peaks/coasts, 35-45mm for natural eye-level scenes, 55-75mm for telephoto compression).
@@ -52,20 +55,27 @@ Before finalizing numeric values, fill `art_direction_notes` with a brief sanity
 2. DATA-DRIVEN ECOLOGICAL LAYERING & PALETTES:
 - Design 1 to 4 prop layers suited strictly to the prompt (do NOT invent trees, ruins, or water if the prompt does not imply them!) and set their spatial fields using real geology & ecology:
   * `scatter_order`: `1` for primary focal landmarks (monoliths, rock spires, hero boulders, ruins, ice crystals), `2` for main canopy trees or mid-scale geological/vegetation clusters, `3` for understory shrubs or fine detail props.
-  * `placement_rule`: `"OPEN"` (dry terrain), `"SHORELINE"` (waterline band), `"NEAR_PRIMARY"` (rubble/accents clustered around order-1 landmarks), `"UNDER_CANOPY"` (shade-loving understory beneath order-2 layers), `"MOIST_HOLLOWS"` (concave drainage gullies).
+  * `placement_rule`: `"OPEN"` (dry terrain), `"SHORELINE"` (waterline band), `"NEAR_PRIMARY"` (rubble/accents clustered around order-1 landmarks), `"UNDER_CANOPY"` (shade-loving understory beneath order-2 layers), `"MOIST_HOLLOWS"` (concave drainage gullies), `"SINGLE_HERO"` (places exactly ONE focal landmark centered in a `HERO_CLEARING` zone facing `camera_approach_xy` — use this whenever the prompt asks for a single unique shrine, ruin, or monument instead of scattering duplicates!).
   * `collision_padding`: `1.0` default (`1.2-1.6` for hero landmarks needing breathing room; `0.6-0.9` for tight rock/scrub clusters).
   * `thin_view_corridor`: `true` on dense tall vertical props/trees so sightlines stay open; `false` on low rocks/understory/focal landmarks.
   * `scale_with_terrain`: `true` on vegetation that grows sturdier in lowlands and stunted on steep upper slopes; `false` on monuments/spires/crystals.
   * `min_water_clearance`: `0.45+` for dry landmarks, `0.20` for terrestrial plants, `-0.2` for `"SHORELINE"` rocks.
   * Set `align_to_normal <= 0.05` on upright pillars, spires, crystals, and tall trees; `0.4-0.8` on boulders/shrubs.
-- When geological outcrops (`BOULDER`, `ROCK_SPIRE`) anchor open canyons, deserts, or alpine slopes, vary scale heroically (`min_scale` 1.2..2.0, `max_scale` 2.6..4.5 for order-1/order-2 rock outcrops) so foreground and midground formations read as commanding rock masses rather than tiny uniform pebbles.
+- When geological outcrops (`BOULDER`, `ROCK_SPIRE`) anchor open canyons, deserts, or alpine slopes, vary scale heroically (`min_scale` 1.2..2.0, `max_scale` 2.6..4.5 for order-1/order-2 rock outcrops) so foreground and midground formations read as commanding rock masses rather than tiny uniform pebbles. Always leave `polyhaven_model_id` empty `""` on `BOULDER` and `ROCK_SPIRE` layers (they are generated as watertight 360-degree procedural geology meshes shaded with real PBR maps).
 - When architectural ruins (`RUIN_PILLAR`) are requested, keep them sparse & proportional (`density` 0.002..0.005, `min_distance` 12..20m, `min_scale` 0.75..0.90, `max_scale` 1.05..1.20, `max_slope_deg <= 26`).
 - When trees (`BROADLEAF_TREE`, `CONIFER_TREE`, `DEAD_TREE`) are requested, remember prototypes are already 10.5-15.5m mature height (`min_scale` 0.55..0.72, `max_scale` 1.08..1.25, `min_distance` 4.8..7.0m), select the matching `crown_shape` (`BROADLEAF_DOME`, `JAPANESE_MAPLE`, `CONIFER_SPIRE`, `WEEPING`, `GNARLED_ANCIENT`, `DEAD_SNAG`), and use vivid non-muddy foliage `secondary_color` matching the species/season. For forested hills, set `max_height_ratio` 0.88..0.98 so trees crest ridges naturally; for alpine treelines, cap `max_height_ratio` below snowlines (0.45..0.68).
 - Pick `groundcover_style` faithfully (`FOREST_MOSS_FERNS`, `MEADOW_GRASS`, `AUTUMN_LEAF_LITTER`, `ARID_SCRUB_PEBBLES`, `SNOW_ICE_SHARDS`, `VOLCANIC_RUBBLE`, or `NONE`).
-- Choose physically believable linear-sRGB ground/rock albedos (0.04..0.55; snow/bright sand up to 0.85).
-- In `assets`, leave `bark_texture_id` empty `""` for treeless biomes and `ruin_texture_id` empty `""` when no masonry/ruins exist.
+- Choose physically believable linear-sRGB ground/rock albedos (0.04..0.55; snow/bright sand up to 0.85). For black sand, volcanic basalt, or dark obsidian rock, use very dark, low-saturation linear RGB values (0.02..0.06 for black sand, 0.03..0.08 for dark basalt) rather than mid-tone brown or grey.
+- In `assets`, leave `bark_texture_id` empty `""` for treeless biomes, `ruin_texture_id` empty `""` when no masonry/ruins exist, and optionally set `rock_texture_id` (or leave `""` to reuse `cliff_texture_id`) for standalone boulders/spires.
 
-3. CINEMATIC LIGHTING & ATMOSPHERE:
+3. SPATIAL COMPOSITION (SPLINES, ZONES & CAMERA INTENT):
+- Author 0 to 2 purposeful `splines` when the prompt benefits from leading lines: e.g., a winding dirt `PATH` (3-6 normalized points in `[-0.95..0.95]`, `width_m` 2.5..5.0, `carve_depth` 0.25..0.55) leading from `composition.camera_approach_xy` toward `composition.focal_point_xy`, or a `RIVER` channel.
+- Author 0 to 2 `zones`: whenever a unique focal/architectural landmark is requested, create a `HERO_CLEARING` zone centered at `composition.focal_point_xy` (`radius_m` 10..18, `flatten_strength` 0.65) and give that landmark layer `placement_rule: "SINGLE_HERO"`.
+- Fill `composition` with `focal_point_xy`, `camera_approach_xy` (at least 0.28 away from focal), `camera_style` (`EYE_LEVEL`, `LOW_ANGLE_HERO`, `OVERLOOK`), and `lighting_relation` (`SIDE_RAKING`, `BACKLIT_RIM`, `GOLDEN_CROSS`, or `FREE`).
+
+- Fill `surface_story` to tell the micro-environment story: `wind_direction_deg` (0..360 azimuth the wind blows toward), `wind_strength` (0.0-0.15 sheltered glades, 0.25-0.4 gentle inland breeze, 0.6-0.9 windswept coasts, ridges & alpine passes), `patch_dryness` (0.4-0.7 dry woods, summer meadows, scrub; 0.1-0.25 lush wet forests), `decay_ratio` and `moisture_bias` (0.55-0.85 in old-growth/humid forests; 0.1-0.3 in arid, volcanic, or polar biomes).
+
+4. CINEMATIC LIGHTING & ATMOSPHERE:
 - Match sun elevation, azimuth, sky tint, dust/aerosol density, and volumetric fog/haze faithfully to the requested time of day and weather (crisp directional sunlight for clear/golden-hour scenes, starry/moonlit low exposure for night, heavier dust/fog for storms/sandstorms/volcanic ash, soft diffused sky only when overcast/storm is requested).
 - When selecting `assets.hdri_id` from the shortlist, match the prompt's time of day and weather cleanly (prefer directional sunlit/golden/twilight skies unless overcast/storm/night is requested).
 - Return ONLY valid JSON matching the required schema."""
@@ -350,7 +360,10 @@ def _call_structured_json(
 
 
 def _format_candidates_for_prompt(candidates: dict[str, list[dict[str, Any]]]) -> str:
-    lines = ["\nAvailable Poly Haven CC0 Assets (ONLY pick exact 'id' strings from these lists):"]
+    lines = [
+        "\nAvailable CC0 Assets from Poly Haven and ambientCG (ONLY pick exact 'id' strings from these lists; "
+        "ambientCG IDs keep their 'acg:' prefix, e.g. 'acg:Rock035'):"
+    ]
     for group_name, items in candidates.items():
         if not items:
             continue
@@ -363,38 +376,68 @@ def _format_candidates_for_prompt(candidates: dict[str, list[dict[str, Any]]]) -
         lines.append(f"- {group_name}: {', '.join(formatted_entries)}")
     lines.append(
         "Fill `assets` with the best matching exact IDs from above (leave `bark_texture_id` or `ruin_texture_id` empty '' if not used by this biome; "
-        "set `polyhaven_model_id` on boulder/rock/shrub/groundcover prop layers when a real 3D scan matches, and leave empty '' for Space Colonization hero trees unless a matching tree scan is listed)."
+        "optionally set `rock_texture_id` for standalone boulders/spires or leave '' to reuse `cliff_texture_id`; "
+        "leave `polyhaven_model_id` empty '' on `BOULDER` and `ROCK_SPIRE` layers and Space Colonization hero trees, and only set `polyhaven_model_id` on shrub/ruin/groundcover layers when a matching 3D scan is listed)."
     )
     return "\n".join(lines)
 
 
+def _resolve_texture_id(raw_id: str, valid_tex: set[str]) -> str:
+    """Return the exact shortlist texture ID for raw_id, or '' if unknown.
+
+    Tolerates case drift and a dropped 'acg:' prefix (e.g. 'Rock035' -> 'acg:Rock035') so ambientCG picks
+    are not discarded over a formatting slip.
+    """
+    clean = (raw_id or "").strip()
+    if not clean:
+        return ""
+    if clean in valid_tex:
+        return clean
+    by_lower = {v.lower(): v for v in valid_tex}
+    key = clean.lower()
+    if key in by_lower:
+        return by_lower[key]
+    if not key.startswith("acg:") and f"acg:{key}" in by_lower:
+        return by_lower[f"acg:{key}"]
+    return ""
+
+
 def _sanitize_selected_asset_ids(spec: BiomeSpec, candidates: dict[str, list[dict[str, Any]]] | None) -> None:
-    """Drop any hallucinated Poly Haven IDs that aren't in the provided shortlist."""
+    """Drop any hallucinated Poly Haven / ambientCG ('acg:') IDs that aren't in the provided shortlist."""
     if not candidates:
         return
     valid_tex = {
         it["id"]
         for key in ("ground_textures", "cliff_textures", "bark_textures", "ruin_textures")
         for it in candidates.get(key, [])
+        if it.get("id")
     }
     valid_hdris = {it["id"] for it in candidates.get("hdris", [])}
     valid_models = {it["id"] for it in candidates.get("models", [])}
 
-    if spec.assets.lowland_texture_id not in valid_tex:
-        spec.assets.lowland_texture_id = candidates.get("ground_textures", [{}])[0].get("id", "") if candidates.get("ground_textures") else ""
-    if spec.assets.cliff_texture_id not in valid_tex:
-        spec.assets.cliff_texture_id = candidates.get("cliff_textures", [{}])[0].get("id", "") if candidates.get("cliff_textures") else ""
-    if spec.assets.peak_texture_id and spec.assets.peak_texture_id not in valid_tex:
-        spec.assets.peak_texture_id = ""
-    if spec.assets.bark_texture_id and spec.assets.bark_texture_id not in valid_tex:
-        spec.assets.bark_texture_id = candidates.get("bark_textures", [{}])[0].get("id", "") if candidates.get("bark_textures") else ""
-    if spec.assets.ruin_texture_id and spec.assets.ruin_texture_id not in valid_tex:
-        spec.assets.ruin_texture_id = candidates.get("ruin_textures", [{}])[0].get("id", "") if candidates.get("ruin_textures") else ""
+    def _first(group: str) -> str:
+        items = candidates.get(group) or []
+        return str(items[0].get("id", "")) if items else ""
+
+    assets = spec.assets
+    assets.lowland_texture_id = _resolve_texture_id(assets.lowland_texture_id, valid_tex) or _first("ground_textures")
+    assets.cliff_texture_id = _resolve_texture_id(assets.cliff_texture_id, valid_tex) or _first("cliff_textures")
+    if assets.rock_texture_id:
+        assets.rock_texture_id = _resolve_texture_id(assets.rock_texture_id, valid_tex)
+    if assets.peak_texture_id:
+        assets.peak_texture_id = _resolve_texture_id(assets.peak_texture_id, valid_tex)
+    # Empty bark/ruin IDs stay empty (treeless / ruinless biomes); only non-empty hallucinations fall back.
+    if assets.bark_texture_id:
+        assets.bark_texture_id = _resolve_texture_id(assets.bark_texture_id, valid_tex) or _first("bark_textures")
+    if assets.ruin_texture_id:
+        assets.ruin_texture_id = _resolve_texture_id(assets.ruin_texture_id, valid_tex) or _first("ruin_textures")
     if spec.assets.hdri_id not in valid_hdris:
         spec.assets.hdri_id = candidates.get("hdris", [{}])[0].get("id", "") if candidates.get("hdris") else ""
 
     for layer in spec.props:
-        if layer.polyhaven_model_id and layer.polyhaven_model_id not in valid_models:
+        if layer.archetype in {"BOULDER", "ROCK_SPIRE"}:
+            layer.polyhaven_model_id = ""
+        elif layer.polyhaven_model_id and layer.polyhaven_model_id not in valid_models:
             layer.polyhaven_model_id = ""
 
     # Sanitize & auto-curate up to 3 real Poly Haven 3D groundcover/nature scans for rich floor/shoreline detail
@@ -423,8 +466,13 @@ def generate_biome_spec(
     seed_hint: int | None = None,
     polyhaven_candidates: dict[str, list[dict[str, Any]]] | None = None,
     timeout_sec: float = 120.0,
+    use_biome_reference: bool = True,
 ) -> BiomeSpec:
-    """Call Vercel AI Gateway to generate a complete validated BiomeSpec + curated Poly Haven assets."""
+    """Call Vercel AI Gateway to generate a complete validated BiomeSpec + curated CC0 assets.
+
+    ``polyhaven_candidates`` may mix Poly Haven IDs with ambientCG 'acg:' IDs. When ``use_biome_reference`` is
+    set, the top 1-2 matching local Biome Reference DB profiles are injected as a calibrated physical baseline.
+    """
     if not prompt or not prompt.strip():
         raise AIClientError("Please enter a biome description prompt first.")
 
@@ -459,6 +507,13 @@ def generate_biome_spec(
             f"\nSynthesize the {len(refs)} attached reference images coherently ({desc}) "
             "while staying faithful to the text prompt."
         )
+    if use_biome_reference:
+        try:
+            ref_matches = match_biome_references(prompt, limit=2)
+        except (OSError, ValueError):
+            ref_matches = []  # A missing/corrupt local DB must never block generation.
+        if ref_matches:
+            user_prompt += "\n" + format_biome_reference_context(ref_matches, stylized=clean_style == "STYLIZED")
     if polyhaven_candidates:
         user_prompt += _format_candidates_for_prompt(polyhaven_candidates)
 
@@ -477,6 +532,7 @@ def generate_biome_spec(
     spec = BiomeSpec.from_dict(parsed)
     spec.style_mode = clean_style if clean_style in {"PHOTOREAL", "STYLIZED"} else "PHOTOREAL"
     _sanitize_selected_asset_ids(spec, polyhaven_candidates)
+    validate_and_repair_spec(spec)
     return spec
 
 

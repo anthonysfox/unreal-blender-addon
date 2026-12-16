@@ -76,8 +76,15 @@ def get_erosion_params(
         deposition_rate = 0.32
         thermal_relax = 0.22
         brush_radius = 2
+    elif lf == "BASIN_POND":
+        landform_talus = 32.0
+        thermal_iters = 16
+        erosion_rate = 0.16
+        deposition_rate = 0.36
+        thermal_relax = 0.20
+        brush_radius = 3
     else:
-        # VALLEY_RIVER, BASIN_POND
+        # VALLEY_RIVER
         landform_talus = 36.0
         thermal_iters = 24
         erosion_rate = 0.30
@@ -91,7 +98,7 @@ def get_erosion_params(
     else:
         eff_talus_deg = 0.72 * user_talus + 0.28 * landform_talus
 
-    scaled_iters = max(18, min(36, int(round(thermal_iters * (0.65 + 0.45 * strength)))))
+    scaled_iters = max(12, min(36, int(round(thermal_iters * (0.65 + 0.45 * strength)))))
     scaled_droplets = max(1000, int(round(base_droplets * (0.45 + 0.55 * strength)))) if strength > 0.01 else 0
 
     return {
@@ -127,6 +134,7 @@ def _normalize_geological_mask(
     log_gain: float = 4.0,
     percentile: float = 98.0,
     smooth_passes: int = 1,
+    min_denom: float = 0.08,
 ) -> np.ndarray:
     """Normalize positive accumulation mask smoothly via log1p + 98th-percentile clamp to [0.0, 1.0]."""
     clean = np.maximum(np.nan_to_num(raw_mask, nan=0.0, posinf=0.0, neginf=0.0), 0.0).astype(np.float32)
@@ -137,7 +145,7 @@ def _normalize_geological_mask(
     if max_val <= 1e-7:
         return np.zeros_like(clean, dtype=np.float32)
     hi = float(np.percentile(logged, percentile))
-    denom = max(hi, max_val * 0.25, 1e-6)
+    denom = max(hi, max_val * 0.25, float(min_denom), 1e-6)
     return np.clip(logged / denom, 0.0, 1.0).astype(np.float32)
 
 
@@ -432,7 +440,9 @@ def apply_hydraulic_erosion(
 
                 dep_idx = np.concatenate((i00, i10, i01, i11))
                 dep_w = np.concatenate((dep_amt * w00, dep_amt * w10, dep_amt * w01, dep_amt * w11))
-                dep_grid = np.bincount(dep_idx, weights=dep_w, minlength=n_cells).astype(np.float32)
+                dep_grid = np.clip(
+                    np.bincount(dep_idx, weights=dep_w, minlength=n_cells), 0.0, 0.35
+                ).astype(np.float32)
                 flat_h += dep_grid
                 flat_dep += dep_grid * c_size
 
@@ -448,7 +458,9 @@ def apply_hydraulic_erosion(
                 bx = np.clip(x0[er_idx][None, :] + b_dx_col, 0, cols - 1)
                 b_flat = (by * cols + bx).ravel()
                 b_delta = (b_w_col * er_amt[None, :]).ravel()
-                scour_grid = np.bincount(b_flat, weights=b_delta, minlength=n_cells).astype(np.float32)
+                scour_grid = np.clip(
+                    np.bincount(b_flat, weights=b_delta, minlength=n_cells), 0.0, 0.35
+                ).astype(np.float32)
                 flat_h -= scour_grid
                 flat_scour += scour_grid * c_size
 
@@ -556,9 +568,22 @@ def solve_terrain_erosion(
     raw_talus = (th_talus * 1.45 + (dep_1 + dep_2) * 0.85) * taper
     raw_wear = (th_wear * 1.15 + (scour_1 + scour_2) * 1.25) * taper
 
-    flow_mask = _normalize_geological_mask(raw_flow, log_gain=0.65, percentile=98.0, smooth_passes=1)
-    talus_mask = _normalize_geological_mask(raw_talus, log_gain=10.0, percentile=98.0, smooth_passes=1)
-    wear_mask = _normalize_geological_mask(raw_wear, log_gain=9.0, percentile=98.0, smooth_passes=1)
+    mask_scale = max(0.25, min(1.0, strength))
+    flow_mask = np.clip(
+        _normalize_geological_mask(raw_flow, log_gain=0.65, percentile=98.0, smooth_passes=1, min_denom=0.10) * mask_scale,
+        0.0,
+        1.0,
+    ).astype(np.float32)
+    talus_mask = np.clip(
+        _normalize_geological_mask(raw_talus, log_gain=10.0, percentile=98.0, smooth_passes=1, min_denom=0.12) * mask_scale,
+        0.0,
+        1.0,
+    ).astype(np.float32)
+    wear_mask = np.clip(
+        _normalize_geological_mask(raw_wear, log_gain=9.0, percentile=98.0, smooth_passes=1, min_denom=0.12) * mask_scale,
+        0.0,
+        1.0,
+    ).astype(np.float32)
 
     return ErosionResult(
         heightmap=eroded_h,

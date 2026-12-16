@@ -9,6 +9,39 @@ from .schema import PropLayerSpec, TerrainMaterialSpec
 VEGETATED_GROUNDCOVER_STYLES = frozenset({"FOREST_MOSS_FERNS", "MEADOW_GRASS", "AUTUMN_LEAF_LITTER"})
 _VEGETATED_GROUNDCOVER_STYLES = VEGETATED_GROUNDCOVER_STYLES
 
+# --- surface_story: shared wind lean (degrees at wind_strength = 1.0) -------------------------------------------
+# Flexible groundcover bends hard; woody plants only take a gentle set. Rocks, debris & logs never lean.
+WIND_LEAN_RANGES_DEG: dict[str, tuple[float, float]] = {
+    "REEDS": (16.0, 22.0),
+    "MEADOW_GRASS": (14.0, 22.0),
+    "GRASS": (10.0, 18.0),
+    "FERN": (6.0, 12.0),
+    "SHRUB": (2.0, 6.0),
+    "TREE": (2.0, 8.0),
+}
+WIND_LEAN_AZIMUTH_JITTER_DEG = 18.0
+
+# --- surface_story: patchy dry breaks (shared by GN scatter & terrain shader so bare soil lines up) ------------
+PATCH_NOISE_SCALE = 0.11
+PATCH_NOISE_DETAIL = 3.0
+PATCH_NOISE_ROUGHNESS = 0.55
+PATCH_THRESHOLD_BASE = 0.20
+PATCH_THRESHOLD_GAIN = 0.36
+PATCH_EDGE_SOFTNESS = 0.06
+
+
+def wind_lean_range(kind: str, wind_strength: float) -> tuple[float, float]:
+    """Return the (min, max) lean angle in degrees for a plant kind scaled by wind_strength (0..1)."""
+    lo, hi = WIND_LEAN_RANGES_DEG.get((kind or "").strip().upper(), (0.0, 0.0))
+    s = max(0.0, min(1.0, float(wind_strength)))
+    return (lo * s, hi * s)
+
+
+def patch_break_threshold(patch_dryness: float) -> float:
+    """Noise level below which groundcover is punched out into bare/dry breaks (0.20 at no dryness, 0.56 at full)."""
+    d = max(0.0, min(1.0, float(patch_dryness)))
+    return PATCH_THRESHOLD_BASE + PATCH_THRESHOLD_GAIN * d
+
 
 def get_trunk_collar_asset_kinds(groundcover_style: str) -> tuple[str, ...]:
     """Return the biome-appropriate asset kinds allowed in trunk_collar_col for any groundcover_style."""

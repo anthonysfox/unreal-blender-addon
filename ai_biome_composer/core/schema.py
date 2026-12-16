@@ -24,6 +24,14 @@ LANDFORM_TYPES = (
     "COAST_ISLAND",
 )
 
+ROCK_GEOLOGIES = (
+    "SEDIMENTARY_LAYERED",
+    "VOLCANIC_BASALT",
+    "GRANITE_ROUNDED",
+    "SHARP_SLATE",
+    "LIMESTONE_KARST",
+)
+
 GROUNDCOVER_STYLES = (
     "FOREST_MOSS_FERNS",
     "MEADOW_GRASS",
@@ -40,7 +48,13 @@ PLACEMENT_RULES = (
     "NEAR_PRIMARY",
     "UNDER_CANOPY",
     "MOIST_HOLLOWS",
+    "SINGLE_HERO",
 )
+
+SPLINE_ROLES = ("PATH", "RIVER", "RIDGE")
+ZONE_ROLES = ("HERO_CLEARING", "DENSE_GROVE", "ROCK_CLUSTER")
+CAMERA_STYLES = ("EYE_LEVEL", "LOW_ANGLE_HERO", "OVERLOOK")
+LIGHTING_RELATIONS = ("SIDE_RAKING", "BACKLIT_RIM", "GOLDEN_CROSS", "FREE")
 
 PROP_ARCHETYPES = (
     "BOULDER",
@@ -177,6 +191,9 @@ class TerrainSpec:
     valley_depth: float = 0.35
     erosion_strength: float = 0.65
     talus_angle_deg: float = 36.0
+    rock_geology: str = "GRANITE_ROUNDED"
+    rock_angularity: float = 0.60
+    rock_stratification: float = 0.35
     seed: int = 42
 
     @classmethod
@@ -200,6 +217,9 @@ class TerrainSpec:
             valley_depth=_clamp(d.get("valley_depth"), -0.5, 1.0, 0.35),
             erosion_strength=_clamp(d.get("erosion_strength"), 0.0, 1.0, 0.65),
             talus_angle_deg=_clamp(d.get("talus_angle_deg"), 22.0, 52.0, 36.0),
+            rock_geology=_choose(d.get("rock_geology"), ROCK_GEOLOGIES, "GRANITE_ROUNDED"),
+            rock_angularity=_clamp(d.get("rock_angularity"), 0.15, 0.95, 0.60),
+            rock_stratification=_clamp(d.get("rock_stratification"), 0.0, 1.0, 0.35),
             seed=_clamp_int(d.get("seed"), 0, 99999, 42),
         )
 
@@ -337,6 +357,7 @@ class PropLayerSpec:
 class PolyHavenAssetsSpec:
     lowland_texture_id: str = ""
     cliff_texture_id: str = ""
+    rock_texture_id: str = ""
     peak_texture_id: str = ""
     bark_texture_id: str = ""
     ruin_texture_id: str = ""
@@ -360,6 +381,7 @@ class PolyHavenAssetsSpec:
         return cls(
             lowland_texture_id=str(d.get("lowland_texture_id") or "").strip()[:64],
             cliff_texture_id=str(d.get("cliff_texture_id") or "").strip()[:64],
+            rock_texture_id=str(d.get("rock_texture_id") or "").strip()[:64],
             peak_texture_id=str(d.get("peak_texture_id") or "").strip()[:64],
             bark_texture_id=str(d.get("bark_texture_id") or "").strip()[:64],
             ruin_texture_id=str(d.get("ruin_texture_id") or "").strip()[:64],
@@ -508,6 +530,114 @@ class AtmosphereSpec:
 
 
 @dataclass
+class SplineSpec:
+    role: str = "PATH"
+    points_xy: list[tuple[float, float]] = field(default_factory=list)
+    width_m: float = 3.5
+    carve_depth: float = 0.35
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "SplineSpec":
+        d = data or {}
+        raw_pts = d.get("points_xy")
+        pts: list[tuple[float, float]] = []
+        if isinstance(raw_pts, (list, tuple)):
+            for pt in raw_pts[:6]:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    pts.append((
+                        _clamp(pt[0], -0.95, 0.95, 0.0),
+                        _clamp(pt[1], -0.95, 0.95, 0.0),
+                    ))
+        return cls(
+            role=_choose(d.get("role"), SPLINE_ROLES, "PATH"),
+            points_xy=pts,
+            width_m=_clamp(d.get("width_m"), 1.5, 18.0, 3.5),
+            carve_depth=_clamp(d.get("carve_depth"), -2.0, 4.0, 0.35),
+        )
+
+
+@dataclass
+class ZoneSpec:
+    role: str = "HERO_CLEARING"
+    center_xy: tuple[float, float] = (0.0, 0.0)
+    radius_m: float = 12.0
+    flatten_strength: float = 0.65
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "ZoneSpec":
+        d = data or {}
+        raw_c = d.get("center_xy")
+        center = (
+            (_clamp(raw_c[0], -0.75, 0.75, 0.0), _clamp(raw_c[1], -0.75, 0.75, 0.0))
+            if isinstance(raw_c, (list, tuple)) and len(raw_c) >= 2
+            else (0.0, 0.0)
+        )
+        return cls(
+            role=_choose(d.get("role"), ZONE_ROLES, "HERO_CLEARING"),
+            center_xy=center,
+            radius_m=_clamp(d.get("radius_m"), 4.0, 35.0, 12.0),
+            flatten_strength=_clamp(d.get("flatten_strength"), 0.0, 1.0, 0.65),
+        )
+
+
+@dataclass
+class CompositionSpec:
+    focal_point_xy: tuple[float, float] = (0.0, 0.0)
+    camera_approach_xy: tuple[float, float] = (0.0, -0.55)
+    camera_style: str = "EYE_LEVEL"
+    lighting_relation: str = "SIDE_RAKING"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "CompositionSpec":
+        d = data or {}
+        raw_f = d.get("focal_point_xy")
+        focal = (
+            (_clamp(raw_f[0], -0.75, 0.75, 0.0), _clamp(raw_f[1], -0.75, 0.75, 0.0))
+            if isinstance(raw_f, (list, tuple)) and len(raw_f) >= 2
+            else (0.0, 0.0)
+        )
+        raw_a = d.get("camera_approach_xy")
+        approach = (
+            (_clamp(raw_a[0], -0.85, 0.85, 0.0), _clamp(raw_a[1], -0.85, 0.85, -0.55))
+            if isinstance(raw_a, (list, tuple)) and len(raw_a) >= 2
+            else (0.0, -0.55)
+        )
+        return cls(
+            focal_point_xy=focal,
+            camera_approach_xy=approach,
+            camera_style=_choose(d.get("camera_style"), CAMERA_STYLES, "EYE_LEVEL"),
+            lighting_relation=_choose(d.get("lighting_relation"), LIGHTING_RELATIONS, "SIDE_RAKING"),
+        )
+
+
+@dataclass
+class SurfaceStorySpec:
+    """Shared micro-environment story: wind lean, patchy dryness, decay, and shaded moisture."""
+
+    wind_direction_deg: float = 45.0
+    wind_strength: float = 0.25
+    patch_dryness: float = 0.30
+    decay_ratio: float = 0.35
+    moisture_bias: float = 0.45
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "SurfaceStorySpec":
+        d = data or {}
+        raw_dir = d.get("wind_direction_deg")
+        try:
+            wind_dir = float(raw_dir) % 360.0 if raw_dir is not None else 45.0
+        except (TypeError, ValueError):
+            wind_dir = 45.0
+        return cls(
+            wind_direction_deg=wind_dir,
+            wind_strength=_clamp(d.get("wind_strength"), 0.0, 1.0, 0.25),
+            patch_dryness=_clamp(d.get("patch_dryness"), 0.0, 1.0, 0.30),
+            decay_ratio=_clamp(d.get("decay_ratio"), 0.0, 1.0, 0.35),
+            moisture_bias=_clamp(d.get("moisture_bias"), 0.0, 1.0, 0.45),
+        )
+
+
+@dataclass
 class BiomeSpec:
     biome_name: str = "Procedural Biome"
     mood_summary: str = "Atmospheric procedural environment."
@@ -519,6 +649,10 @@ class BiomeSpec:
     props: list[PropLayerSpec] = field(default_factory=list)
     atmosphere: AtmosphereSpec = field(default_factory=AtmosphereSpec)
     assets: PolyHavenAssetsSpec = field(default_factory=PolyHavenAssetsSpec)
+    splines: list[SplineSpec] = field(default_factory=list)
+    zones: list[ZoneSpec] = field(default_factory=list)
+    composition: CompositionSpec = field(default_factory=CompositionSpec)
+    surface_story: SurfaceStorySpec = field(default_factory=SurfaceStorySpec)
     camera_focal_length: float = 35.0
 
     @classmethod
@@ -530,6 +664,18 @@ class BiomeSpec:
             for idx, item in enumerate(raw_props[:4]):
                 if isinstance(item, dict):
                     props_list.append(PropLayerSpec.from_dict(item, idx=idx))
+        raw_splines = d.get("splines")
+        splines_list: list[SplineSpec] = []
+        if isinstance(raw_splines, list):
+            for item in raw_splines[:2]:
+                if isinstance(item, dict):
+                    splines_list.append(SplineSpec.from_dict(item))
+        raw_zones = d.get("zones")
+        zones_list: list[ZoneSpec] = []
+        if isinstance(raw_zones, list):
+            for item in raw_zones[:2]:
+                if isinstance(item, dict):
+                    zones_list.append(ZoneSpec.from_dict(item))
         biome_name = str(d.get("biome_name") or "AI Biome").strip()[:48]
         mood_summary = str(d.get("mood_summary") or "").strip()[:240]
         art_notes = str(d.get("art_direction_notes") or "").strip()[:420]
@@ -544,6 +690,10 @@ class BiomeSpec:
             props=props_list,
             atmosphere=AtmosphereSpec.from_dict(d.get("atmosphere")),
             assets=PolyHavenAssetsSpec.from_dict(d.get("assets")),
+            splines=splines_list,
+            zones=zones_list,
+            composition=CompositionSpec.from_dict(d.get("composition")),
+            surface_story=SurfaceStorySpec.from_dict(d.get("surface_story")),
             camera_focal_length=_clamp(d.get("camera_focal_length"), 18.0, 85.0, 35.0),
         )
 
@@ -613,6 +763,13 @@ def get_biome_response_schema() -> dict[str, Any]:
                     "valley_depth": {"type": "NUMBER", "description": "Central valley/basin carving (-0.2 for central peak/island, 0.2-0.75 for valley/canyon/lake basin)."},
                     "erosion_strength": {"type": "NUMBER", "description": "Hydraulic & thermal erosion intensity 0.0..1.0 (0.75-0.95 for carved canyons/alpine ridges, 0.50-0.70 for river valleys/calderas, 0.20-0.40 for soft meadows/dunes)."},
                     "talus_angle_deg": {"type": "NUMBER", "description": "Thermal scree/talus repose angle in degrees 22..52 (38-46 for steep bedrock cliffs, 26-33 for loose sand dunes/scree hills)."},
+                    "rock_geology": {
+                        "type": "STRING",
+                        "enum": list(ROCK_GEOLOGIES),
+                        "description": "Primary rock cleavage geology for procedural boulders/spires/stones: SEDIMENTARY_LAYERED (canyons/mesas/deserts), VOLCANIC_BASALT (calderas/lava), SHARP_SLATE (glaciated alpine peaks), GRANITE_ROUNDED (river valleys/forests/coasts), LIMESTONE_KARST (weathered outcrops/cliffs).",
+                    },
+                    "rock_angularity": {"type": "NUMBER", "description": "Rock edge sharpness 0.15..0.95 (0.15-0.35 smooth water-worn boulders, 0.50-0.70 natural craggy rock, 0.80-0.95 razor-fractured basalt/slate)."},
+                    "rock_stratification": {"type": "NUMBER", "description": "Horizontal sedimentary bedding/ledge strength 0.0..1.0 (0.0 massive monolithic rock, 0.6-1.0 heavy horizontal canyon/mesa strata)."},
                     "seed": {"type": "INTEGER", "description": "Random seed offset."},
                 },
                 "required": [
@@ -736,6 +893,7 @@ def get_biome_response_schema() -> dict[str, Any]:
                 "properties": {
                     "lowland_texture_id": {"type": "STRING", "description": "Exact ID from ground_textures shortlist."},
                     "cliff_texture_id": {"type": "STRING", "description": "Exact ID from cliff_textures shortlist."},
+                    "rock_texture_id": {"type": "STRING", "description": "Optional exact ID from cliff_textures shortlist for standalone boulders/spires (supports Poly Haven and 'acg:' ambientCG IDs; leave empty '' to reuse cliff_texture_id)."},
                     "peak_texture_id": {"type": "STRING", "description": "Optional exact ID from ground_textures or cliff_textures for peaks/snow."},
                     "bark_texture_id": {"type": "STRING", "description": "Exact ID from bark_textures shortlist for tree trunks/wood (leave empty '' if biome has no trees/wood)."},
                     "ruin_texture_id": {"type": "STRING", "description": "Exact ID from ruin_textures shortlist for masonry/ruins (leave empty '' if biome has no ruins/structures)."},
@@ -747,8 +905,73 @@ def get_biome_response_schema() -> dict[str, Any]:
                     "hdri_id": {"type": "STRING", "description": "Exact ID from hdris shortlist matching time of day & sky mood."},
                     "hdri_rotation_deg": {"type": "NUMBER", "description": "HDRI Z-rotation in degrees 0..360 for dramatic cross-lighting."},
                     "hdri_strength": {"type": "NUMBER", "description": "HDRI world strength multiplier 0.4..2.0."},
-                    "ground_tile_meters": {"type": "NUMBER", "description": "Real-world tile size in meters for ground PBR texture (2.5..4.5 so leaves/pebbles stay true real-world size)."},
+                    "ground_tile_meters": {"type": "NUMBER", "description": "Real-world tile size in meters for ground PBR texture (5.0..10.0 so large terrains avoid micro-tiling)."},
                     "cliff_tile_meters": {"type": "NUMBER", "description": "Real-world tile size in meters for cliff rock PBR texture (6..16)."},
+                },
+            },
+            "splines": {
+                "type": "ARRAY",
+                "description": "0 to 2 purposeful spatial splines (e.g., a winding dirt PATH from camera_approach_xy to focal_point_xy, or a RIVER/RIDGE line).",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "role": {"type": "STRING", "enum": list(SPLINE_ROLES)},
+                        "points_xy": {
+                            "type": "ARRAY",
+                            "description": "3 to 6 normalized [x, y] control points in [-0.95..0.95].",
+                            "items": {"type": "ARRAY", "items": {"type": "NUMBER"}},
+                        },
+                        "width_m": {"type": "NUMBER", "description": "Spline corridor width in meters (1.5..18.0)."},
+                        "carve_depth": {"type": "NUMBER", "description": "Meters to carve down (+0.2..+4.0 for trails/rivers) or raise (-2.0..0.0 for ridges)."},
+                    },
+                    "required": ["role", "points_xy"],
+                },
+            },
+            "zones": {
+                "type": "ARRAY",
+                "description": "0 to 2 spatial zones (use HERO_CLEARING for a unique focal landmark paired with placement_rule='SINGLE_HERO').",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "role": {"type": "STRING", "enum": list(ZONE_ROLES)},
+                        "center_xy": {
+                            "type": "ARRAY",
+                            "description": "Normalized [x, y] zone center in [-0.75..0.75].",
+                            "items": {"type": "NUMBER"},
+                        },
+                        "radius_m": {"type": "NUMBER", "description": "Zone radius in meters (4.0..35.0)."},
+                        "flatten_strength": {"type": "NUMBER", "description": "Terrain leveling strength inside zone (0.0..1.0)."},
+                    },
+                    "required": ["role", "center_xy", "radius_m"],
+                },
+            },
+            "composition": {
+                "type": "OBJECT",
+                "description": "Camera framing intent & camera-relative lighting relation.",
+                "properties": {
+                    "focal_point_xy": {
+                        "type": "ARRAY",
+                        "description": "Normalized [x, y] primary subject coordinate in [-0.75..0.75].",
+                        "items": {"type": "NUMBER"},
+                    },
+                    "camera_approach_xy": {
+                        "type": "ARRAY",
+                        "description": "Normalized [x, y] camera approach coordinate in [-0.85..0.85], at least 0.28 away from focal_point_xy.",
+                        "items": {"type": "NUMBER"},
+                    },
+                    "camera_style": {"type": "STRING", "enum": list(CAMERA_STYLES)},
+                    "lighting_relation": {"type": "STRING", "enum": list(LIGHTING_RELATIONS)},
+                },
+            },
+            "surface_story": {
+                "type": "OBJECT",
+                "description": "Shared micro-environment story driving wind lean, dry groundcover breaks, decay litter, and shaded moss.",
+                "properties": {
+                    "wind_direction_deg": {"type": "NUMBER", "description": "World azimuth 0..360 the prevailing wind blows toward."},
+                    "wind_strength": {"type": "NUMBER", "description": "0.0 calm sheltered glade, 0.3 gentle breeze, 0.7+ windswept coast/ridge/alpine pass."},
+                    "patch_dryness": {"type": "NUMBER", "description": "0..1 dry straw / bare-earth breaks in groundcover (higher on dry woods, summer meadows, scrub)."},
+                    "decay_ratio": {"type": "NUMBER", "description": "0..1 fallen twigs, dead litter pockets, weathered bark (higher in old-growth forests)."},
+                    "moisture_bias": {"type": "NUMBER", "description": "0..1 how strongly moss/dampness hugs shaded rock faces and gullies (higher in humid old-growth forests)."},
                 },
             },
         },
@@ -1010,6 +1233,9 @@ def validate_schema_parity() -> list[str]:
     _check_obj("props[]", biome_s["properties"]["props"]["items"], PropLayerSpec)
     _check_obj("atmosphere", biome_s["properties"]["atmosphere"], AtmosphereSpec)
     _check_obj("assets", biome_s["properties"]["assets"], PolyHavenAssetsSpec)
+    _check_obj("splines[]", biome_s["properties"]["splines"]["items"], SplineSpec)
+    _check_obj("zones[]", biome_s["properties"]["zones"]["items"], ZoneSpec)
+    _check_obj("composition", biome_s["properties"]["composition"], CompositionSpec)
     _check_obj("vision_critique", get_vision_critique_response_schema(), VisionCritiqueSpec)
     return errors
 

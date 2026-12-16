@@ -1,0 +1,510 @@
+{
+  "version": 1,
+  "notes": "Physically calibrated Blender baselines. Albedo bands are linear-sRGB [min, max] RGB triplets; roughness bands are [min, max]. Ranges are sanity bounds, not exact values.",
+  "profiles": [
+    {
+      "id": "sahara_erg_dunes",
+      "name": "Sahara / Erg Sand Dunes",
+      "tags": ["sahara", "erg", "dune", "dunes", "sand", "sandy", "sea of sand", "namib", "rub al khali", "arabian", "gobi", "barchan", "windswept", "wind-sculpted", "oasis"],
+      "landform_type": "ROLLING_PLAINS",
+      "noise_type": "FBM",
+      "groundcover_style": "NONE",
+      "water_type": "NONE",
+      "water_level_ratio_range": [0.0, 0.0],
+      "erosion_strength_range": [0.2, 0.35],
+      "talus_angle_deg_range": [28.0, 33.0],
+      "terrace_steps_range": [0, 0],
+      "terrace_strength_range": [0.0, 0.0],
+      "ground_tile_meters_range": [6.0, 10.0],
+      "cliff_tile_meters_range": [8.0, 14.0],
+      "albedo_guidance": {
+        "lowland": [[0.48, 0.32, 0.16], [0.68, 0.48, 0.27]],
+        "midland": [[0.45, 0.29, 0.14], [0.64, 0.44, 0.24]],
+        "cliff": [[0.36, 0.22, 0.11], [0.55, 0.36, 0.19]],
+        "peak": [[0.52, 0.36, 0.19], [0.72, 0.52, 0.30]]
+      },
+      "roughness_guidance": {"lowland": [0.85, 0.95], "cliff": [0.85, 0.95], "peak": [0.82, 0.92]},
+      "prop_guidance": {
+        "use": ["at most 1 sparse hero layer (lone ROCK_SPIRE or DEAD_TREE) on interdune flats"],
+        "avoid": ["groundcover pebbles or scrub on slip faces", "trees, shrubs, moss", "water unless an oasis is requested"],
+        "notes": "groundcover_style NONE keeps ripple-smooth dune faces; switch to BASIN_POND + WATER only for an explicit oasis."
+      }
+    },
+    {
+      "id": "red_rock_canyon_mesa",
+      "name": "Red-Rock Canyon & Mesa",
+      "tags": ["canyon", "canyons", "mesa", "mesas", "butte", "buttes", "red rock", "redrock", "sandstone", "monument valley", "utah", "arizona", "sedona", "zion", "plateau", "slot canyon", "navajo", "hoodoo", "hoodoos", "grand canyon", "antelope"],
+      "landform_type": "CANYON_PLATEAU",
+      "noise_type": "RIDGED_MULTIFRACTAL",
+      "groundcover_style": "ARID_SCRUB_PEBBLES",
+      "water_type": "NONE",
+      "water_level_ratio_range": [0.0, 0.0],
+      "erosion_strength_range": [0.78, 0.95],
+      "talus_angle_deg_range": [40.0, 48.0],
+      "terrace_steps_range": [6, 12],
+      "terrace_strength_range": [0.4, 0.7],
+      "ground_tile_meters_range": [6.0, 10.0],
+      "cliff_tile_meters_range": [9.0, 14.0],
+      "albedo_guidance": {
+        "lowland": [[0.32, 0.15, 0.07], [0.52, 0.27, 0.13]],
+        "midland": [[0.30, 0.12, 0.05], [0.50, 0.22, 0.10]],
+        "cliff": [[0.28, 0.09, 0.04], [0.52, 0.20, 0.09]],
+        "peak": [[0.38, 0.22, 0.12], [0.58, 0.38, 0.22]]
+      },
+      "roughness_guidance": {"lowland": [0.82, 0.95], "cliff": [0.80, 0.92], "peak": [0.80, 0.92]},
+      "prop_guidance": {
+        "use": ["order-1 ROCK_SPIRE / hoodoo landmarks", "heroic BOULDER talus at cliff feet", "sparse SHRUB (sage, juniper) on flats"],
+        "avoid": ["lush green grass or moss", "broadleaf forests", "snow unless winter is requested"],
+        "notes": "Horizontal sedimentary strata: terrace steps carve mesa ledges; water NONE unless a river canyon is requested (then VALLEY_RIVER 0.16-0.22)."
+      }
+    },
+    {
+      "id": "rocky_desert_badlands",
+      "name": "Rocky Desert Badlands",
+      "tags": ["badlands", "badland", "rocky desert", "desert", "arid", "gravel", "hamada", "reg", "eroded", "gully", "gullies", "rills", "death valley", "mojave", "atacama", "wadi", "stony", "painted hills", "barren", "drylands"],
+      "landform_type": "CANYON_PLATEAU",
+      "noise_type": "HETERO_TERRAIN",
+      "groundcover_style": "ARID_SCRUB_PEBBLES",
+      "water_type": "NONE",
+      "water_level_ratio_range": [0.0, 0.0],
+      "erosion_strength_range": [0.8, 0.95],
+      "talus_angle_deg_range": [38.0, 46.0],
+      "terrace_steps_range": [4, 9],
+      "terrace_strength_range": [0.25, 0.5],
+      "ground_tile_meters_range": [5.0, 8.5],
+      "cliff_tile_meters_range": [7.0, 12.0],
+      "albedo_guidance": {
+        "lowland": [[0.26, 0.20, 0.13], [0.46, 0.36, 0.24]],
+        "midland": [[0.24, 0.17, 0.11], [0.44, 0.32, 0.20]],
+        "cliff": [[0.20, 0.14, 0.09], [0.40, 0.29, 0.18]],
+        "peak": [[0.30, 0.24, 0.17], [0.50, 0.40, 0.28]]
+      },
+      "roughness_guidance": {"lowland": [0.85, 0.96], "cliff": [0.82, 0.94], "peak": [0.82, 0.94]},
+      "prop_guidance": {
+        "use": ["scattered BOULDER clusters", "very sparse dry SHRUB / DEAD_TREE"],
+        "avoid": ["green canopy trees", "moss or ferns", "standing water"],
+        "notes": "Dense rill/gully drainage: high hydraulic erosion with banded but softer terraces than true mesas."
+      }
+    },
+    {
+      "id": "glaciated_alpine_pass",
+      "name": "Glaciated Alpine Pass",
+      "tags": ["alpine", "alps", "glacier", "glaciers", "glaciated", "glacial", "mountain pass", "pass", "peak", "peaks", "mountain", "mountains", "summit", "snowcapped", "snow-capped", "himalaya", "himalayas", "matterhorn", "cirque", "moraine", "col", "high altitude", "patagonia", "rockies"],
+      "landform_type": "RIDGE_PEAKS",
+      "noise_type": "RIDGED_MULTIFRACTAL",
+      "groundcover_style": "SNOW_ICE_SHARDS",
+      "water_type": "NONE",
+      "water_level_ratio_range": [0.0, 0.0],
+      "erosion_strength_range": [0.75, 0.92],
+      "talus_angle_deg_range": [40.0, 48.0],
+      "terrace_steps_range": [0, 0],
+      "terrace_strength_range": [0.0, 0.0],
+      "ground_tile_meters_range": [6.0, 10.0],
+      "cliff_tile_meters_range": [9.0, 14.0],
+      "albedo_guidance": {
+        "lowland": [[0.10, 0.10, 0.09], [0.24, 0.23, 0.21]],
+        "midland": [[0.14, 0.14, 0.14], [0.30, 0.30, 0.30]],
+        "cliff": [[0.10, 0.10, 0.11], [0.26, 0.26, 0.28]],
+        "peak": [[0.75, 0.78, 0.82], [0.88, 0.90, 0.94]]
+      },
+      "roughness_guidance": {"lowland": [0.80, 0.92], "cliff": [0.78, 0.90], "peak": [0.28, 0.45]},
+      "prop_guidance": {
+        "use": ["granite BOULDER fields on moraines", "CONIFER_TREE only below treeline (max_height_ratio 0.45-0.68)", "ICE_CRYSTAL accents near glacier tongues"],
+        "avoid": ["water unless a tarn or alpine lake is requested", "broadleaf trees above treeline", "desert scrub"],
+        "notes": "Glossy snow/ice peaks (low roughness); water_type NONE unless tarn/lake requested (then BASIN_POND/VALLEY_RIVER 0.16-0.22)."
+      }
+    },
+    {
+      "id": "arctic_tundra_snowfield",
+      "name": "Arctic Tundra / Snowfield",
+      "tags": ["arctic", "tundra", "snowfield", "snowfields", "snow", "snowy", "polar", "antarctic", "antarctica", "ice", "icy", "frozen", "permafrost", "svalbard", "greenland", "siberia", "iceberg", "blizzard", "winter", "subarctic"],
+      "landform_type": "ROLLING_PLAINS",
+      "noise_type": "FBM",
+      "groundcover_style": "SNOW_ICE_SHARDS",
+      "water_type": "NONE",
+      "water_level_ratio_range": [0.0, 0.22],
+      "erosion_strength_range": [0.25, 0.45],
+      "talus_angle_deg_range": [26.0, 34.0],
+      "terrace_steps_range": [0, 0],
+      "terrace_strength_range": [0.0, 0.0],
+      "ground_tile_meters_range": [6.0, 10.0],
+      "cliff_tile_meters_range": [8.0, 13.0],
+      "albedo_guidance": {
+        "lowland": [[0.68, 0.72, 0.76], [0.85, 0.88, 0.92]],
+        "midland": [[0.60, 0.64, 0.68], [0.82, 0.85, 0.89]],
+        "cliff": [[0.12, 0.12, 0.13], [0.28, 0.28, 0.30]],
+        "peak": [[0.78, 0.81, 0.85], [0.90, 0.92, 0.95]]
+      },
+      "roughness_guidance": {"lowland": [0.40, 0.65], "cliff": [0.78, 0.90], "peak": [0.25, 0.45]},
+      "prop_guidance": {
+        "use": ["low wind-scoured BOULDER erratics", "ICE_CRYSTAL / pressure-ridge shards"],
+        "avoid": ["trees of any kind (above treeline)", "lush grass", "liquid water unless open sea or meltwater is requested"],
+        "notes": "Use water_type ICE (0.12-0.22) only for frozen lakes/sea ice; snow albedo stays below 0.92 to avoid clipped highlights."
+      }
+    },
+    {
+      "id": "volcanic_basalt_caldera",
+      "name": "Volcanic Basalt Caldera",
+      "tags": ["volcanic", "volcano", "volcanoes", "caldera", "crater", "basalt", "basaltic", "lava", "magma", "obsidian", "ash", "pumice", "cinder", "scoria", "eruption", "igneous", "fumarole", "molten", "lava field"],
+      "landform_type": "CRATER_CALDERA",
+      "noise_type": "HYBRID_MULTIFRACTAL",
+      "groundcover_style": "VOLCANIC_RUBBLE",
+      "water_type": "LAVA",
+      "water_level_ratio_range": [0.1, 0.22],
+      "erosion_strength_range": [0.5, 0.7],
+      "talus_angle_deg_range": [34.0, 42.0],
+      "terrace_steps_range": [3, 8],
+      "terrace_strength_range": [0.2, 0.5],
+      "ground_tile_meters_range": [5.0, 8.0],
+      "cliff_tile_meters_range": [7.0, 12.0],
+      "albedo_guidance": {
+        "lowland": [[0.03, 0.03, 0.03], [0.08, 0.07, 0.07]],
+        "midland": [[0.04, 0.035, 0.035], [0.10, 0.09, 0.08]],
+        "cliff": [[0.035, 0.03, 0.03], [0.09, 0.08, 0.08]],
+        "peak": [[0.06, 0.05, 0.05], [0.14, 0.12, 0.11]]
+      },
+      "roughness_guidance": {"lowland": [0.80, 0.95], "cliff": [0.70, 0.90], "peak": [0.25, 0.45]},
+      "prop_guidance": {
+        "use": ["jagged basalt ROCK_SPIRE / column landmarks", "dark scoria BOULDER rubble"],
+        "avoid": ["zero greenery: no trees, shrubs, grass, moss or ferns", "pale sandstone palettes"],
+        "notes": "LAVA for active/glowing calderas; NONE for extinct craters, WATER for a crater lake. Basalt is near-black (albedo < 0.12); obsidian peaks glossy."
+      }
+    },
+    {
+      "id": "temperate_rainforest",
+      "name": "Temperate Rainforest",
+      "tags": ["rainforest", "temperate", "olympic", "pacific northwest", "redwood", "redwoods", "sequoia", "moss", "mossy", "fern", "ferns", "old growth", "old-growth", "cedar", "hemlock", "damp", "lush", "verdant", "hoh"],
+      "landform_type": "VALLEY_RIVER",
+      "noise_type": "HETERO_TERRAIN",
+      "groundcover_style": "FOREST_MOSS_FERNS",
+      "water_type": "WATER",
+      "water_level_ratio_range": [0.16, 0.24],
+      "erosion_strength_range": [0.55, 0.72],
+      "talus_angle_deg_range": [34.0, 40.0],
+      "terrace_steps_range": [0, 0],
+      "terrace_strength_range": [0.0, 0.0],
+      "ground_tile_meters_range": [5.0, 8.0],
+      "cliff_tile_meters_range": [6.5, 11.0],
+      "albedo_guidance": {
+        "lowland": [[0.04, 0.06, 0.02], [0.10, 0.14, 0.05]],
+        "midland": [[0.05, 0.07, 0.03], [0.12, 0.15, 0.07]],
+        "cliff": [[0.06, 0.07, 0.05], [0.16, 0.17, 0.13]],
+        "peak": [[0.08, 0.10, 0.06], [0.20, 0.22, 0.16]]
+      },
+      "roughness_guidance": {"lowland": [0.65, 0.85], "cliff": [0.70, 0.88], "peak": [0.72, 0.90]},
+      "prop_guidance": {
+        "use": ["tall CONIFER_TREE canopy (order 2, thin_view_corridor true)", "mossy BOULDER on MOIST_HOLLOWS", "UNDER_CANOPY fern SHRUB layer"],
+        "avoid": ["dry scrub or pebbles", "snow peaks", "desert palettes"],
+        "notes": "Damp, low-albedo floor; river optional but typical (0.16-0.24)."
+      }
+    },
+    {
+      "id": "japanese_autumn_pond_forest",
+      "name": "Japanese Autumn Pond & Forest",
+      "tags": ["japanese", "japan", "kyoto", "autumn", "fall", "momiji", "maple", "maples", "koyo", "pond", "garden", "zen", "temple", "shrine", "foliage", "leaves", "nara", "nikko"],
+      "landform_type": "BASIN_POND",
+      "noise_type": "FBM",
+      "groundcover_style": "AUTUMN_LEAF_LITTER",
+      "water_type": "WATER",
+      "water_level_ratio_range": [0.18, 0.26],
+      "erosion_strength_range": [0.45, 0.62],
+      "talus_angle_deg_range": [32.0, 38.0],
+      "terrace_steps_range": [0, 0],
+      "terrace_strength_range": [0.0, 0.0],
+      "ground_tile_meters_range": [5.0, 8.0],
+      "cliff_tile_meters_range": [6.5, 10.0],
+      "albedo_guidance": {
+        "lowland": [[0.10, 0.06, 0.03], [0.22, 0.13, 0.06]],
+        "midland": [[0.08, 0.07, 0.04], [0.18, 0.15, 0.09]],
+        "cliff": [[0.10, 0.10, 0.09], [0.22, 0.21, 0.19]],
+        "peak": [[0.10, 0.09, 0.06], [0.22, 0.19, 0.13]]
+      },
+      "roughness_guidance": {"lowland": [0.70, 0.88], "cliff": [0.75, 0.90], "peak": [0.75, 0.90]},
+      "prop_guidance": {
+        "use": ["BROADLEAF_TREE with JAPANESE_MAPLE crowns (vivid red/orange secondary_color)", "SHORELINE mossy BOULDER", "optional sparse CONIFER_TREE accents"],
+        "avoid": ["desert scrub", "snow or ice", "oversized ruins"],
+        "notes": "Enclosed pond basin; leaf litter warms the lowland palette without saturating above ~0.25."
+      }
+    },
+    {
+      "id": "scottish_highland_river_valley",
+      "name": "Scottish Highland River Valley",
+      "tags": ["scottish", "scotland", "highland", "highlands", "glen", "loch", "heather", "moor", "moorland", "moors", "river valley", "burn", "peat", "skye", "glencoe", "wales", "welsh", "ireland", "irish", "valley", "river"],
+      "landform_type": "VALLEY_RIVER",
+      "noise_type": "HETERO_TERRAIN",
+      "groundcover_style": "MEADOW_GRASS",
+      "water_type": "WATER",
+      "water_level_ratio_range": [0.16, 0.24],
+      "erosion_strength_range": [0.55, 0.72],
+      "talus_angle_deg_range": [34.0, 40.0],
+      "terrace_steps_range": [0, 0],
+      "terrace_strength_range": [0.0, 0.0],
+      "ground_tile_meters_range": [6.0, 10.0],
+      "cliff_tile_meters_range": [8.0, 13.0],
+      "albedo_guidance": {
+        "lowland": [[0.06, 0.08, 0.03], [0.16, 0.18, 0.07]],
+        "midland": [[0.10, 0.08, 0.05], [0.22, 0.17, 0.10]],
+        "cliff": [[0.08, 0.08, 0.08], [0.20, 0.20, 0.20]],
+        "peak": [[0.12, 0.11, 0.09], [0.26, 0.24, 0.20]]
+      },
+      "roughness_guidance": {"lowland": [0.75, 0.90], "cliff": [0.78, 0.92], "peak": [0.78, 0.92]},
+      "prop_guidance": {
+        "use": ["lichen-grey BOULDER erratics", "low heather/gorse SHRUB clusters", "very sparse CONIFER_TREE or birch stands"],
+        "avoid": ["dense forests on open moorland", "desert palettes", "lava"],
+        "notes": "Treeless moorland hills with a meandering river; muted olive/umber palette, not saturated lawn green."
+      }
+    },
+    {
+      "id": "mediterranean_coastal_cliffs",
+      "name": "Mediterranean Coastal Cliffs",
+      "tags": ["mediterranean", "coast", "coastal", "cliff", "cliffs", "sea cliff", "seaside", "amalfi", "greek", "greece", "algarve", "cove", "bay", "headland", "maquis", "olive", "riviera", "corsica", "sardinia", "malta"],
+      "landform_type": "COAST_ISLAND",
+      "noise_type": "HYBRID_MULTIFRACTAL",
+      "groundcover_style": "ARID_SCRUB_PEBBLES",
+      "water_type": "WATER",
+      "water_level_ratio_range": [0.24, 0.35],
+      "erosion_strength_range": [0.65, 0.85],
+      "talus_angle_deg_range": [40.0, 48.0],
+      "terrace_steps_range": [0, 4],
+      "terrace_strength_range": [0.0, 0.3],
+      "ground_tile_meters_range": [5.5, 9.0],
+      "cliff_tile_meters_range": [8.0, 14.0],
+      "albedo_guidance": {
+        "lowland": [[0.22, 0.18, 0.11], [0.42, 0.34, 0.22]],
+        "midland": [[0.10, 0.11, 0.06], [0.22, 0.22, 0.12]],
+        "cliff": [[0.28, 0.25, 0.20], [0.50, 0.46, 0.38]],
+        "peak": [[0.20, 0.19, 0.14], [0.40, 0.38, 0.30]]
+      },
+      "roughness_guidance": {"lowland": [0.80, 0.92], "cliff": [0.75, 0.90], "peak": [0.80, 0.92]},
+      "prop_guidance": {
+        "use": ["SHORELINE limestone BOULDER", "dry maquis SHRUB", "sparse umbrella-pine CONIFER_TREE or olive BROADLEAF_TREE"],
+        "avoid": ["moss/fern groundcover", "snow", "dense dark forests"],
+        "notes": "Pale limestone cliffs over turquoise water; coastal water up to 0.35."
+      }
+    },
+    {
+      "id": "tropical_volcanic_island",
+      "name": "Tropical Volcanic Island",
+      "tags": ["tropical", "tropics", "island", "hawaii", "hawaiian", "tahiti", "polynesia", "jungle", "palm", "palms", "lagoon", "reef", "beach", "volcanic island", "paradise", "caribbean", "atoll", "kauai", "na pali"],
+      "landform_type": "COAST_ISLAND",
+      "noise_type": "HYBRID_MULTIFRACTAL",
+      "groundcover_style": "FOREST_MOSS_FERNS",
+      "water_type": "WATER",
+      "water_level_ratio_range": [0.26, 0.35],
+      "erosion_strength_range": [0.55, 0.75],
+      "talus_angle_deg_range": [36.0, 44.0],
+      "terrace_steps_range": [0, 0],
+      "terrace_strength_range": [0.0, 0.0],
+      "ground_tile_meters_range": [5.0, 8.5],
+      "cliff_tile_meters_range": [7.0, 12.0],
+      "albedo_guidance": {
+        "lowland": [[0.40, 0.34, 0.24], [0.62, 0.55, 0.42]],
+        "midland": [[0.04, 0.08, 0.02], [0.10, 0.18, 0.05]],
+        "cliff": [[0.05, 0.05, 0.04], [0.14, 0.13, 0.11]],
+        "peak": [[0.05, 0.08, 0.03], [0.12, 0.18, 0.07]]
+      },
+      "roughness_guidance": {"lowland": [0.80, 0.95], "cliff": [0.75, 0.90], "peak": [0.70, 0.88]},
+      "prop_guidance": {
+        "use": ["lush BROADLEAF_TREE canopy on fluted slopes", "dark basalt SHORELINE BOULDER", "UNDER_CANOPY fern SHRUB"],
+        "avoid": ["snow", "arid scrub", "conifer-only forests"],
+        "notes": "Bright coral-sand beach lowland, deep-green fluted volcanic ridges, dark basalt sea cliffs."
+      }
+    },
+    {
+      "id": "savanna_rolling_plains",
+      "name": "Savanna / Rolling Plains",
+      "tags": ["savanna", "savannah", "plains", "prairie", "grassland", "grasslands", "steppe", "serengeti", "africa", "african", "acacia", "veldt", "rolling hills", "meadow", "meadows", "pampas", "outback", "great plains"],
+      "landform_type": "ROLLING_PLAINS",
+      "noise_type": "FBM",
+      "groundcover_style": "MEADOW_GRASS",
+      "water_type": "NONE",
+      "water_level_ratio_range": [0.0, 0.0],
+      "erosion_strength_range": [0.22, 0.4],
+      "talus_angle_deg_range": [26.0, 32.0],
+      "terrace_steps_range": [0, 0],
+      "terrace_strength_range": [0.0, 0.0],
+      "ground_tile_meters_range": [6.0, 10.0],
+      "cliff_tile_meters_range": [8.0, 13.0],
+      "albedo_guidance": {
+        "lowland": [[0.24, 0.19, 0.08], [0.42, 0.34, 0.15]],
+        "midland": [[0.20, 0.17, 0.08], [0.38, 0.31, 0.14]],
+        "cliff": [[0.22, 0.15, 0.09], [0.40, 0.28, 0.17]],
+        "peak": [[0.24, 0.19, 0.10], [0.42, 0.34, 0.18]]
+      },
+      "roughness_guidance": {"lowland": [0.80, 0.92], "cliff": [0.82, 0.94], "peak": [0.82, 0.94]},
+      "prop_guidance": {
+        "use": ["very sparse flat-topped BROADLEAF_TREE (acacia) with wide min_distance", "granite kopje BOULDER landmarks", "scattered dry SHRUB"],
+        "avoid": ["dense forests", "moss or ferns", "standing water unless a watering hole is requested"],
+        "notes": "Dry golden grass for savanna; shift lowland toward green (0.08-0.20) only for temperate meadows."
+      }
+    },
+    {
+      "id": "wetland_marsh",
+      "name": "Wetland Marsh",
+      "tags": ["wetland", "wetlands", "marsh", "marshes", "swamp", "bog", "fen", "bayou", "everglades", "reeds", "reed", "cattail", "cattails", "mangrove", "delta", "estuary", "mire", "floodplain"],
+      "landform_type": "BASIN_POND",
+      "noise_type": "FBM",
+      "groundcover_style": "MEADOW_GRASS",
+      "water_type": "WATER",
+      "water_level_ratio_range": [0.22, 0.3],
+      "erosion_strength_range": [0.2, 0.4],
+      "talus_angle_deg_range": [24.0, 30.0],
+      "terrace_steps_range": [0, 0],
+      "terrace_strength_range": [0.0, 0.0],
+      "ground_tile_meters_range": [5.0, 8.5],
+      "cliff_tile_meters_range": [6.5, 11.0],
+      "albedo_guidance": {
+        "lowland": [[0.05, 0.05, 0.03], [0.14, 0.13, 0.08]],
+        "midland": [[0.07, 0.09, 0.03], [0.18, 0.20, 0.08]],
+        "cliff": [[0.07, 0.07, 0.05], [0.18, 0.17, 0.13]],
+        "peak": [[0.08, 0.10, 0.04], [0.20, 0.21, 0.10]]
+      },
+      "roughness_guidance": {"lowland": [0.45, 0.70], "cliff": [0.75, 0.90], "peak": [0.75, 0.90]},
+      "prop_guidance": {
+        "use": ["SHORELINE reed/sedge SHRUB bands", "sparse WEEPING or DEAD_TREE snags", "MOIST_HOLLOWS low shrubs"],
+        "avoid": ["tall cliffs or rock spires", "arid scrub", "snow"],
+        "notes": "Very low relief with wet, darker, slightly glossy mud lowlands."
+      }
+    },
+    {
+      "id": "boreal_taiga",
+      "name": "Boreal Taiga",
+      "tags": ["boreal", "taiga", "conifer", "conifers", "spruce", "fir", "larch", "pine forest", "canada", "canadian", "siberian", "scandinavia", "scandinavian", "finland", "lapland", "northern forest", "evergreen", "forest", "woods"],
+      "landform_type": "ROLLING_PLAINS",
+      "noise_type": "FBM",
+      "groundcover_style": "FOREST_MOSS_FERNS",
+      "water_type": "NONE",
+      "water_level_ratio_range": [0.0, 0.24],
+      "erosion_strength_range": [0.35, 0.55],
+      "talus_angle_deg_range": [30.0, 36.0],
+      "terrace_steps_range": [0, 0],
+      "terrace_strength_range": [0.0, 0.0],
+      "ground_tile_meters_range": [5.0, 8.5],
+      "cliff_tile_meters_range": [7.0, 12.0],
+      "albedo_guidance": {
+        "lowland": [[0.05, 0.06, 0.03], [0.13, 0.14, 0.07]],
+        "midland": [[0.06, 0.07, 0.04], [0.14, 0.15, 0.09]],
+        "cliff": [[0.10, 0.10, 0.10], [0.24, 0.24, 0.24]],
+        "peak": [[0.10, 0.10, 0.08], [0.24, 0.23, 0.18]]
+      },
+      "roughness_guidance": {"lowland": [0.70, 0.88], "cliff": [0.78, 0.92], "peak": [0.78, 0.92]},
+      "prop_guidance": {
+        "use": ["dense CONIFER_TREE (CONIFER_SPIRE) order-2 canopy with thin_view_corridor", "lichen BOULDER erratics", "UNDER_CANOPY low shrubs"],
+        "avoid": ["broadleaf tropical trees", "desert scrub", "lava"],
+        "notes": "Glacial-lake country: switch to BASIN_POND + WATER (0.16-0.24) only when a lake is requested."
+      }
+    },
+    {
+      "id": "limestone_karst_peaks",
+      "name": "Limestone Karst Peaks",
+      "tags": ["karst", "limestone", "guilin", "zhangjiajie", "ha long", "halong", "tower karst", "towers", "pinnacle", "pinnacles", "spire", "spires", "li river", "cenote", "tsingy", "sinkhole", "pillars", "yangshuo", "phang nga"],
+      "landform_type": "RIDGE_PEAKS",
+      "noise_type": "RIDGED_MULTIFRACTAL",
+      "groundcover_style": "FOREST_MOSS_FERNS",
+      "water_type": "NONE",
+      "water_level_ratio_range": [0.0, 0.24],
+      "erosion_strength_range": [0.7, 0.88],
+      "talus_angle_deg_range": [44.0, 52.0],
+      "terrace_steps_range": [0, 3],
+      "terrace_strength_range": [0.0, 0.25],
+      "ground_tile_meters_range": [5.0, 8.5],
+      "cliff_tile_meters_range": [7.0, 12.0],
+      "albedo_guidance": {
+        "lowland": [[0.05, 0.08, 0.03], [0.14, 0.18, 0.08]],
+        "midland": [[0.06, 0.09, 0.04], [0.16, 0.20, 0.10]],
+        "cliff": [[0.30, 0.29, 0.26], [0.52, 0.50, 0.46]],
+        "peak": [[0.08, 0.11, 0.05], [0.20, 0.24, 0.12]]
+      },
+      "roughness_guidance": {"lowland": [0.72, 0.88], "cliff": [0.70, 0.88], "peak": [0.72, 0.90]},
+      "prop_guidance": {
+        "use": ["order-1 ROCK_SPIRE karst towers (align_to_normal <= 0.05)", "clinging BROADLEAF_TREE / SHRUB on ledges"],
+        "avoid": ["snow", "desert sand", "lava"],
+        "notes": "Pale grey vertical limestone with green-capped summits; river/flooded valleys (VALLEY_RIVER 0.18-0.24) only when requested."
+      }
+    },
+    {
+      "id": "mossy_pine_gorge",
+      "name": "Mossy Pine Gorge",
+      "tags": ["gorge", "gorges", "ravine", "ravines", "mossy gorge", "pine", "pines", "creek", "stream", "waterfall", "waterfalls", "chasm", "gully", "glen", "brook", "rapids"],
+      "landform_type": "CANYON_PLATEAU",
+      "noise_type": "HETERO_TERRAIN",
+      "groundcover_style": "FOREST_MOSS_FERNS",
+      "water_type": "WATER",
+      "water_level_ratio_range": [0.16, 0.22],
+      "erosion_strength_range": [0.72, 0.9],
+      "talus_angle_deg_range": [40.0, 48.0],
+      "terrace_steps_range": [0, 4],
+      "terrace_strength_range": [0.0, 0.3],
+      "ground_tile_meters_range": [5.0, 8.0],
+      "cliff_tile_meters_range": [6.5, 11.0],
+      "albedo_guidance": {
+        "lowland": [[0.04, 0.06, 0.02], [0.11, 0.14, 0.06]],
+        "midland": [[0.05, 0.07, 0.03], [0.12, 0.15, 0.07]],
+        "cliff": [[0.08, 0.08, 0.07], [0.20, 0.20, 0.18]],
+        "peak": [[0.07, 0.09, 0.05], [0.18, 0.20, 0.12]]
+      },
+      "roughness_guidance": {"lowland": [0.65, 0.85], "cliff": [0.70, 0.88], "peak": [0.75, 0.90]},
+      "prop_guidance": {
+        "use": ["CONIFER_TREE (pine) cresting gorge rims", "mossy BOULDER in MOIST_HOLLOWS and SHORELINE", "fern SHRUB understory"],
+        "avoid": ["arid scrub", "snow unless winter is requested", "pale desert palettes"],
+        "notes": "Narrow incised stream channel; keep water low (0.16-0.22) so walls dominate."
+      }
+    },
+    {
+      "id": "salt_flat_playa",
+      "name": "Salt Flat / Dry Playa",
+      "tags": ["salt", "salt flat", "salt flats", "playa", "salar", "uyuni", "bonneville", "lakebed", "dry lake", "pan", "alkali", "salt crust", "evaporite"],
+      "landform_type": "ROLLING_PLAINS",
+      "noise_type": "FBM",
+      "groundcover_style": "NONE",
+      "water_type": "NONE",
+      "water_level_ratio_range": [0.0, 0.0],
+      "erosion_strength_range": [0.15, 0.3],
+      "talus_angle_deg_range": [22.0, 28.0],
+      "terrace_steps_range": [0, 0],
+      "terrace_strength_range": [0.0, 0.0],
+      "ground_tile_meters_range": [8.0, 14.0],
+      "cliff_tile_meters_range": [9.0, 14.0],
+      "albedo_guidance": {
+        "lowland": [[0.62, 0.62, 0.60], [0.85, 0.85, 0.83]],
+        "midland": [[0.50, 0.48, 0.44], [0.75, 0.73, 0.68]],
+        "cliff": [[0.20, 0.16, 0.12], [0.40, 0.32, 0.24]],
+        "peak": [[0.26, 0.22, 0.17], [0.46, 0.40, 0.32]]
+      },
+      "roughness_guidance": {"lowland": [0.55, 0.80], "cliff": [0.82, 0.94], "peak": [0.82, 0.94]},
+      "prop_guidance": {
+        "use": ["distant mountain horizon only", "at most a few low BOULDER erratics"],
+        "avoid": ["any vegetation", "groundcover pebbles", "water unless a mirror-flood is explicitly requested"],
+        "notes": "Near-flat, very bright polygonal crust; keep height variance minimal and lowland albedo below 0.86."
+      }
+    },
+    {
+      "id": "glacial_fjord",
+      "name": "Glacial Fjord",
+      "tags": ["fjord", "fjords", "norway", "norwegian", "sound", "inlet", "milford", "geiranger", "glacial valley", "u-shaped", "sognefjord", "alaska"],
+      "landform_type": "VALLEY_RIVER",
+      "noise_type": "RIDGED_MULTIFRACTAL",
+      "groundcover_style": "MEADOW_GRASS",
+      "water_type": "WATER",
+      "water_level_ratio_range": [0.24, 0.34],
+      "erosion_strength_range": [0.7, 0.88],
+      "talus_angle_deg_range": [42.0, 50.0],
+      "terrace_steps_range": [0, 0],
+      "terrace_strength_range": [0.0, 0.0],
+      "ground_tile_meters_range": [6.0, 10.0],
+      "cliff_tile_meters_range": [9.0, 14.0],
+      "albedo_guidance": {
+        "lowland": [[0.05, 0.08, 0.03], [0.14, 0.18, 0.07]],
+        "midland": [[0.06, 0.08, 0.04], [0.16, 0.18, 0.10]],
+        "cliff": [[0.10, 0.10, 0.11], [0.24, 0.24, 0.26]],
+        "peak": [[0.70, 0.73, 0.78], [0.86, 0.88, 0.92]]
+      },
+      "roughness_guidance": {"lowland": [0.75, 0.90], "cliff": [0.75, 0.90], "peak": [0.30, 0.48]},
+      "prop_guidance": {
+        "use": ["CONIFER_TREE on lower slopes only (max_height_ratio 0.45-0.60)", "granite SHORELINE BOULDER"],
+        "avoid": ["desert palettes", "tropical vegetation", "lava"],
+        "notes": "Sheer U-shaped granite walls plunging into deep water; snow only on the highest rims."
+      }
+    }
+  ]
+}

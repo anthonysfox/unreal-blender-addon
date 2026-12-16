@@ -44,13 +44,14 @@ def score_camera_candidate(
         if s.distance < 1.8:
             return -1_000_000.0
 
-    # 2. Hard reject: tile edge / void on lower or mid horizon rows (outer 8% border of hero terrain_size, allowing Distant Horizon hits!)
+    # 2. Hard reject: tile edge / void on lower or mid horizon rows (outer 8% border of hero terrain_size,
+    # allowing Distant Horizon AND continuous open-water AI_Biome_Surface_Plane hits!)
     edge_limit = float(terrain_size) * 0.42
     for s in samples:
         if s.row in {1, 2}:
             if not s.hit:
                 return -1_000_000.0
-            if s.hit_name != "AI_Biome_Distant_Horizon" and max(abs(s.hit_x), abs(s.hit_y)) > edge_limit:
+            if s.hit_name not in {"AI_Biome_Distant_Horizon", "AI_Biome_Surface_Plane"} and max(abs(s.hit_x), abs(s.hit_y)) > edge_limit:
                 return -1_000_000.0
 
     score = 0.0

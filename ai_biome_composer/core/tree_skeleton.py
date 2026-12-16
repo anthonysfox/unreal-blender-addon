@@ -300,14 +300,87 @@ def _sample_crown_attractors(
     return pts
 
 
+TREE_AGE_CLASSES: tuple[str, ...] = ("SAPLING", "MATURE", "VETERAN")
+
+# Per-age growth profile. ``girth`` scales the root trunk radius (Leonardo pipe model propagates it up the tree),
+# ``crown`` scales the crown footprint, ``lean``/``jitter`` scale trunk lean and limb crookedness amplitudes
+# (saplings grow straighter whips, veterans keep full character), ``root_flare`` is the tree-skin GN flare peak.
+TREE_AGE_PROFILES: dict[str, dict[str, object]] = {
+    "SAPLING": {"girth": (0.55, 0.72), "crown": (0.68, 0.82), "lean": 0.45, "jitter": 0.60, "root_flare": 1.40},
+    "MATURE": {"girth": (0.90, 1.15), "crown": None, "lean": 1.00, "jitter": 1.00, "root_flare": 1.68},
+    "VETERAN": {"girth": (1.35, 1.75), "crown": (1.16, 1.32), "lean": 1.00, "jitter": 1.00, "root_flare": 2.15},
+}
+
+
+def normalize_age_class(age_class: str | None) -> str:
+    """Return a valid uppercase tree age class, defaulting to MATURE."""
+    key = (age_class or "MATURE").strip().upper()
+    return key if key in TREE_AGE_PROFILES else "MATURE"
+
+
+def tree_age_root_flare(age_class: str | None) -> float:
+    """Root-flare peak multiplier used by the tree-skin GN group for a given age class."""
+    return float(TREE_AGE_PROFILES[normalize_age_class(age_class)]["root_flare"])
+
+
+def assign_tree_age_classes(count: int) -> list[str]:
+    """Assign age classes to ``count`` tree prototype variants with a ~25% sapling / 50% mature / 25% veteran mix.
+
+    Small variant budgets still get visible contrast: 1 -> mature, 2 -> mature + veteran,
+    3 -> sapling + mature + veteran, 4 -> sapling, mature, veteran, mature.
+    """
+    n = max(0, int(count))
+    if n == 0:
+        return []
+    if n == 1:
+        return ["MATURE"]
+    if n == 2:
+        return ["MATURE", "VETERAN"]
+    saplings = max(1, int(round(n * 0.25)))
+    veterans = max(1, int(round(n * 0.25)))
+    mature = max(1, n - saplings - veterans)
+    while saplings + mature + veterans > n:
+        if saplings >= veterans and saplings > 1:
+            saplings -= 1
+        else:
+            veterans -= 1
+    pool = {"SAPLING": saplings, "MATURE": mature, "VETERAN": veterans}
+    order: list[str] = []
+    # Interleave so the first variants already cover every age class.
+    while len(order) < n:
+        for key in ("SAPLING", "MATURE", "VETERAN", "MATURE"):
+            if pool[key] > 0 and len(order) < n:
+                order.append(key)
+                pool[key] -= 1
+    return order
+
+
 def generate_tree_skeleton(
     crown_shape: str = "BROADLEAF_DOME",
     seed: int = 42,
     target_height: float | None = None,
+    age_class: str = "MATURE",
 ) -> TreeSkeleton:
     """Generate a deterministic species-driven Space Colonization tree skeleton with Leonardo's Pipe Model radii."""
     rng = random.Random(int(seed))
     params = _species_params(crown_shape, rng)
+    age_key = normalize_age_class(age_class)
+    profile = TREE_AGE_PROFILES[age_key]
+    g_lo, g_hi = profile["girth"]  # type: ignore[misc]
+    girth_mult = rng.uniform(float(g_lo), float(g_hi))
+    if profile["crown"] is not None:
+        c_lo, c_hi = profile["crown"]  # type: ignore[misc]
+        crown_mult = rng.uniform(float(c_lo), float(c_hi))
+        params["rx"] = float(params["rx"]) * crown_mult
+        params["ry"] = float(params["ry"]) * crown_mult
+    params["root_r"] = float(params["root_r"]) * girth_mult
+    if age_key == "SAPLING":
+        params["clear_frac"] = min(0.46, float(params["clear_frac"]) * 1.06)
+    elif age_key == "VETERAN":
+        params["clear_frac"] = max(0.18, float(params["clear_frac"]) * 0.86)
+        params["spread_bias"] = float(params["spread_bias"]) + 0.08
+    limb_jitter = float(profile["jitter"])  # type: ignore[arg-type]
+
     if target_height is not None:
         ratio = max(0.5, min(2.0, float(target_height) / max(1.0, float(params["height"]))))
         params["height"] = float(target_height)
@@ -319,7 +392,7 @@ def generate_tree_skeleton(
     seg_len = float(params["seg_len"])
     inf_dist = float(params["influence_dist"])
     kill_dist = float(params["kill_dist"])
-    lean_mag = float(params["lean"])
+    lean_mag = float(params["lean"]) * float(profile["lean"])  # type: ignore[arg-type]
     lean_ang = rng.uniform(0.0, math.tau)
     lean_dx = math.cos(lean_ang) * lean_mag
     lean_dy = math.sin(lean_ang) * lean_mag
@@ -358,8 +431,10 @@ def generate_tree_skeleton(
 
     # Seed 3-5 staggered primary scaffold shoots on broadleaf/maple/weeping/ancient trunks for immediate natural spread
     if not params["central_leader"]:
-        fork_start_idx = max(3, int(len(nodes) * 0.72))
+        fork_start_idx = max(3, int(len(nodes) * (0.64 if age_key == "VETERAN" else 0.72)))
         scaffolds = rng.randint(4, 5) if params["shape"] in {"JAPANESE_MAPLE", "GNARLED_ANCIENT"} else rng.randint(3, 5)
+        if age_key == "VETERAN":
+            scaffolds += 1
         phase0 = rng.uniform(0.0, math.tau)
         for i in range(scaffolds):
             p_idx = min(len(nodes) - 1, fork_start_idx + int((len(nodes) - 1 - fork_start_idx) * (i / max(1, scaffolds - 1))))
@@ -460,9 +535,9 @@ def generate_tree_skeleton(
                 dy += ((py - crown_anchor[1]) / r_xy) * spread_bias
             outer_t = min(1.0, r_xy / max(1.0, float(params["rx"])))
             dz += phototropism * (1.0 - 0.55 * outer_t) + gravity_outer * (outer_t ** 1.15)
-            dx += rng.uniform(-0.10, 0.10)
-            dy += rng.uniform(-0.10, 0.10)
-            dz += rng.uniform(-0.07, 0.07)
+            dx += rng.uniform(-0.10, 0.10) * limb_jitter
+            dy += rng.uniform(-0.10, 0.10) * limb_jitter
+            dz += rng.uniform(-0.07, 0.07) * limb_jitter
 
             dlen = math.sqrt(dx * dx + dy * dy + dz * dz)
             if dlen < 1e-5:
