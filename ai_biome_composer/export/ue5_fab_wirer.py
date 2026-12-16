@@ -72,6 +72,7 @@ def build_fab_wire_plan(
     slots: dict[str, list[str]] | None = None,
     density_scale: float = 1.0,
     disable_foliage_nanite: bool = True,
+    tree_proxy: bool = True,
 ) -> dict[str, Any]:
     """Pure plan dict describing UE Content Browser surfaces and PCG scatter slots."""
     clean_layers: dict[str, dict[str, Any]] = {}
@@ -98,6 +99,7 @@ def build_fab_wire_plan(
         "slots": clean_slots,
         "density_scale": max(0.0, float(density_scale)),
         "disable_foliage_nanite": bool(disable_foliage_nanite),
+        "tree_proxy": bool(tree_proxy),
     }
 
 
@@ -175,6 +177,7 @@ def apply_fab_scene(
     pcg_res = wirer.wire_scatter(
         unreal, scatter, mat_mod, slots_payload, tree_meshes,
         landscape_slug or plan["slug"], plan["density_scale"], fern_meshes=fern_meshes,
+        tree_proxy=plan.get("tree_proxy", True),
     )
 
     light_res = None

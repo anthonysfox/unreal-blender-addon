@@ -40,6 +40,7 @@ UE_IMPORT_SCRIPT_SOURCE = Path(__file__).with_name("ue5_import.py")
 UE_IMPORT_SCRIPT_NAME = "import_to_unreal.py"
 UE_MATERIAL_SCRIPT_NAME = "ue5_landscape_material.py"  # loaded by the importer from the pack folder
 UE_LIGHTING_SCRIPT_NAME = "ue5_lighting.py"            # loaded by the importer from the pack folder
+UE_WATER_FILES = ("ue5_water.py", "water_waves_normal.png")  # likewise
 DEFAULT_EXPORT_ROOT = "//ue5_exports/"
 SLOPE_MASK_MAX_DEG = 90.0
 
@@ -413,6 +414,8 @@ def export_ue5_pack(
     lighting_script = out_dir / UE_LIGHTING_SCRIPT_NAME
     shutil.copyfile(UE_IMPORT_SCRIPT_SOURCE.with_name(UE_LIGHTING_SCRIPT_NAME), lighting_script)
     files["unreal_lighting_script"] = lighting_script.name
+    for name in UE_WATER_FILES:
+        shutil.copyfile(UE_IMPORT_SCRIPT_SOURCE.with_name(name), out_dir / name)
 
     return {"output_dir": str(out_dir), "files": files, "landscape": settings, "layout_path": str(layout_path)}
 

@@ -1081,6 +1081,11 @@ class StudioUI:
             return
         result = build(state)
         counts = ", ".join(f"{slot.replace('Meshes', '').lower()} {n}" for slot, n in result["slot_counts"].items())
+        if result.get("skipped"):
+            left_out = ", ".join(s.replace("Meshes", "").lower() for s in result["skipped"])
+            counts += f" (left out {left_out}: not part of this biome)"
+        if result.get("distant_trees"):
+            counts += f". {result['distant_trees']:,} trees on the hills"
         self._report_scatter(result["slug"], f"Scatter rebuilt for {result['slug']}. Meshes used: {counts}.")
 
     def _report_scatter(self, slug: str, message: str) -> None:

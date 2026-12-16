@@ -131,7 +131,8 @@ Every generated biome is 100% native, editable Blender data organized inside an 
    - Add `--verify` for a self-test that writes `<Project>/Saved/AIBiome/studio_verify.json` and `studio_preview.png`; `--verify --scatter` also rebuilds the PCG scatter.
    - **Build it in** picks where a generated biome goes: *A new level* (saved under `/Game/AIBiome/Levels`) or *This level*, which replaces its biome after a second click and leaves your other actors alone. Every biome gets its own material instances in `/Game/AIBiome/<biome>/`.
    - **Change the biome in this level:** *Update Biome* takes a description (needs an AI key), *New Variation* rolls new terrain from the same recipe (no key), and *Back to Previous* undoes up to five versions. Materials, scatter meshes and density are kept, and lighting is kept unless the change altered the atmosphere. Only biomes generated from this tab can be changed this way.
-   - The tab needs the **Python Editor Script Plugin**; Fab search and frame timings also need the Fab, Toolset Registry and PerfToolset plugins.
+   - **Water and surroundings:** generated lakes and rivers use Unreal's Single Layer Water shading; lava and ice get their own materials. Hills join the tile's edge and are planted with the biome's own trees when you scatter (coasts stay in open water). Plants that do not suit the recipe are left out, such as trees and grass in a desert. `python tools/make_water_waves.py` regenerates the wave texture.
+   - The tab needs the **Python Editor Script Plugin** and **Geometry Script**; Fab search and frame timings also need the Fab, Toolset Registry and PerfToolset plugins.
 
 ## Unreal Plugin (no Blender needed)
 

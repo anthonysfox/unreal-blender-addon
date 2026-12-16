@@ -516,7 +516,7 @@ def _landscape_world_bounds(unreal: Any, landscape: Any) -> tuple[Any, Any]:
 def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str, list[list[str]]],
                  tree_meshes: list[str], slug_hint: str | None, density_scale: float,
                  fern_meshes: list[str] | None = None,
-                 slots_override: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+                 slots_override: dict[str, dict[str, Any]] | None = None, tree_proxy: bool = True) -> dict[str, Any]:
     """Build and generate the PCG scatter. ``slots_override`` (scatter_plan slots) replaces the mesh arguments."""
     landscape, slug = find_landscape(unreal, slug_hint)
     tag = f"AIBiome:{slug}"
@@ -530,8 +530,8 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
     if not unreal.EditorAssetLibrary.does_asset_exist(mask_path):
         mask_path = None
     slots: dict[str, Any] = {s: {"entries": scatter.weighted_entries(g)} for s, g in slot_groups.items()}
-    proxy = not tree_meshes
-    slots["TreeMeshes"] = {"entries": scatter.weighted_entries([[m] for m in tree_meshes] if tree_meshes
+    proxy = not tree_meshes and tree_proxy
+    slots["TreeMeshes"] = {"entries": [] if not tree_meshes and not tree_proxy else scatter.weighted_entries([[m] for m in tree_meshes] if tree_meshes
                                                                else [[scatter.TREE_PROXY_MESH]]), "proxy": proxy}
     if fern_meshes:
         slots["FernMeshes"] = {"entries": scatter.weighted_entries([[m] for m in fern_meshes])}

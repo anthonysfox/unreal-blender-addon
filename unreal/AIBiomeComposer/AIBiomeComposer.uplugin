@@ -16,6 +16,7 @@
 		{ "Name": "PythonScriptPlugin", "Enabled": true },
 		{ "Name": "EditorScriptingUtilities", "Enabled": true },
 		{ "Name": "PCG", "Enabled": true },
+		{ "Name": "GeometryScripting", "Enabled": true },
 		{ "Name": "Fab", "Enabled": true, "Optional": true },
 		{ "Name": "ToolsetRegistry", "Enabled": true, "Optional": true },
 		{ "Name": "PerfToolset", "Enabled": true, "Optional": true }

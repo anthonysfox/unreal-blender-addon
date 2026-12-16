@@ -43,8 +43,10 @@ SUPPORTED_RESOLUTIONS = (505, 1009, 2017)
 QUADS_PER_SECTION = 63
 SECTIONS_PER_COMPONENT = 2
 CONTENT_ROOT = "/Game/AIBiome"
-# Levels made before per-biome materials still use the old "M_AIBiome_Water", so that one is left alone.
-WATER_MATERIAL_NAME = "M_AIBiome_WaterSurface"
+WATER_MODULE_FILE = "ue5_water.py"
+SURROUNDINGS_MODULE_FILE = "ue5_surroundings.py"
+# With hills around the tile the water only has to reach under their shore.
+WATER_MARGIN_CM = 30000.0
 MATERIAL_MODULE_FILE = "ue5_landscape_material.py"
 LIGHTING_MODULE_FILE = "ue5_lighting.py"
 ENGINE_PLANE_MESH = "/Engine/BasicShapes/Plane"
@@ -145,6 +147,7 @@ def build_import_plan(layout: dict[str, Any], pack_dir: Path, slug: str | None =
         "camera": None,
         "markers": [],
         "masks": {},
+        "surroundings": None,
         "biome_spec": layout.get("biome_spec") or {},
         "layout_water": layout.get("water"),
     }
@@ -153,6 +156,10 @@ def build_import_plan(layout: dict[str, Any], pack_dir: Path, slug: str | None =
         mask_file = pack_dir / str((meta or {}).get("file", f"mask_{stem}.png"))
         if mask_file.is_file():
             plan["masks"][stem] = str(mask_file)
+
+    hills = pack_dir / str((layout.get("surroundings") or {}).get("file") or "surroundings.bin")
+    if layout.get("surroundings") and hills.is_file():
+        plan["surroundings"] = str(hills)
 
     water = layout.get("water") or {}
     level_cm = water.get("level_z_cm", land.get("water_level_z_cm"))
@@ -276,29 +283,6 @@ def _remove_previous(unreal: Any, tag_name: str, *, keep_lights: bool) -> int:
     return removed
 
 
-def _new_material(unreal: Any, name: str) -> tuple[Any, bool]:
-    path = f"{CONTENT_ROOT}/{name}"
-    if unreal.EditorAssetLibrary.does_asset_exist(path):
-        return unreal.EditorAssetLibrary.load_asset(path), False
-    tools = unreal.AssetToolsHelpers.get_asset_tools()
-    return tools.create_asset(name, CONTENT_ROOT, unreal.Material, unreal.MaterialFactoryNew()), True
-
-
-def _finish_material(unreal: Any, mat: Any) -> None:
-    try:
-        unreal.MaterialEditingLibrary.recompile_material(mat)
-    except Exception as exc:  # e.g. -nullrhi: the editor compiles it on first use instead
-        _log(f"Material {mat.get_name()} will compile on first use ({exc}).")
-    unreal.EditorAssetLibrary.save_loaded_asset(mat)
-
-
-def _expr(unreal: Any, mat: Any, cls: Any, x: int, y: int, **props: Any) -> Any:
-    node = unreal.MaterialEditingLibrary.create_material_expression(mat, cls, x, y)
-    for key, value in props.items():
-        node.set_editor_property(key, value)
-    return node
-
-
 def load_material_module(search_dir: Path | None = None) -> Any:
     """Load ue5_landscape_material.py fresh from the pack (never a stale cached copy)."""
     folder = Path(search_dir) if search_dir else default_pack_dir()
@@ -311,104 +295,23 @@ def load_material_module(search_dir: Path | None = None) -> Any:
     return module
 
 
-def load_lighting_module(search_dir: Path | None = None) -> Any | None:
-    """Load optional ue5_lighting.py sibling when present (None for older packs without it)."""
-    folder = Path(search_dir) if search_dir else default_pack_dir()
-    path = folder / LIGHTING_MODULE_FILE
+def load_optional_module(search_dir: Path | None, file_name: str) -> Any | None:
+    """Load a sibling script when present (older packs do not carry every one)."""
+    path = (Path(search_dir) if search_dir else default_pack_dir()) / file_name
     if not path.is_file():
         return None
-    spec = importlib.util.spec_from_file_location("aibiome_lighting_runtime", path)
+    spec = importlib.util.spec_from_file_location(f"aibiome_{path.stem}_runtime", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def _ensure_water_material(unreal: Any, *, force: bool = False) -> Any:
-    mat, created = _new_material(unreal, WATER_MATERIAL_NAME)
-    if not created and not force:
-        return mat
-    mel = unreal.MaterialEditingLibrary
-    mel.delete_all_material_expressions(mat)
-    mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_TRANSLUCENT)
-    try:
-        mat.set_editor_property("translucency_lighting_mode", unreal.TranslucencyLightingMode.TLM_SURFACE_PER_PIXEL_LIGHTING)
-    except Exception:
-        pass
-    # Fog on translucency is computed per vertex by default. The water is one quad with corners kilometres
-    # away, so the whole lake would come out fully fogged (flat beige).
-    mat.set_editor_property("compute_fog_per_pixel", True)
-    color = _expr(unreal, mat, unreal.MaterialExpressionVectorParameter, -400, -250,
-                  parameter_name="Water Color", default_value=unreal.LinearColor(0.008, 0.026, 0.022, 1.0))
-    rough = _expr(unreal, mat, unreal.MaterialExpressionScalarParameter, -400, -50,
-                  parameter_name="Roughness", default_value=0.07)
-    spec = _expr(unreal, mat, unreal.MaterialExpressionConstant, -400, 50, r=0.40)
-    opacity = _expr(unreal, mat, unreal.MaterialExpressionScalarParameter, -700, 220,
-                    parameter_name="Opacity", default_value=0.92)
-    ripple_strength = _expr(unreal, mat, unreal.MaterialExpressionScalarParameter, -550, 520,
-                            parameter_name="RippleStrength", default_value=0.14)
-
-    # Shoreline shallow-bank opacity fade
-    df_opac = _expr(unreal, mat, unreal.MaterialExpressionConstant, -900, 140, r=1.0)
-    df_dist = _expr(unreal, mat, unreal.MaterialExpressionConstant, -900, 220, r=260.0)
-    depth_fade = _expr(unreal, mat, unreal.MaterialExpressionDepthFade, -700, 140)
-    mel.connect_material_expressions(df_opac, "", depth_fade, "Opacity")
-    mel.connect_material_expressions(df_dist, "", depth_fade, "FadeDistance")
-    shore_opac = _expr(unreal, mat, unreal.MaterialExpressionConstant, -700, 80, r=0.14)
-    lerp_opac = _expr(unreal, mat, unreal.MaterialExpressionLinearInterpolate, -400, 160)
-    mel.connect_material_expressions(shore_opac, "", lerp_opac, "A")
-    mel.connect_material_expressions(opacity, "", lerp_opac, "B")
-    mel.connect_material_expressions(depth_fade, "", lerp_opac, "Alpha")
-
-    # Two uncorrelated animated noise waves -> XY ripple normal
-    wp = _expr(unreal, mat, unreal.MaterialExpressionWorldPosition, -1250, 380)
-    tm = _expr(unreal, mat, unreal.MaterialExpressionTime, -1250, 500)
-    d1_vec = _expr(unreal, mat, unreal.MaterialExpressionConstant3Vector, -1250, 580,
-                   constant=unreal.LinearColor(18.0, 7.0, 0.0, 0.0))
-    d2_vec = _expr(unreal, mat, unreal.MaterialExpressionConstant3Vector, -1250, 700,
-                   constant=unreal.LinearColor(-11.0, 15.0, 0.0, 0.0))
-    m1 = _expr(unreal, mat, unreal.MaterialExpressionMultiply, -1050, 520)
-    m2 = _expr(unreal, mat, unreal.MaterialExpressionMultiply, -1050, 660)
-    mel.connect_material_expressions(tm, "", m1, "A")
-    mel.connect_material_expressions(d1_vec, "", m1, "B")
-    mel.connect_material_expressions(tm, "", m2, "A")
-    mel.connect_material_expressions(d2_vec, "", m2, "B")
-    a1 = _expr(unreal, mat, unreal.MaterialExpressionAdd, -900, 440)
-    a2 = _expr(unreal, mat, unreal.MaterialExpressionAdd, -900, 600)
-    mel.connect_material_expressions(wp, "", a1, "A")
-    mel.connect_material_expressions(m1, "", a1, "B")
-    mel.connect_material_expressions(wp, "", a2, "A")
-    mel.connect_material_expressions(m2, "", a2, "B")
-
-    n_props = dict(levels=3, output_min=-1.0, output_max=1.0, turbulence=False, quality=1,
-                   noise_function=unreal.NoiseFunction.NOISEFUNCTION_SIMPLEX_TEX)
-    nx = _expr(unreal, mat, unreal.MaterialExpressionNoise, -720, 440, scale=0.014, **n_props)
-    ny = _expr(unreal, mat, unreal.MaterialExpressionNoise, -720, 600, scale=0.019, **n_props)
-    mel.connect_material_expressions(a1, "", nx, "World Position")
-    mel.connect_material_expressions(a2, "", ny, "World Position")
-
-    app_xy = _expr(unreal, mat, unreal.MaterialExpressionAppendVector, -550, 440)
-    mel.connect_material_expressions(nx, "", app_xy, "A")
-    mel.connect_material_expressions(ny, "", app_xy, "B")
-    scale_xy = _expr(unreal, mat, unreal.MaterialExpressionMultiply, -400, 460)
-    mel.connect_material_expressions(app_xy, "", scale_xy, "A")
-    mel.connect_material_expressions(ripple_strength, "", scale_xy, "B")
-    z_one = _expr(unreal, mat, unreal.MaterialExpressionConstant, -400, 560, r=1.0)
-    app_xyz = _expr(unreal, mat, unreal.MaterialExpressionAppendVector, -250, 480)
-    mel.connect_material_expressions(scale_xy, "", app_xyz, "A")
-    mel.connect_material_expressions(z_one, "", app_xyz, "B")
-    norm_n = _expr(unreal, mat, unreal.MaterialExpressionNormalize, -120, 480)
-    mel.connect_material_expressions(app_xyz, "", norm_n, "VectorInput")
-
-    mel.connect_material_property(color, "", unreal.MaterialProperty.MP_BASE_COLOR)
-    mel.connect_material_property(rough, "", unreal.MaterialProperty.MP_ROUGHNESS)
-    mel.connect_material_property(spec, "", unreal.MaterialProperty.MP_SPECULAR)
-    mel.connect_material_property(lerp_opac, "", unreal.MaterialProperty.MP_OPACITY)
-    mel.connect_material_property(norm_n, "", unreal.MaterialProperty.MP_NORMAL)
-    _finish_material(unreal, mat)
-    return mat
+def load_lighting_module(search_dir: Path | None = None) -> Any | None:
+    """Load optional ue5_lighting.py sibling when present (None for older packs without it)."""
+    return load_optional_module(search_dir, LIGHTING_MODULE_FILE)
 
 
-def _ensure_water_instance(unreal: Any, plan: dict[str, Any]) -> Any:
+def _ensure_water_instance(unreal: Any, plan: dict[str, Any], folder_path: Path) -> Any:
     """This biome's own water instance. Its colour comes from the spec once; later tweaks are kept."""
     eal = unreal.EditorAssetLibrary
     folder, name = f"{CONTENT_ROOT}/{plan['slug']}", f"MI_{plan['slug']}_Water"
@@ -417,9 +320,15 @@ def _ensure_water_instance(unreal: Any, plan: dict[str, Any]) -> Any:
     mel = unreal.MaterialEditingLibrary
     mi = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
         name, folder, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())
-    mel.set_material_instance_parent(mi, _ensure_water_material(unreal))
+    water_mod = load_optional_module(folder_path, WATER_MODULE_FILE)
+    if water_mod is None:
+        raise PackError(f"{WATER_MODULE_FILE} is missing next to the importer. Re-export the pack.")
+    mel.set_material_instance_parent(mi, water_mod.material_for(
+        unreal, folder_path, str((plan.get("layout_water") or {}).get("type") or "WATER").upper()))
     color = ((plan.get("biome_spec") or {}).get("atmosphere") or {}).get("water_color")
-    if color:
+    if color and str((plan.get("layout_water") or {}).get("type") or "WATER").upper() != "WATER":
+        mel.set_material_instance_vector_parameter_value(mi, "Water Color", unreal.LinearColor(*color[:3], 1.0))
+    elif color:
         # The spec gives a surface colour for Blender's glass; deep water in Unreal needs a much darker base.
         r, g, b = (float(c) * WATER_COLOR_DEPTH for c in color[:3])
         mel.set_material_instance_vector_parameter_value(mi, "Water Color", unreal.LinearColor(r, g, b, 1.0))
@@ -466,7 +375,10 @@ def _spawn_water(unreal: Any, plan: dict[str, Any], material: Any) -> Any:
     comp.set_editor_property("cast_shadow", False)
     water_type = str((plan.get("layout_water") or {}).get("type") or "WATER").upper()
     sx, sy, sz = (float(v) for v in spec["scale"])
-    if water_type == "WATER":
+    if plan["surroundings"]:
+        margin = 2.0 * WATER_MARGIN_CM / ENGINE_PLANE_SIZE_CM
+        sx, sy = sx + margin, sy + margin
+    elif water_type == "WATER":
         sx, sy = max(sx, 10000.0), max(sy, 10000.0)
     actor.set_actor_scale3d(unreal.Vector(sx, sy, sz))
     _tag_actor(unreal, actor, plan, spec["label"])
@@ -515,6 +427,7 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
     pack = Path(pack_dir) if pack_dir else default_pack_dir()
     plan = build_import_plan(load_layout(pack), pack, slug)
     spec = plan["landscape"]
+    here = Path(__file__).resolve().parent if "__file__" in globals() else pack
     report: dict[str, Any] = {"biome": plan["biome_name"], "slug": plan["slug"], "pack": str(pack)}
 
     # Assets first (outside the undo transaction): masks, master material, active instance.
@@ -544,13 +457,24 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
         old_water = _find_previous(unreal, plan["tag"], unreal.StaticMeshActor, "_Water")
         water_material = old_water.static_mesh_component.get_material(0) if old_water else None
         if not isinstance(water_material, unreal.MaterialInstanceConstant):
-            water_material = _ensure_water_instance(unreal, plan)
+            water_material = _ensure_water_instance(unreal, plan, here)
+
+    hills_mod = load_optional_module(here, SURROUNDINGS_MODULE_FILE)
+    hills_mesh = None
+    if plan["surroundings"] and hills_mod is not None and mat_mod is not None:
+        hills = hills_mod.read_pack(plan["surroundings"])
+        hills_mi = hills_mod.ensure_instance(unreal, mat_mod, plan["slug"], instance, plan["biome_spec"], hills)
+        hills_mesh = hills_mod.build_mesh(unreal, hills, plan["slug"], hills_mi)
 
     with unreal.ScopedEditorTransaction(f"Import AI Biome {plan['biome_name']}"):
         if replace:
             report["removed_previous"] = _remove_previous(unreal, plan["tag"], keep_lights=True)
+        if hills_mod is not None:
+            hills_mod.clear_trees(unreal, plan["slug"])
         for other in clear_slugs or ():
             if other != plan["slug"]:
+                if hills_mod is not None:
+                    hills_mod.clear_trees(unreal, other)
                 _remove_previous(unreal, ACTOR_TAG_PREFIX + other, keep_lights=False)
 
         landscape = _create_landscape(unreal, plan, mat)
@@ -580,6 +504,8 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
             report["material"]["extent_xy_cm"] = [round(v, 3) for v in projection["extent"]]
             report["material"]["shoreline_wetness"] = updates["scalars"]["ShorelineWetness"]
 
+        if hills_mesh is not None:
+            report["surroundings"] = hills_mod.spawn(unreal, hills_mesh, plan).get_actor_label()
         if water and plan["water"]:
             _spawn_water(unreal, plan, water_material)
             report["water_z_cm"] = round(plan["water"]["location_cm"][2], 2)

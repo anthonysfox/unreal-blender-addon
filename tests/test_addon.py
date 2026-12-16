@@ -4209,10 +4209,86 @@ class TestLakeRegressions(unittest.TestCase):
         ramp = _smoothstep(1.0, 0.0, np.array([-1.0, 0.0, 0.5, 1.0, 2.0]))
         np.testing.assert_allclose(ramp, [1.0, 1.0, 0.5, 0.0, 0.0], atol=1e-9)
 
-    def test_water_fog_is_per_pixel_and_viewport_call_is_complete(self):
-        source = (Path(__file__).resolve().parents[1] / "ai_biome_composer/export/ue5_import.py").read_text(encoding="utf-8")
-        self.assertIn('set_editor_property("compute_fog_per_pixel", True)', source)
-        self.assertIn("get_active_viewport_config_key()", source)
+    def test_viewport_call_is_complete(self):
+        self.assertIn("get_active_viewport_config_key()", _read_modules("export/ue5_import.py"))
+
+
+class TestWaterAndSurroundings(unittest.TestCase):
+    hills = _load_module("aibiome_test_hills", PKG_DIR / "export" / "ue5_surroundings.py")
+
+    def _build(self, preset):
+        from ai_biome_composer.core import surroundings
+        from ai_biome_composer.core.schema import get_builtin_preset
+        from ai_biome_composer.core.terrain_heightfield import generate_biome_heightfield
+
+        spec = get_builtin_preset(preset)
+        field = generate_biome_heightfield(spec, grid_res=128, performance_tier="FAST")
+        data = surroundings.build_surroundings(spec, field["z"], field["water_level_z"])
+        return surroundings, spec, field, data
+
+    def test_hills_meet_the_tile_edge_and_enclose_the_lake(self):
+        mod, spec, field, data = self._build("ALPINE_LAKE")
+        pos, half = data["positions"], spec.terrain.size / 2
+        edge = mod._perimeter(half)
+        self.assertLess(abs(pos[1, :, 2] - mod._sample(field["z"], half, edge)).max(), 0.06)
+        away = (pos[:, :, 0] ** 2 + pos[:, :, 1] ** 2) ** 0.5 - half
+        # The importer's water plane reaches 300 m past the tile, so the land must be dry well before that.
+        self.assertGreater(pos[..., 2][away > 180.0].min(), field["water_level_z"])
+        self.assertGreater(data["normals"][..., 2].min(), 0.0)
+
+    def test_pack_file_round_trips_in_unreal_space(self):
+        mod, spec, field, data = self._build("ALPINE_LAKE")
+        trees = mod.tree_spots(spec, data, field["water_level_z"])
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "surroundings.bin"
+            path.write_bytes(mod.encode_surroundings(data, trees))
+            pack = self.hills.read_pack(path)
+            path.write_bytes(path.read_bytes()[:-4])
+            with self.assertRaises(ValueError):
+                self.hills.read_pack(path)
+        x, y, z = data["positions"][3, 5]
+        i = (3 * pack["segments"] + 5) * 3
+        for got, want in zip(pack["positions"][i:i + 3], (x * 100, -y * 100, z * 100)):
+            self.assertAlmostEqual(got, want, delta=0.5)
+        self.assertEqual(len(pack["trees"]), len(trees))
+        self.assertGreater(len(trees), 1000)
+        self.assertTrue(all(t[2] > field["water_level_z"] * 100 for t in pack["trees"]))
+
+    def test_only_wooded_recipes_get_trees_and_green_plants(self):
+        from ai_biome_composer.core.schema import get_builtin_preset
+
+        for preset, trees, skipped in (
+            ("ALPINE_LAKE", True, []),
+            ("DESERT_RUINS", False, ["TreeMeshes", "FernMeshes", "GrassMeshes"]),
+            ("VOLCANIC_CALDERA", False, ["TreeMeshes", "FernMeshes", "GrassMeshes"]),
+        ):
+            spec = get_builtin_preset(preset)
+            mod, _, field, data = self._build(preset)
+            self.assertEqual(len(mod.tree_spots(spec, data, field["water_level_z"])) > 0, trees, preset)
+            self.assertEqual(ue5_studio.slots_to_skip(spec.to_dict()), skipped, preset)
+        self.assertEqual(ue5_studio.slots_to_skip(None), [])
+
+    def test_ring_triangles_face_up_in_unreal(self):
+        # Checked in the editor: in Unreal's left-handed X/Y this sign is the side you can see from above.
+        ring = [(1, 0), (0, 1), (-1, 0), (0, -1)]
+        pts = [(x * r, -y * r) for r in (1, 2) for x, y in ring]
+        for a, b, c in self.hills.ring_triangles(2, 4):
+            (ax, ay), (bx, by), (cx, cy) = pts[a], pts[b], pts[c]
+            self.assertLess((bx - ax) * (cy - ay) - (by - ay) * (cx - ax), 0)
+
+    def test_trees_are_chosen_by_cover_per_vertex(self):
+        picks = self.hills.pick_trees([("sapling", 300, 200, 10), ("heavy", 2000, 900, 900000), ("light", 1700, 1500, 1700)])
+        self.assertEqual(picks, ["light", "heavy"])
+
+    def test_wave_texture_is_a_seamless_normal_map(self):
+        import numpy as np
+
+        tool = _load_module("aibiome_test_waves", PKG_DIR.parent / "tools" / "make_water_waves.py")
+        n = tool.wave_normals(64)
+        self.assertTrue(np.allclose(np.linalg.norm(n, axis=2), 1.0))
+        inside, seam = np.abs(np.diff(n, axis=1)).mean(), np.abs(n[:, 0] - n[:, -1]).mean()
+        self.assertLess(seam, inside * 1.6)
+        self.assertEqual((PKG_DIR / "export" / "water_waves_normal.png").read_bytes()[:4], b"\x89PNG")
 
 
 class TestScatterWatch(unittest.TestCase):

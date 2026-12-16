@@ -16,6 +16,7 @@ import numpy as np
 from ..core.ai_client import generate_biome_spec, revise_biome_spec
 from ..core.presets import BUILTIN_PRESETS
 from ..core.schema import BiomeSpec
+from ..core.surroundings import build_surroundings, encode_surroundings, tree_spots
 from ..core.terrain_heightfield import generate_biome_heightfield
 from .ue5_format import (
     UE5_DEFAULT_RESOLUTION,
@@ -42,6 +43,9 @@ UE_SCRIPTS: tuple[tuple[str, str, str], ...] = (
     ("ue5_import.py", "import_to_unreal.py", "unreal_import_script"),
     ("ue5_landscape_material.py", "ue5_landscape_material.py", "unreal_material_script"),
     ("ue5_lighting.py", "ue5_lighting.py", "unreal_lighting_script"),
+    ("ue5_water.py", "ue5_water.py", "unreal_water_script"),
+    ("water_waves_normal.png", "water_waves_normal.png", "unreal_water_waves"),
+    ("ue5_surroundings.py", "ue5_surroundings.py", "unreal_surroundings_script"),
 )
 
 
@@ -184,6 +188,12 @@ def export_native_ue5_pack(
         files[f"mask_{stem}"] = mask_path.name
         masks_meta[stem] = {"file": mask_path.name, "bit_depth": 8, "source_present": True}
 
+    hills = build_surroundings(spec, z_grid, water_z)
+    if hills is not None:
+        hills_path = out_dir / "surroundings.bin"
+        hills_path.write_bytes(encode_surroundings(hills, tree_spots(spec, hills, water_z)))
+        files["surroundings"] = hills_path.name
+
     spec_dict = spec.to_dict()
     spec_path = out_dir / "biome_spec.json"
     spec_path.write_text(json.dumps(spec_dict, indent=2), encoding="utf-8")
@@ -202,6 +212,7 @@ def export_native_ue5_pack(
             "level_z_m": float(water_z),
             "level_z_cm": float(water_z) * 100.0,
         },
+        "surroundings": None if hills is None else {"file": "surroundings.bin"},
         "splines": _build_splines_payload(spec, hf),
         "hero_clearing": _build_clearing_payload(spec, hf),
         "camera": _derive_camera(spec, hf),

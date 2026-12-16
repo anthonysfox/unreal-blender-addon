@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -25,6 +26,9 @@ STUDIO_VERSION = "3"
 DEFAULT_BLENDER_PYTHON = r"C:\Program Files\Blender Foundation\Blender 5.3\5.3\python\bin\python.exe"
 DEFAULT_PRESET = "ALPINE_LAKE"
 SCATTER_SETTLE_SECONDS = 3.0
+LIVING_TREES = {"CONIFER_TREE", "BROADLEAF_TREE"}
+BARE_GROUND = {"ARID_SCRUB_PEBBLES", "SNOW_ICE_SHARDS", "VOLCANIC_RUBBLE", "NONE"}
+NEW_BIOME_TINT = 0.65  # how far the project's ground textures are pulled toward a new recipe's colours
 SCATTER_RETRY_SECONDS = (2.0, 8.0, 20.0)
 SCATTER_GIVE_UP_SECONDS = 45.0
 API_KEY_ENV = "AI_BIOME_API_KEY"
@@ -47,6 +51,18 @@ def _load_sibling(file_name: str, mod_name: str) -> Any:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def slots_to_skip(spec: dict[str, Any] | None) -> list[str]:
+    """Scatter slots that do not belong in this recipe, so a desert is not filled with woodland plants."""
+    if not spec:
+        return []
+    skip = []
+    if not any(p.get("archetype") in LIVING_TREES for p in spec.get("props") or []):
+        skip.append("TreeMeshes")
+    if spec.get("groundcover_style") in BARE_GROUND:
+        skip += ["FernMeshes", "GrassMeshes"]
+    return skip
 
 
 def default_studio_state(slug: str = "sunken_forest_relic") -> dict[str, Any]:
@@ -576,17 +592,24 @@ class StudioSession:
             if tex:
                 layers[layer] = {"textures": tex, "tiling": float(tiling)}
 
+        recipe = self.read_recipe(slug)
+        skipped = slots_to_skip((recipe or {}).get("spec"))
+        for slot in skipped:
+            classified.pop(slot, None)
         plan = fab_wirer.build_fab_wire_plan(
             slug,
             layers=layers,
             slots=classified,
+            tree_proxy="TreeMeshes" not in skipped,
             density_scale=float(merged["density_scale"]),
             disable_foliage_nanite=True,
         )
         res = fab_wirer.apply_fab_scene(unreal, plan, landscape_slug=slug, lighting=False)
 
         self._rebind_scatter(slug)
-        return {"slug": slug, "slot_counts": {k: len(v) for k, v in classified.items()}, "result": res}
+        distant = self._plant_hills(slug)
+        return {"slug": slug, "slot_counts": {k: len(v) for k, v in classified.items()}, "result": res,
+                "skipped": skipped, "distant_trees": distant}
 
     def rescatter(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
         """Rebuild the scatter at a new density with exactly the meshes it already uses."""
@@ -604,7 +627,38 @@ class StudioSession:
         res = wirer.wire_scatter(unreal, scatter, mat_mod, {}, [], slug, float(merged["density_scale"]),
                                  slots_override=slots)
         self._rebind_scatter(slug)
-        return {"slug": slug, "slot_counts": {k: len(v["entries"]) for k, v in slots.items()}, "result": res}
+        distant = self._plant_hills(slug)
+        return {"slug": slug, "slot_counts": {k: len(v["entries"]) for k, v in slots.items()}, "result": res,
+                "distant_trees": distant}
+
+    @staticmethod
+    def _hills_file(slug: str) -> Path:
+        import unreal
+
+        saved = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir()))
+        return saved / "AIBiome" / "surroundings" / f"{slug}.bin"
+
+    def _keep_hills(self, pack_dir: str, slug: str) -> None:
+        """Keep the tree spots for later scatters; the next biome of the same name overwrites the pack."""
+        source, target = Path(pack_dir) / "surroundings.bin", self._hills_file(slug)
+        if source.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+
+    def _plant_hills(self, slug: str) -> int:
+        """Match the hills to the tile's current ground and plant them with the biome's own trees."""
+        import unreal
+
+        path = self._hills_file(slug)
+        hills_mi = f"{CONTENT_ROOT}/{slug}/MI_{slug}_Surroundings"
+        if not path.is_file() or not unreal.EditorAssetLibrary.does_asset_exist(hills_mi):
+            return 0
+        hills = _load_sibling("ue5_surroundings.py", "aibiome_surroundings_studio")
+        scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
+        hills.match_ground(unreal, unreal.load_asset(hills_mi), self._biome_materials(slug)[0])
+        trees = scatter.read_scatter_slots(unreal, slug).get("TreeMeshes") or {}
+        paths = [] if trees.get("proxy") else [mesh for mesh, _weight in trees.get("entries", [])]
+        return hills.plant_trees(unreal, slug, hills.read_pack(path)["trees"], paths)
 
     def _rebind_scatter(self, slug: str) -> None:
         """Force the PCG component to re-read its graph so edited spawner entries take effect."""
@@ -737,6 +791,12 @@ class StudioSession:
             replaced = self.level_biomes()
         report = importer.run(pack_dir, slug=slug, clear_slugs=replaced)
         self.slug = slug
+        self._keep_hills(pack_dir, slug)
+        ground = unreal.load_asset(f"{CONTENT_ROOT}/{slug}/MI_{slug}_Landscape")
+        unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(
+            ground, "TextureTintStrength", NEW_BIOME_TINT)
+        unreal.MaterialEditingLibrary.update_material_instance(ground)
+        self._plant_hills(slug)
         self._write_recipe(slug, {"spec": layout["biome_spec"], "resolution": resolution, "tier": tier, "history": []})
         if new_level:
             unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).save_current_level()
@@ -775,6 +835,7 @@ class StudioSession:
         density = scatter.read_density(unreal, slug)
         report = importer.run(pack_dir, slug=slug, lighting=relight, pilot=False)
         self.slug = slug
+        self._keep_hills(pack_dir, slug)
         self._write_recipe(slug, {**recipe, "spec": new_spec})
         if density:
             self.rescatter({"slug": slug, "density_scale": density})
