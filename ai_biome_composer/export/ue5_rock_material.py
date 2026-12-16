@@ -169,8 +169,10 @@ def ground_rocks(unreal: Any, mat_mod: Any, slug: str, heights: Any, tall_cm: di
     work_dir.mkdir(parents=True, exist_ok=True)
     source = work_dir / f"{slug}_ground_height{suffix}.png"
     source.write_bytes(png)
-    height_tex = mat_mod._import_texture(unreal, source, folder, f"T_{slug}_GroundHeight{suffix}", srgb=False,
-                                         compression="TC_GRAYSCALE", clamp=True)
+    # Pebbles lie on the same ground as the boulders, so they share its height image.
+    shared = "" if suffix == "_Pebble" else suffix
+    height_tex = mat_mod.import_if_changed(unreal, source, folder, f"T_{slug}_GroundHeight{shared}", srgb=False,
+                                           compression="TC_GRAYSCALE", clamp=True)
     master = ensure_material(unreal, mat_mod, height_tex)
     out = {}
     for path, maps in textures.items():

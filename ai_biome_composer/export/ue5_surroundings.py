@@ -470,7 +470,7 @@ def near_spots(placement: Any, heights: Any, tile: float, slots: dict[str, dict[
             if 1.0 / math.sqrt(1.0 + ((east - z) / 60.0) ** 2 + ((north - z) / 60.0) ** 2) < lowest:
                 continue
             out.setdefault((slot, meshes[int(rng.random() * len(meshes))]), []).append(
-                (x, y, z + rng.uniform(*rule["sink"]), rng.uniform(0.0, 360.0), rng.uniform(*rule["scale"])))
+                (x, y, z + rng.uniform(*rule["sink"]), rng.uniform(0.0, 360.0), rng.uniform(*(info.get("scale") or rule["scale"]))))
     return out
 
 

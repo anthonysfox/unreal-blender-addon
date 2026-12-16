@@ -951,7 +951,8 @@ class StudioUI:
         except Exception:
             self._set_generating(False)
             raise
-        self._later(lambda: self._plant_new(f"{result['name']} is ready {where}.", result["slug"], new_level))
+        self._after_preparing(lambda: self._plant_new(f"{result['name']} is ready {where}.", result["slug"], new_level),
+                              lambda: self._set_generating(False))
 
     def _plant_new(self, message: str, slug: str, new_level: bool) -> None:
         """Dress a fresh landscape with the project's trees, plants and rocks, then save a level made for it."""
@@ -1154,7 +1155,7 @@ class StudioUI:
         if new_ground:
             self.session.use_new_ground(slug)
             self._scan(slug)
-        self._scatter(self.session.auto_discover_and_scatter)
+        self._after_preparing(lambda: self._scatter(self.session.auto_discover_and_scatter))
 
     def _install(self, listing: dict[str, Any], file_id: str = "") -> None:
         title = listing.get("title") or "this listing"
@@ -1418,7 +1419,24 @@ class StudioUI:
         self.say(f"Rendering into {folder}. A preview window opens; leave it open until it closes by itself.")
 
     def on_discover(self) -> None:
-        self._start_scatter("Scattering every matching project asset.", self.session.auto_discover_and_scatter)
+        if self.scan is None:
+            self.say("Scan the level first. Scattering needs an AI Biome landscape.")
+            return
+        self.say("Preparing plant materials. The first time takes a few minutes while Unreal compiles them.")
+        self._after_preparing(lambda: self._start_scatter("Scattering every matching project asset.",
+                                                          self.session.auto_discover_and_scatter))
+
+    def _after_preparing(self, action: Callable[[], Any], on_error: Callable[[], Any] | None = None) -> None:
+        """Let the plant materials be made over many frames first, then run ``action``."""
+        def _ready(error: str) -> None:
+            if error:
+                if on_error:
+                    on_error()
+                self.say(f"Could not prepare the plants: {error}")
+            else:
+                self._later(action)
+
+        self.session.prepare_scatter(self._guard(_ready))
 
     def on_rescatter(self) -> None:
         self._start_scatter("Re-scattering the current meshes.", self.session.rescatter)

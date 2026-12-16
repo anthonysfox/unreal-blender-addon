@@ -29,7 +29,7 @@ LAYER_WORDS = {
 }
 # Small things on top of trees, rocks and grass. Left out without a word where a project has none.
 EXTRA_SLOTS = ("ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes", "LitterMeshes", "PebbleMeshes", "LeafMeshes", "PlantMeshes")
-ANYWHERE_SLOTS = ("DeadwoodMeshes",)
+ANYWHERE_SLOTS = ("DeadwoodMeshes", "ScrubMeshes")
 SCENES: dict[str, dict[str, float]] = {  # how much of each a kind of land has; 0 leaves it out
     "temperate": {"ScrubMeshes": 0.0, "PebbleMeshes": 0.5, "LeafMeshes": 0.4},
     "desert": {"ShrubMeshes": 0.0, "PlantMeshes": 0.0, "LeafMeshes": 0.0, "LitterMeshes": 0.0, "DeadwoodMeshes": 0.5,
@@ -38,6 +38,10 @@ SCENES: dict[str, dict[str, float]] = {  # how much of each a kind of land has; 
                  "ScrubMeshes": 0.25, "PebbleMeshes": 4.0},
     "snow": {"PlantMeshes": 0.0, "LeafMeshes": 0.0, "LitterMeshes": 0.0, "ScrubMeshes": 0.4, "PebbleMeshes": 0.5},
 }
+SCANNED_SLOTS = ("GrassMeshes", "FernMeshes", "PlantMeshes")  # Megascans are used alone here once there are enough
+FEW_SCANS = 3
+DRY_SCANS = ("vdilbaiia", "vczndjqja")  # straw-coloured grasses that are only called "Wild Grass"
+DEAD_BUSH_SCALE = (0.8, 1.9)
 MOST_KINDS = {"GrassMeshes": 22, "FernMeshes": 16, "PlantMeshes": 22, "ShrubMeshes": 12, "PebbleMeshes": 6, "TreeMeshes": 14}
 LAYER_ORDER = ("Ground", "Cliff", "Path", "Shoreline")
 
@@ -107,6 +111,21 @@ def spread(paths: list[str], most: int) -> list[str]:
     return paths if len(paths) <= most else [paths[i * len(paths) // most] for i in range(most)]
 
 
+def is_dry_scan(path: str) -> bool:
+    low = str(path).lower()
+    return "dry_grass" in low or any(name in low for name in DRY_SCANS)
+
+
+def by_season(paths: list[str], season: str | None, most: int) -> list[str]:
+    """Mostly green plants with a few dry ones; half and half in autumn; only dry ones where nothing is green."""
+    dry = [p for p in paths if is_dry_scan(p)]
+    green = [p for p in paths if p not in dry]
+    if season == "dry":
+        return spread(dry, most) if len(dry) >= FEW_SCANS else spread(paths, most)
+    share = most // 2 if season == "autumn" else most // 10
+    return spread(green, most - min(share, len(dry))) + spread(dry, share)
+
+
 def dress_scene(picked: dict[str, list[str]], spec: dict[str, Any] | None, width_m: dict[str, float]
                 ) -> tuple[dict[str, list[str]], dict[str, float]]:
     """Fill in the small things each kind of land has. Returns (meshes per slot, density multiplier per slot)."""
@@ -114,7 +133,14 @@ def dress_scene(picked: dict[str, list[str]], spec: dict[str, Any] | None, width
     mix = dict(SCENES[climate])
     if season_of(spec) == "autumn":
         mix.update(LeafMeshes=2.6, GrassMeshes=0.7)
-    slots["ScrubMeshes"] = list(slots.get("DeadwoodMeshes") or [])
+    for slot in SCANNED_SLOTS:  # one family of plants looks better together than a mix of packs
+        scans = [p for p in slots.get(slot) or [] if "/megascans/" in p.lower()]
+        if len(scans) >= FEW_SCANS:
+            slots[slot] = scans
+    slots["GrassMeshes"], slots["FernMeshes"] = (by_season(slots.get(s) or [], season_of(spec), MOST_KINDS[s])
+                                                 for s in ("GrassMeshes", "FernMeshes"))
+    bushes = slots.get("ScrubMeshes") or []
+    slots["ScrubMeshes"] = list(bushes) if len(bushes) >= FEW_SCANS else list(slots.get("DeadwoodMeshes") or [])
     rocks = {*(slots.get("BoulderMeshes") or []), *(slots.get("DebrisMeshes") or [])}
     slots["PebbleMeshes"] = sorted(p for p in rocks if width_m.get(p, 9.0) <= 2.5 and "pile" not in p.lower())
     for slot, most in MOST_KINDS.items():

@@ -32,7 +32,7 @@ import math
 import random
 from typing import Any
 
-SCATTER_BUILD_VERSION = "16"
+SCATTER_BUILD_VERSION = "17"
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 SLOTS_TAG = "AIBiome.ScatterSlots"   # what the graph was built from; seated rocks have no sampler to read it back from
 CONTENT_ROOT = "/Game/AIBiome"
@@ -76,7 +76,7 @@ SLOT_RULES: dict[str, dict[str, Any]] = {
                      "affect_dynamic_indirect_lighting": False,
                      "gap_layers": ((0.012, 340.0, 0.75, 1.55),),
                      "upright": False, "avoid_path": True, "avoid_water": True, "seed": 4409},
-    "FernMeshes": {"density": 1.1, "normal_z": (0.78, 1.0), "extent": 28.0, "scale": (0.70, 1.25),
+    "FernMeshes": {"density": 0.9, "normal_z": (0.78, 1.0), "extent": 28.0, "scale": (0.70, 1.25),
                    "sink": (-6.0, -2.0), "looseness": 1.1, "self_prune": True, "tilt_deg": 8.0,
                    "cull_distance": (6000, 9000), "tiers": ((0.5, 7000, 11000), (0.5, 13000, 20000)), "cast_shadow": False, "affect_distance_field": False,
                    "wpo_disable_distance": 3500, "visible_in_ray_tracing": False,
@@ -202,12 +202,13 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
         if proxy:
             rule["scale"] = TREE_PROXY_SCALE
         else:
-            lo, hi = rule["scale"]
+            lo, hi = info.get("scale") or rule["scale"]
             rule["scale"] = ((lo, lo, lo), (hi, hi, hi))
         rule["avoid_path"] = rule["avoid_path"] and bool(path_mask)
         rule["avoid_water"] = rule["avoid_water"] and water_z_cm is not None
         tiers = rule.pop("tiers", None) or ((1.0, *rule["cull_distance"]),)
-        extra = {"slot_density": share, "looks": dict(info.get("looks") or {}), "gap_seed": rule["seed"]}
+        extra = {"slot_density": share, "looks": dict(info.get("looks") or {}),
+                 "slot_scale": list(info["scale"]) if info.get("scale") else None, "gap_seed": rule["seed"]}
         for k, (part, start, end) in enumerate(tiers):
             branches.append({"slot": slot, "entries": entries, "proxy": proxy, **rule, **extra, "cull_distance": (start, end),
                              "density": round(rule["density"] * part, 6), "seed": rule["seed"] + 17 * k})
@@ -253,7 +254,7 @@ def slots_from_nodes(nodes: list[tuple[str, Any]]) -> dict[str, dict[str, Any]]:
 def slots_record(plan: dict[str, Any]) -> str:
     return json.dumps({"density": plan["density_scale"],
                        "slots": {b["slot"]: {"entries": b["entries"], "proxy": b["proxy"], "density": b["slot_density"],
-                                             "looks": b["looks"]} for b in plan["branches"]}})
+                                             "looks": b["looks"], "scale": b["slot_scale"]} for b in plan["branches"]}})
 
 
 def slots_from_record(raw: str) -> tuple[dict[str, dict[str, Any]], float] | None:
@@ -262,7 +263,8 @@ def slots_from_record(raw: str) -> tuple[dict[str, dict[str, Any]], float] | Non
         return None
     data = json.loads(str(raw))
     return ({slot: {"entries": [(str(m), int(w)) for m, w in info["entries"]], "proxy": bool(info["proxy"]),
-                    "density": float(info.get("density", 1.0)), "looks": dict(info.get("looks") or {})}
+                    "density": float(info.get("density", 1.0)), "looks": dict(info.get("looks") or {}),
+                    "scale": tuple(info["scale"]) if info.get("scale") else None}
              for slot, info in data["slots"].items()}, float(data["density"]))
 
 

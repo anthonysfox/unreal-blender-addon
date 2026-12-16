@@ -48,7 +48,9 @@ LEVEL_FOLDER = f"{CONTENT_ROOT}/Levels"
 RECIPE_TAG = "AIBiome.Recipe"
 MAX_HISTORY = 5
 WEATHERED_MATERIALS = {"M_AIBiome_Ground", "M_AIBiome_Surroundings", "M_AIBiome_GroundedRock"}
-PLANT_SLOTS = ("TreeMeshes", "ShrubMeshes", "LeafMeshes", "FernMeshes", "PlantMeshes", "GrassMeshes")
+MOST_VERTICES = {"ShrubMeshes": 100000, "PlantMeshes": 45000}  # per plant, up close; 20,000 for the rest
+PREPARE_SECONDS, PREPARE_FRAMES, PREPARE_SETTLE_FRAMES = 1.5, 4, 60
+PLANT_SLOTS = ("TreeMeshes", "ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes", "LeafMeshes", "FernMeshes", "PlantMeshes", "GrassMeshes")
 DUST_COLORS = {"desert": (0.36, 0.27, 0.17), "volcanic": (0.15, 0.14, 0.13), "snow": (0.30, 0.27, 0.23)}
 MESH_WIDTHS: dict[str, float] = {}  # metres, filled whenever the project is searched for meshes
 # The package __init__ imports bpy, so plain Python needs a stand-in package before loading the pack generator.
@@ -154,6 +156,7 @@ def _tree_species_key(pkg: str) -> str:
 def auto_classify_project_assets(
     mesh_paths: list[str],
     bounds_m: dict[str, tuple[float, float]] | None = None,
+    vertices: dict[str, int] | None = None,
 ) -> dict[str, list[str]]:
     """Classify Unreal StaticMesh paths into PCG scatter slots, preferring PivotPainter trees."""
     fab_wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_fab_wirer_ctrl")
@@ -172,6 +175,7 @@ def auto_classify_project_assets(
         "LeafMeshes": [],
         "LitterMeshes": [],
         "DeadwoodMeshes": [],
+        "ScrubMeshes": [],
     }
     raw_trees: list[str] = []
 
@@ -188,6 +192,17 @@ def auto_classify_project_assets(
             slots["DeadwoodMeshes"].append(raw)
             continue
         if lod_re.search(stem_low):
+            continue
+        # Megascans plants: the folder says what it is, the mesh only has an id.
+        scan = re.search(r"/megascans/plants/([^/]+)/", low)
+        if scan and size:
+            kind, tall = scan.group(1), float(size[0])
+            slot = ("ScrubMeshes" if "dead_shrub" in kind else "ShrubMeshes" if re.search(r"willow|shrub|elder|boxwood", kind)
+                    else "FernMeshes" if "fern" in kind or ("grass" in kind and tall > 0.75)
+                    else "GrassMeshes" if "grass" in kind else "PlantMeshes")
+            # Loose blades that came with a scan are too small to see, and some bushes have half a million vertices.
+            if tall >= 0.08 and (vertices or {}).get(raw, 0) <= MOST_VERTICES.get(slot, 20000):
+                slots[slot].append(raw)
             continue
         if "/pn_groundfoliage/" in low:
             slots["PlantMeshes"].append(raw)
@@ -624,6 +639,8 @@ class StudioSession:
         flt = unreal.ARFilter(class_names=["StaticMesh"], package_paths=["/Game"], recursive_paths=True)
         mesh_paths: list[str] = []
         bounds_m: dict[str, tuple[float, float]] = {}
+        vertices: dict[str, int] = {}
+        stats = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
         for asset_data in ar.get_assets(flt):
             pkg = str(asset_data.package_name)
             if pkg.startswith("/Game/AIBiome") or pkg.startswith("/Game/__"):
@@ -633,10 +650,12 @@ class StudioSession:
             if sm and isinstance(sm, unreal.StaticMesh):
                 b = sm.get_bounds()
                 bounds_m[pkg] = (round(b.box_extent.z * 2.0 / 100.0, 2), round(max(b.box_extent.x, b.box_extent.y) * 2.0 / 100.0, 2))
+                if "/megascans/plants/" in pkg.lower():
+                    vertices[pkg] = stats.get_number_verts(sm, 0)
 
         MESH_WIDTHS.clear()
         MESH_WIDTHS.update({path: width for path, (_height, width) in bounds_m.items()})
-        return auto_classify_project_assets(mesh_paths, bounds_m=bounds_m)
+        return auto_classify_project_assets(mesh_paths, bounds_m=bounds_m, vertices=vertices)
 
     # -- filling gaps from Fab --
 
@@ -794,24 +813,17 @@ class StudioSession:
         _, slug = wirer.find_landscape(unreal, self.slug or merged["slug"])
         self.slug = slug
 
-        classified = self._classify_project()
-
-        spec = (self.read_recipe(slug) or {}).get("spec")
-        layers, _suits = self._surface_layers(spec, merged)
-        skipped = slots_to_skip(spec)
-        for slot in skipped:
-            classified.pop(slot, None)
+        classified, amounts, unsuited, skipped, season, spec = self._choose_meshes(slug)
         assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
-        classified, unsuited = assets.pick_meshes(classified, spec)
-        classified, amounts = assets.dress_scene(classified, spec, MESH_WIDTHS)
-        season = assets.season_of(spec)
-        looks = _load_sibling("ue5_plant_looks.py", "aibiome_looks_studio")
-        made = looks.build_looks(unreal, slug, [m for s in PLANT_SLOTS for m in classified.get(s, [])], season)
+        layers, _suits = self._surface_layers(spec, merged)
+        made = self._plant_looks(slug, classified, season) or {}
         options: dict[str, dict[str, Any]] = {slot: {"density": amount} for slot, amount in amounts.items()}
         for slot in PLANT_SLOTS:
             own = {m: made[m] for m in classified.get(slot, []) if m in made}
             if own:
                 options.setdefault(slot, {})["looks"] = own
+        if any("/megascans/" in m.lower() for m in classified.get("ScrubMeshes", [])):
+            options.setdefault("ScrubMeshes", {})["scale"] = assets.DEAD_BUSH_SCALE  # whole bushes, not branches
         self._set_cover(slug, bool(classified.get("GrassMeshes")) and season != "dry", season, spec)
         plan = fab_wirer.build_fab_wire_plan(
             slug,
@@ -826,8 +838,61 @@ class StudioSession:
 
         self._rebind_scatter(slug)
         distant = self._plant_hills(slug)
+        self.weather_on_ground(self.sky_state()["sky"])  # new materials start out dry
         return {"slug": slug, "slot_counts": {k: len(v) for k, v in classified.items()}, "result": res,
                 "skipped": skipped, "unsuited": unsuited, "distant_trees": distant}
+
+    def _choose_meshes(self, slug: str) -> tuple[dict[str, list[str]], dict[str, float], list[str], list[str], str | None, Any]:
+        """(meshes per slot, amounts, slots without a match, slots left out, season, recipe) for this biome."""
+        assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
+        spec = (self.read_recipe(slug) or {}).get("spec")
+        classified, skipped = self._classify_project(), slots_to_skip(spec)
+        for slot in skipped:
+            classified.pop(slot, None)
+        classified, unsuited = assets.pick_meshes(classified, spec)
+        classified, amounts = assets.dress_scene(classified, spec, MESH_WIDTHS)
+        return classified, amounts, unsuited, skipped, assets.season_of(spec), spec
+
+    @staticmethod
+    def _plant_looks(slug: str, classified: dict[str, list[str]], season: str | None, seconds: float | None = None
+                     ) -> dict[str, list[str]] | None:
+        import unreal
+
+        looks = _load_sibling("ue5_plant_looks.py", "aibiome_looks_studio")
+        return looks.build_looks(unreal, slug, [m for s in PLANT_SLOTS for m in classified.get(s, [])], season,
+                                 _load_sibling("ue5_landscape_material.py", "aibiome_landscape_material_studio"),
+                                 None if seconds is None else time.monotonic() + seconds)
+
+    def prepare_scatter(self, on_ready: Callable[[str], None]) -> None:
+        """Make the plant materials a few at a time, letting Unreal draw in between, then call ``on_ready(error)``."""
+        import unreal
+
+        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+        state: dict[str, Any] = {"chosen": None, "wait": 0, "done": False}
+        handle: list[Any] = []
+
+        def _finish(error: str) -> None:
+            unreal.unregister_slate_post_tick_callback(handle[0])
+            on_ready(error)
+
+        def _tick(_delta: float) -> None:
+            state["wait"] -= 1
+            if state["wait"] > 0:
+                return
+            if state["done"]:
+                _finish("")
+                return
+            try:
+                if state["chosen"] is None:
+                    _, slug = wirer.find_landscape(unreal, self.slug)
+                    picked = self._choose_meshes(slug)
+                    state["chosen"] = (slug, picked[0], picked[4])
+                state["done"] = self._plant_looks(*state["chosen"], seconds=PREPARE_SECONDS) is not None
+                state["wait"] = PREPARE_SETTLE_FRAMES if state["done"] else PREPARE_FRAMES
+            except Exception as exc:
+                _finish(str(exc) or type(exc).__name__)
+
+        handle.append(unreal.register_slate_post_tick_callback(_tick))
 
     def _set_cover(self, slug: str, planted: bool, season: str | None, spec: dict[str, Any] | None) -> None:
         """Tint the biome's ground like its plants, so nothing changes where they stop being drawn."""
@@ -1227,13 +1292,18 @@ class StudioSession:
         mel, eal, changed = unreal.MaterialEditingLibrary, unreal.EditorAssetLibrary, 0
         wanted = self._sky().ground_weather(sky)
         for slug in self.level_biomes():
-            for path in eal.list_assets(f"{CONTENT_ROOT}/{slug}", recursive=False):
+            looks = f"{CONTENT_ROOT}/{slug}/Looks"
+            plants = list(eal.list_assets(looks, recursive=False)) if eal.does_directory_exist(looks) else []
+            for path in [*eal.list_assets(f"{CONTENT_ROOT}/{slug}", recursive=False), *plants]:
                 if "/MI_" not in path:
                     continue
                 mi = eal.load_asset(path)
                 base = mi.get_base_material() if isinstance(mi, unreal.MaterialInstanceConstant) else None
-                if base is None or base.get_name() not in WEATHERED_MATERIALS:
+                if base is None:
                     continue
+                by_hand = path in plants and str(eal.get_metadata_tag(base, "AIBiomePlantWeatherByHand")) == "1"
+                if base.get_name() not in WEATHERED_MATERIALS and not by_hand:
+                    continue  # other plants read the weather from Ultra Dynamic Sky themselves
                 if all(abs(mel.get_material_instance_scalar_parameter_value(mi, k) - v) < 1e-3 for k, v in wanted.items()):
                     continue
                 for key, value in wanted.items():

@@ -3101,7 +3101,7 @@ class TestUE5CatalogWirer(unittest.TestCase):
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", *["GrassMeshes"] * 3])   # empty slots dropped
         tree, grass, *farther = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "16")
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "17")
         self.assertEqual((tree["proxy"], tree["scale"], tree["upright"]), (True, sc.TREE_PROXY_SCALE, True))
         self.assertEqual(grass["scale"], ((1.05, 1.05, 1.05), (1.55, 1.55, 1.55)))
         self.assertFalse(grass["self_prune"])
@@ -3659,6 +3659,29 @@ class TestUE5StudioController(unittest.TestCase):
         self.assertEqual([assets.season_of(s) for s in (forest, desert, None, {"mood_summary": "a tall waterfall"})],
                          ["autumn", "dry", None, None])
 
+    def test_megascans_plants_are_preferred_and_sorted_by_season(self):
+        assets = _load_module("aibiome_test_ue5_biome_assets", PKG_DIR / "export" / "ue5_biome_assets.py")
+        root = "/Game/Fab/Megascans/Plants/"
+        sizes = {"Wild_Grass_sjliZ/a": (0.5, 0.6), "Wild_Grass_sjliZ/b": (1.5, 1.2), "Wild_Grass_vdilbaiia/c": (0.6, 0.9),
+                 "Dry_Grass_x/d": (0.6, 0.3), "Dry_Grass_x/blade": (0.04, 0.4), "Dry_Grass_x/e": (0.5, 0.3),
+                 "Tundra_Grass_w/f": (0.3, 0.4), "Tundra_Grass_w/g": (0.3, 0.4), "Lady_Fern_w/h": (0.8, 1.5),
+                 "Dead_Shrubs_v/i": (0.5, 0.9), "Downy_Willow_w/j": (1.5, 1.9), "Downy_Willow_w/huge": (1.8, 3.2),
+                 "Wood_Sorrel_w/k": (0.1, 0.4)}
+        bounds = {root + k: v for k, v in sizes.items()}
+        bounds["/Game/PN_GrassLibrary/Meshes/grassMesh/lowGrass_01_02_SM"] = (0.2, 0.6)
+        slots = ue5_studio.auto_classify_project_assets(list(bounds), bounds, {root + "Downy_Willow_w/huge": 600000})
+        short = {slot: [p.rsplit("/", 1)[-1] for p in paths] for slot, paths in slots.items()}
+        self.assertEqual((short["ScrubMeshes"], short["ShrubMeshes"], short["PlantMeshes"]), (["i"], ["j"], ["k"]))
+        self.assertEqual(sorted(short["FernMeshes"]), ["b", "h"])                       # waist-high grass is understory
+        self.assertNotIn("blade", short["GrassMeshes"])
+        for season, dry in ((None, 2), ("autumn", 3), ("dry", 3)):
+            spec = {"groundcover_style": "ARID_SCRUB_PEBBLES" if season == "dry" else "MEADOW_GRASS",
+                    "biome_name": "Autumn" if season == "autumn" else "x"}
+            grass = assets.dress_scene(slots, spec, {})[0]["GrassMeshes"]
+            self.assertFalse([p for p in grass if "/PN_" in p])                         # scans are not mixed with another pack
+            self.assertEqual(sum(assets.is_dry_scan(p) for p in grass), dry, season)
+            self.assertEqual(any(not assets.is_dry_scan(p) for p in grass), season != "dry")
+
     def test_plant_looks(self):
         looks = _load_module("aibiome_test_ue5_plant_looks", PKG_DIR / "export" / "ue5_plant_looks.py")
         self.assertIsNone(looks.edits("MI_Beech_TwoSided", "MA_Foliage", None, 0))
@@ -3797,6 +3820,10 @@ class _FakeSession:
     def save_level(self):
         self.calls.append(("save",))
         return True
+
+    def prepare_scatter(self, on_ready):
+        self.calls.append(("prepare",))
+        on_ready(getattr(self, "prepare_error", ""))
 
     def import_revision(self, pack, slug, recipe):
         self.calls.append(("import_revision", pack, slug, recipe))
@@ -4045,6 +4072,7 @@ class TestUE5StudioUI(unittest.TestCase):
         self.assertEqual((kind, state["sun_pitch"], state["cliff_tiling"]), ("apply", -12.0, 0.0099))
         env.widgets["btn_discover"].on_clicked.broadcast()
         env.pump()
+        env.pump()
         self.assertEqual(env.ui.session.calls[-2][0], "scatter")
         self.assertAlmostEqual(env.ui.session.calls[-2][1]["density_scale"], 1.7)
         env.widgets["btn_scatter"].on_clicked.broadcast()
@@ -4064,6 +4092,7 @@ class TestUE5StudioUI(unittest.TestCase):
         self.assertNotIn("install", [c[0] for c in env.ui.session.calls])
         self.assertTrue(env.ui.adding)
         env.ui.session.finish_adding(["Bright Desert Sand"], [])
+        env.pump()
         env.pump()
         kinds = [c[0] for c in env.ui.session.calls]
         self.assertFalse(env.ui.adding)
@@ -4172,7 +4201,7 @@ class TestUE5StudioUI(unittest.TestCase):
         kind, pack, options = next(c for c in calls if c[0] == "import_new")
         self.assertEqual((kind, pack, options["new_level"]), ("import_new", "C:/pack", True))
         after = [c[0] for c in calls[[c[0] for c in calls].index("import_new") + 1:]]
-        self.assertEqual(after, ["scatter", "watch", "save"])      # planted by itself, saved once everything is placed
+        self.assertEqual(after, ["prepare", "scatter", "watch", "save"])      # planted by itself, saved once everything is placed
         self.assertIn("placed", env.widgets["txt_status"].text)
         self.assertTrue(env.widgets["btn_generate"].enabled)
 
@@ -4255,6 +4284,14 @@ class TestUE5StudioUI(unittest.TestCase):
         env.ui.generating = False
         fresh["btn_generate"].on_clicked.broadcast()
         self.assertEqual(ue5_studio_ui._runtime().api_key, "")
+
+    def test_a_failed_preparation_is_reported_and_unlocks_the_buttons(self):
+        env = self._open()
+        env.ui.session.prepare_error = "no landscape"
+        env.widgets["btn_discover"].on_clicked.broadcast()
+        env.pump()
+        self.assertIn("no landscape", env.widgets["txt_status"].text)
+        self.assertNotIn("scatter", [c[0] for c in env.ui.session.calls])
 
     def test_unmoved_sliders_do_not_overwrite_the_level(self):
         synced = {"sun_pitch": -25.0, "fog_density": 0.008}

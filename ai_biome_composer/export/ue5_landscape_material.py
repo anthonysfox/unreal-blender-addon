@@ -37,6 +37,8 @@ Everything above the "Unreal side" banner is plain Python (unit-tested without U
 from __future__ import annotations
 
 import colorsys
+import hashlib
+import json
 import struct
 import zlib
 from pathlib import Path
@@ -349,6 +351,31 @@ def _configure_texture(unreal: Any, tex: Any, *, srgb: bool, compression: str, c
             tex.set_editor_property(key, value)
             changed = True
     return changed
+
+
+CONTENT_TAG = "AIBiome.Content"
+
+
+def signature(value: Any) -> str:
+    """A short fingerprint of file bytes or plain settings, to skip work that would change nothing."""
+    data = value if isinstance(value, bytes) else json.dumps(value, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()[:24]
+
+
+def import_if_changed(unreal: Any, source: Path, folder: str, name: str, **settings: Any) -> Any:
+    """Like ``_import_texture``, but leaves a texture alone that already holds this file.
+
+    Replacing one that the open level is drawing, in the middle of other work, has crashed the graphics driver.
+    """
+    eal, stamp = unreal.EditorAssetLibrary, signature(Path(source).read_bytes())
+    if eal.does_asset_exist(f"{folder}/{name}"):
+        tex = eal.load_asset(f"{folder}/{name}")
+        if eal.get_metadata_tag(tex, CONTENT_TAG) == stamp:
+            return tex
+    tex = _import_texture(unreal, source, folder, name, **settings)
+    eal.set_metadata_tag(tex, CONTENT_TAG, stamp)
+    eal.save_loaded_asset(tex, False)
+    return tex
 
 
 def _import_texture(unreal: Any, source: Path, folder: str, name: str, **settings: Any) -> Any:
