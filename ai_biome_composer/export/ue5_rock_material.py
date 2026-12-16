@@ -157,7 +157,8 @@ def rock_textures(unreal: Any, mesh: Any) -> dict[str, Any] | None:
 
 
 def ground_rocks(unreal: Any, mat_mod: Any, slug: str, heights: Any, tall_cm: dict[str, float], landscape_mi: Any,
-                 work_dir: Path, *, dust: float, match: float) -> dict[str, str]:
+                 work_dir: Path, *, dust: float, match: float,
+                 suffix: str = "") -> dict[str, str]:
     """A blended material per rock mesh: {mesh path: material path}. Rocks it cannot rebuild keep their own."""
     eal, mel = unreal.EditorAssetLibrary, unreal.MaterialEditingLibrary
     textures = {path: rock_textures(unreal, eal.load_asset(path)) for path in tall_cm}
@@ -166,16 +167,16 @@ def ground_rocks(unreal: Any, mat_mod: Any, slug: str, heights: Any, tall_cm: di
     folder = f"{CONTENT_ROOT}/{slug}"
     png, low, span = height_png(heights.z, heights.nx, heights.ny)
     work_dir.mkdir(parents=True, exist_ok=True)
-    source = work_dir / f"{slug}_ground_height.png"
+    source = work_dir / f"{slug}_ground_height{suffix}.png"
     source.write_bytes(png)
-    height_tex = mat_mod._import_texture(unreal, source, folder, f"T_{slug}_GroundHeight", srgb=False,
+    height_tex = mat_mod._import_texture(unreal, source, folder, f"T_{slug}_GroundHeight{suffix}", srgb=False,
                                          compression="TC_GRAYSCALE", clamp=True)
     master = ensure_material(unreal, mat_mod, height_tex)
     out = {}
     for path, maps in textures.items():
         if not maps:
             continue
-        name = f"MI_{slug}_{path.rsplit('/', 1)[-1]}"
+        name = f"MI_{slug}_{path.rsplit('/', 1)[-1]}{suffix}"
         mi = eal.load_asset(f"{folder}/{name}") if eal.does_asset_exist(f"{folder}/{name}") else \
             unreal.AssetToolsHelpers.get_asset_tools().create_asset(
                 name, folder, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())

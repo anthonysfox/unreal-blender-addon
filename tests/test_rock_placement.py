@@ -100,6 +100,14 @@ class TestRockPlacement(unittest.TestCase):
         self.assertEqual([m for m, _ in out["DebrisMeshes"]["entries"]], ["/G/Twig", "/G/Rock_Tiny"])
         self.assertEqual(cw.rock_piles_to_boulders(out, size), out)
 
+    def test_rocks_past_the_tile_stay_outside_it_and_on_the_ground(self):
+        hills = load("ue5_surroundings")
+        land, shape = terrain(lambda x, y: 150 * math.sin(x / 900) + 0.02 * y, 401, 450.0), rp.describe_shape(*dome())
+        spots = hills.rock_spots(rp, land, 7500.0, {"m": shape}, {"BoulderMeshes": [("m", 1)]}, None, 5, False)["m"]
+        self.assertGreater(len(spots), 300)
+        self.assertFalse([p for p in spots if abs(p["at"][0]) < 7500 and abs(p["at"][1]) < 7500])
+        self.assertLess(self.worst(land, shape, spots), 0.0)
+
     def test_graph_record_round_trips(self):
         slots = {"BoulderMeshes": {"entries": [("/G/Rock", 5)], "proxy": False}}
         plan = sc.scatter_plan("x", slots, water_z_cm=None, path_mask=None, projection=None, z_range_cm=(0, 1), density_scale=0.5)

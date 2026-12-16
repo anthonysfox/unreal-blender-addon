@@ -870,9 +870,36 @@ class StudioSession:
             assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
             own = assets.biome_climate(spec) != "temperate" and self._surface_layers(spec, default_studio_state(slug))[1]
             hills.set_far_colors(unreal, unreal.load_asset(hills_mi), spec, hills.read_pack(path), bright=own)
-        trees = scatter.read_scatter_slots(unreal, slug).get("TreeMeshes") or {}
+        slots = scatter.read_scatter_slots(unreal, slug)
+        trees = slots.get("TreeMeshes") or {}
         paths = [] if trees.get("proxy") else [mesh for mesh, _weight in trees.get("entries", [])]
-        return hills.plant_trees(unreal, slug, hills.read_pack(path)["trees"], paths)
+        pack = hills.read_pack(path)
+        planted = hills.plant_trees(unreal, slug, pack["trees"], paths)
+        self._plant_far_rocks(slug, hills, pack, slots, bool(planted))
+        return planted
+
+    def _plant_far_rocks(self, slug: str, hills: Any, pack: dict[str, Any], slots: dict[str, Any], wooded: bool) -> int:
+        """Carry the biome's boulders and cliffs on past the edge of the tile."""
+        import unreal
+
+        placement = _load_sibling("ue5_rock_placement.py", "aibiome_placement_studio")
+        heights = hills.near_heights(placement, pack)
+        rocks = {s: slots[s]["entries"] for s in ("BoulderMeshes", "CliffMeshes") if s in slots and not slots[s].get("proxy")}
+        if heights is None or not rocks:
+            return 0
+        meshes = {m: unreal.load_asset(m) for entries in rocks.values() for m, _weight in entries}
+        shapes = {m: placement.read_shape(unreal, a) for m, a in meshes.items() if isinstance(a, unreal.StaticMesh)}
+        level = [a for a in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
+                 if isinstance(a, unreal.StaticMeshActor) and a.get_actor_label() == f"AI_Biome_{slug}_Water"]
+        spots = hills.rock_spots(placement, heights, hills.tile_half_cm(pack), shapes, rocks,
+                                 level[0].get_actor_location().z if level else None, sum(map(ord, slug)), wooded)
+        rock_mat = _load_sibling("ue5_rock_material.py", "aibiome_rock_material_studio")
+        mat_mod = _load_sibling("ue5_landscape_material.py", "aibiome_landscape_material_studio")
+        materials = rock_mat.ground_rocks(
+            unreal, mat_mod, slug, heights, {m: s["tall"] for m, s in shapes.items()}, self._biome_materials(slug)[0],
+            self._hills_file(slug).parents[1] / "work", dust=0.08 if wooded else 0.3, match=0.2 if wooded else 0.6,
+            suffix="_Far")
+        return hills.plant_rocks(unreal, slug, spots, materials)
 
     def _rebind_scatter(self, slug: str) -> None:
         """Force the PCG component to re-read its graph so edited spawner entries take effect."""

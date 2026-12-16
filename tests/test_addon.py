@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import ast
 import gc
 import importlib.util
@@ -4251,7 +4252,9 @@ class TestLakeRegressions(unittest.TestCase):
 class TestWaterAndSurroundings(unittest.TestCase):
     hills = _load_module("aibiome_test_hills", PKG_DIR / "export" / "ue5_surroundings.py")
 
-    def _build(self, preset):
+    @classmethod
+    @functools.lru_cache(maxsize=None)  # several seconds per preset; the tests only read the result
+    def _build(cls, preset):
         from ai_biome_composer.core import surroundings
         from ai_biome_composer.core.schema import get_builtin_preset
         from ai_biome_composer.core.terrain_heightfield import generate_biome_heightfield
@@ -4288,6 +4291,40 @@ class TestWaterAndSurroundings(unittest.TestCase):
         self.assertEqual(len(pack["trees"]), len(trees))
         self.assertGreater(len(trees), 1000)
         self.assertTrue(all(t[2] > field["water_level_z"] * 100 for t in pack["trees"]))
+
+    def test_near_heights_match_the_mesh(self):
+        import numpy as np
+
+        mod, spec, field, data = self._build("VOLCANIC_CALDERA")
+        pos, half = data["positions"], spec.terrain.size / 2
+        out = np.maximum(np.abs(pos[..., 0]), np.abs(pos[..., 1])) - half
+        near = pos[(out > 0.5) & (out < 500.0)]
+        error = np.abs(mod._sample(data["near"], mod.FINE_HALF_M, near[:, :2]) - near[:, 2])
+        self.assertLess(np.percentile(error, 99), 0.4)
+
+    def test_rivers_run_downhill_and_gather(self):
+        import numpy as np
+        from ai_biome_composer.core import surroundings as mod
+
+        x, y = mod._grid(500.0, 65)
+        border = np.maximum(np.abs(x), np.abs(y)) > 480.0
+        z, area = mod.carve(np.random.default_rng(1).random(x.shape), 15.6, np.ones_like(x), 40, strength=0.1, seed=3, fixed=border)
+        self.assertTrue(np.isfinite(z).all())
+        self.assertGreater(z[~border].mean(), 5.0)
+        # Every cell's water ends in exactly one outlet.
+        to, _ = mod._drain(z, 15.6, np.ones((8, *z.shape)))
+        self.assertGreater(area.max(), 60 * 15.6 ** 2)
+        self.assertTrue((area[border] >= 15.6 ** 2 - 1e-6).all())
+        self.assertGreater((to != np.arange(z.size))[~border.ravel()].mean(), 0.9)
+
+    def test_packs_from_before_the_wide_land_still_load(self):
+        import struct
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "old.bin"
+            path.write_bytes(struct.pack("<iii", 2, 3, 1) + struct.pack("<36f", *range(36)) + struct.pack("<6f", *range(6)))
+            pack = self.hills.read_pack(path)
+        self.assertEqual((pack["rings"], pack["near"], pack["masks"], len(pack["trees"])), (2, None, b"", 1))
 
     def test_only_wooded_recipes_get_trees_and_green_plants(self):
         from ai_biome_composer.core.schema import get_builtin_preset

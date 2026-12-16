@@ -10,26 +10,41 @@ from typing import Any
 
 CONTENT_ROOT = "/Game/AIBiome"
 MATERIAL_NAME = "M_AIBiome_Surroundings"
-GRAPH_VERSION = "1"
+GRAPH_VERSION = "3"
 VERSION_TAG = "AIBiomeSurroundingsGraph"
 TREE_KINDS = 5
 TREE_MIN_HEIGHT_CM = 900.0
 LABEL_END = "_Surroundings"
+PACK_MAGIC = b"AIH2"
 
 
 def read_pack(path: Path) -> dict[str, Any]:
-    """Rings and tree spots from the pack file; see core/surroundings.py for the layout."""
+    """Rings, masks, near heights and tree spots from the pack file; see core/surroundings.py for the layout."""
     raw = Path(path).read_bytes()
-    rings, segments, trees = struct.unpack_from("<iii", raw)
-    count = rings * segments * 3
-    if rings < 2 or segments < 3 or trees < 0 or len(raw) != 12 + count * 8 + trees * 24:
+
+    def floats(start: int, count: int) -> array:
+        values = array("f")
+        values.frombytes(raw[start:start + count * 4])
+        if sys.byteorder == "big":
+            values.byteswap()
+        return values
+
+    modern = raw[:4] == PACK_MAGIC  # older packs have no magic, masks or near heights
+    grid, half, at = 0, 0.0, 12
+    if modern:
+        rings, segments, trees, grid = struct.unpack_from("<iiii", raw, 4)
+        half, at = struct.unpack_from("<f", raw, 20)[0], 24
+    else:
+        rings, segments, trees = struct.unpack_from("<iii", raw)
+    count = rings * segments
+    masks = count * 4 if modern else 0
+    if rings < 2 or segments < 3 or trees < 0 or len(raw) != at + count * 24 + masks + grid * grid * 4 + trees * 24:
         raise ValueError(f"{Path(path).name} is damaged. Re-export the pack.")
-    values = array("f")
-    values.frombytes(raw[12:])
-    if sys.byteorder == "big":
-        values.byteswap()
-    spots = values[count * 2:]
-    return {"rings": rings, "segments": segments, "positions": values[:count], "normals": values[count:count * 2],
+    near_at = at + count * 24 + masks
+    spots = floats(near_at + grid * grid * 4, trees * 6)
+    return {"rings": rings, "segments": segments, "positions": floats(at, count * 3),
+            "normals": floats(at + count * 12, count * 3), "masks": raw[at + count * 24:near_at],
+            "near": {"size": grid, "half": half, "z": floats(near_at, grid * grid)} if grid else None,
             "trees": [tuple(spots[i:i + 6]) for i in range(0, len(spots), 6)]}
 
 
@@ -53,6 +68,11 @@ def build_mesh(unreal: Any, pack: dict[str, Any], slug: str, material: Any) -> A
     buffers.set_editor_property("normals", [vec(*nrm[i:i + 3]) for i in range(0, len(nrm), 3)])
     buffers.set_editor_property("uv0", [unreal.Vector2D(pos[i] / 1000.0, pos[i + 1] / 1000.0)
                                         for i in range(0, len(pos), 3)])
+    masks = pack["masks"] or bytes((0, 128, 0, 0)) * (rings * segments)
+    level = [v / 255.0 for v in range(256)]
+    buffers.set_editor_property("vertex_colors", [
+        unreal.LinearColor(level[masks[i]], level[masks[i + 1]], level[masks[i + 2]], level[masks[i + 3]])
+        for i in range(0, len(masks), 4)])
     buffers.set_editor_property("triangles", [unreal.IntVector(*t) for t in ring_triangles(rings, segments)])
     dynamic = unreal.DynamicMesh()
     unreal.GeometryScript_MeshEdits.append_buffers_to_mesh(dynamic, buffers)
@@ -70,12 +90,17 @@ def build_mesh(unreal: Any, pack: dict[str, Any], slug: str, material: Any) -> A
         options = unreal.GeometryScriptCreateNewStaticMeshAssetOptions()
         options.set_editor_property("enable_recompute_normals", False)
         options.set_editor_property("enable_recompute_tangents", True)
-        options.set_editor_property("enable_nanite", False)
+        options.set_editor_property("enable_nanite", True)
         options.set_editor_property("enable_collision", False)
         mesh = unreal.GeometryScript_NewAssetUtils.create_new_static_mesh_asset_from_mesh(dynamic, asset, options)
         mesh = mesh[0] if isinstance(mesh, tuple) else mesh
     if mesh is None:
         raise RuntimeError("Unreal could not build the surroundings mesh.")
+    stats = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+    nanite = stats.get_nanite_settings(mesh)
+    if not nanite.get_editor_property("enabled"):  # meshes made before the land had this much detail
+        nanite.set_editor_property("enabled", True)
+        stats.set_nanite_settings(mesh, nanite, apply_changes=True)
     mesh.set_material(0, material)
     eal.save_loaded_asset(mesh, False)
     return mesh
@@ -110,38 +135,80 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any) -> None:
     world = g.node("MaterialExpressionWorldPosition", 0)
     xy, xyz = (world, "XY"), (world, "XYZ")
     height = g.mask((world, ""), "b", 1)
-    broad, fine = g.noise(xyz, 0.00012, 4, 1), g.noise(xyz, 0.0016, 3, 1)
-
-    tiling = g.param("Ground_Tiling")
-    uv_near, uv_far = g.mul(xy, tiling, 2), g.mul(g.mul(xy, tiling, 2), 0.11, 3)
-    near_tex, far_tex = g.texture("Ground_BaseColor", uv_near, 4), g.texture("Ground_BaseColor", uv_far, 4)
-    normal_tex = g.texture("Ground_Normal", uv_near, 4)
-    tint = g.param("Ground_Tint")
-    hue = g.div(tint, g.max(g.dot(tint, g.const3(mat_mod.LUMA, 1), 5), 0.02, 6), 7)
-    tex = g.lerp((near_tex, "RGB"), (far_tex, "RGB"), 0.4, 5)
-    ground = g.mul(tex, g.lerp(1.0, hue, g.param("TextureTintStrength"), 8), 9)
+    masks = g.node("MaterialExpressionVertexColor", 0)
+    streams, hollow, woods, bare = ((masks, c) for c in "RGBA")
+    facing = (g.node("MaterialExpressionVertexNormalWS", 0), "")
+    up = g.mask(facing, "b", 1)
+    broad, middle, fine = g.noise(xyz, 0.00004, 4, 1), g.noise(xyz, 0.0004, 4, 1), g.noise(xyz, 0.0016, 3, 1)
+    depth = (g.node("MaterialExpressionPixelDepth", 0), "")
+    off = g.sat(g.div(depth, 9000.0, 1), 2)                                   # 0 by the camera, 1 from 90 m
+    distant = g.sat(g.div(g.sub(depth, 25000.0, 1), 90000.0, 2), 3)           # 1 from about a kilometre
 
     # 0 at the tile edge, 1 well outside it.
     centre = g.mask(vector("TileCentre", (0.0, 0.0, 0.0)), "rg", 1)
     away = g.op("MaterialExpressionDistance", 2, {"A": xy, "B": centre})
     fade = g.sat(g.div(g.sub(away, scalar("TileRadius", 11000.0), 3), scalar("FadeLength", 22000.0), 4), 5)
 
-    vary = g.lerp(0.72, 1.22, fine, 2)
-    land = g.mul(g.lerp(vector("Lowland", (0.06, 0.09, 0.04)), vector("Midland", (0.12, 0.13, 0.08)), broad, 3), vary, 4)
-    peak_t = g.sat(g.div(g.sub(g.add(height, g.mul(g.sub(g.noise(xyz, 0.00045, 4, 1), 0.5, 2), 9000.0, 3), 4), scalar("PeakStart", 20000.0), 5),
-                         2600.0, 6), 7)
-    far_color = g.lerp(land, vector("Peak", (0.5, 0.5, 0.5)), peak_t, 8)
-    color = g.lerp(ground, far_color, fade, 10)
+    # The tile's ground at three sizes, so neither the texel grid nor the repeat shows from any height.
+    luma = g.const3(mat_mod.LUMA, 1)
+    uv = g.mul(xy, g.param("Ground_Tiling"), 2)
+    uv_mid, uv_far = g.mul(uv, 0.13, 3), g.mul(uv, 0.021, 3)
+    sizes = [(g.texture("Ground_BaseColor", at, 4), "RGB") for at in (uv, uv_mid, uv_far)]
+    tint = g.param("Ground_Tint")
+    hue = g.div(tint, g.max(g.dot(tint, luma, 5), 0.02, 6), 7)
+    tex = g.lerp(g.lerp(sizes[0], sizes[1], g.lerp(0.35, 0.7, off, 3), 5), sizes[2], g.mul(distant, 0.6, 4), 6)
+    ground = g.mul(tex, g.lerp(1.0, hue, g.param("TextureTintStrength"), 8), 9)
+    land = g.lerp(vector("Lowland", (0.06, 0.09, 0.04)), vector("Midland", (0.12, 0.13, 0.08)), broad, 3)
+    color = g.lerp(ground, g.mul(land, g.lerp(0.75, 1.25, fine, 2), 4), g.mul(fade, scalar("FarMix", 0.5), 6), 10)
 
-    up = g.mask((g.node("MaterialExpressionVertexNormalWS", 0), ""), "b", 1)
-    steep = g.sat(g.mul(g.sub(0.80, g.add(up, g.mul(g.sub(fine, 0.5, 2), 0.16, 3), 4), 5), 9.0, 6), 7)
-    rock = g.mul(vector("Rock", (0.2, 0.2, 0.2)), g.lerp(0.55, 1.35, g.noise(xyz, 0.0045, 4, 1), 2), 3)
-    color = g.lerp(color, rock, steep, 11)
+    # Weathering: pale ridges, dark hollows and stream beds, slow drifts of tone.
+    weather = g.mul(g.lerp(1.22, 0.70, hollow, 2), g.mul(g.lerp(1.0, 0.66, streams, 2), g.mul(
+        g.lerp(0.80, 1.18, broad, 2), g.lerp(0.88, 1.12, middle, 2), 3), 4), 5)
+    color = g.mul(color, g.lerp(1.0, weather, fade, 6), 11)
 
+    # Woodland seen from afar: dark, mottled canopy between and beyond the planted trees.
+    canopy = g.mul(vector("Woods", (0.022, 0.034, 0.014)), g.mul(g.lerp(0.45, 1.6, fine, 2), g.lerp(0.75, 1.25, middle, 2), 3), 4)
+    color = g.lerp(color, canopy, g.mul(woods, g.lerp(0.25, 0.92, g.sat(g.div(away, 80000.0, 3), 4), 5), 6), 12)
+
+    # Bare rock takes the recipe's colour and the cliff texture's detail, projected from the side.
+    # Two sizes that do not line up, swapped by patches of noise, so the repeat never shows as a grid.
+    def side(axis: str, size: float) -> Any:
+        steep_uv = g.mul(g.param("Cliff_Tiling"), size, 2)
+        at = g.op("MaterialExpressionAppendVector", 4, {"A": g.mul(g.mask((world, ""), axis, 1), steep_uv, 3),
+                                                        "B": g.mul(height, steep_uv, 3)})
+        return g.dot((g.texture("Cliff_BaseColor", at, 5), "RGB"), luma, 6)
+
+    turn = g.op("MaterialExpressionAbs", 2, {"Input": g.mask(facing, "r", 1)})
+    other = g.op("MaterialExpressionAbs", 2, {"Input": g.mask(facing, "g", 1)})
+    facing_t = g.sat(g.add(g.mul(g.sub(turn, other, 3), 4.0, 4), 0.5, 5), 6)
+    small, large = (g.lerp(side("r", size), side("g", size), facing_t, 7) for size in (0.31, 0.043))
+    grain = g.lerp(small, large, g.sat(g.add(g.mul(distant, 0.5, 4), g.mul(middle, 0.7, 4), 5), 6), 8)
+    slot = g.params["Cliff_BaseColor"]["slot"]
+    average = (g.node("MaterialExpressionTextureSampleParameter2D", 4, parameter_name="Cliff_BaseColor",
+                      texture=g.defaults[slot], mip_value_mode=unreal.TextureMipValueMode.TMVM_MIP_LEVEL, const_mip_value=11,
+                      sampler_type=getattr(unreal.MaterialSamplerType, mat_mod.SAMPLER_TYPES[slot]),
+                      sampler_source=unreal.SamplerSourceMode.SSM_WRAP_WORLD_GROUP_SETTINGS), "RGB")
+    detail = g.clamp(g.div(grain, g.max(g.dot(average, luma, 5), 0.02, 6), 8), 0.35, 1.9, 9)
+    detail = g.lerp(detail, g.lerp(0.72, 1.28, g.noise(xyz, 0.0007, 5, 1), 2), g.lerp(0.25, 0.85, distant, 4), 10)
+    beds = g.noise(g.mul(xyz, g.const3((0.02, 0.02, 1.0), 1), 2), 0.0011, 4, 3)  # level bands through the whole land
+    rock = g.mul(g.mul(vector("Rock", (0.2, 0.2, 0.2)), detail, 10),
+                 g.lerp(1.0, g.lerp(0.55, 1.5, beds, 4), scalar("Strata", 0.35), 5), 11)
+    rock = g.mul(rock, g.lerp(1.15, 0.7, hollow, 2), 12)
+    bare_t = g.sat(g.mul(g.sub(g.add(bare, g.mul(g.sub(fine, 0.5, 2), 0.5, 3), 4), 0.35, 5), 3.0, 6), 7)
+    color = g.lerp(color, rock, bare_t, 13)
+
+    # Snow or pale summits: only high up, and not on faces too steep to hold it.
+    high = g.sat(g.div(g.sub(g.add(height, g.mul(g.sub(middle, 0.5, 2), 9000.0, 3), 4), scalar("PeakStart", 20000.0), 5),
+                       4500.0, 6), 7)
+    peak = g.mul(high, g.sat(g.mul(g.sub(up, g.lerp(0.62, 0.34, hollow, 2), 3), 5.0, 4), 5), 8)
+    color = g.lerp(color, vector("Peak", (0.5, 0.5, 0.5)), peak, 14)
+
+    bumps = g.lerp((g.texture("Ground_Normal", uv, 4), "RGB"), (g.texture("Ground_Normal", uv_mid, 4), "RGB"), off, 5)
+    flat = g.max(g.mul(distant, 0.7, 4), g.max(g.mul(bare_t, 0.8, 8), peak, 9), 10)
     g.output(color, "MP_BASE_COLOR")
-    g.output(g.lerp((normal_tex, "RGB"), g.const3((0.0, 0.0, 1.0), 4), fade, 10), "MP_NORMAL")
-    g.output(g.lerp(0.92, 0.78, peak_t, 8), "MP_ROUGHNESS")
-    g.output(g.lerp(0.18, 0.3, peak_t, 8), "MP_SPECULAR")
+    g.output(g.lerp(bumps, g.const3((0.0, 0.0, 1.0), 4), flat, 11), "MP_NORMAL")
+    g.output(g.lerp(0.92, 0.7, peak, 9), "MP_ROUGHNESS")
+    g.output(g.lerp(0.2, 0.3, peak, 9), "MP_SPECULAR")
 
 
 def ensure_material(unreal: Any, mat_mod: Any, *, force: bool = False) -> Any:
@@ -179,7 +246,9 @@ def color_params(spec: dict[str, Any], top_z_cm: float, base_z_cm: float, wooded
         "Midland": color("midland_color", [0.18, 0.18, 0.12], 0.42 if wooded else 0.9 if bright else 0.5),
         "Rock": color("cliff_color", [0.2, 0.2, 0.2], 0.8),
         "Peak": color("peak_color", [0.5, 0.5, 0.5], 0.8),
-        "PeakStart": base_z_cm + (top_z_cm - base_z_cm) * ratio,
+        "PeakStart": base_z_cm + (top_z_cm - base_z_cm) * ratio * 0.72,
+        "FarMix": 0.7 if wooded else 0.45 if not bright else 0.28 if spec.get("groundcover_style") == "VOLCANIC_RUBBLE" else 0.2,
+        "Strata": 0.8 if spec.get("groundcover_style") == "ARID_SCRUB_PEBBLES" else 0.3,
     }
 
 
@@ -216,11 +285,11 @@ def match_ground(unreal: Any, mi: Any, landscape_mi: Any) -> None:
     """Copy the tile's ground texture and tint, so the two meet without a visible line."""
     mel = unreal.MaterialEditingLibrary
     if landscape_mi is not None:
-        for name in ("Ground_BaseColor", "Ground_Normal"):
+        for name in ("Ground_BaseColor", "Ground_Normal", "Cliff_BaseColor"):
             tex = mel.get_material_instance_texture_parameter_value(landscape_mi, name)
             if tex is not None:
                 mel.set_material_instance_texture_parameter_value(mi, name, tex)
-        for name in ("Ground_Tiling", "TextureTintStrength"):
+        for name in ("Ground_Tiling", "Cliff_Tiling", "TextureTintStrength"):
             mel.set_material_instance_scalar_parameter_value(
                 mi, name, mel.get_material_instance_scalar_parameter_value(landscape_mi, name))
         mel.set_material_instance_vector_parameter_value(
@@ -229,7 +298,7 @@ def match_ground(unreal: Any, mi: Any, landscape_mi: Any) -> None:
     unreal.EditorAssetLibrary.save_loaded_asset(mi, False)
 
 
-# -- trees --
+# -- trees and rocks --
 
 
 def pick_trees(candidates: list[tuple[str, float, float, int]]) -> list[str]:
@@ -281,3 +350,61 @@ def plant_trees(unreal: Any, slug: str, spots: list[tuple[float, ...]], tree_pat
         eal.save_loaded_asset(kind, False)
         unreal.InstancedFoliageActor.add_instances(world, kind, transforms)
     return len(spots)
+
+
+def near_heights(placement: Any, pack: dict[str, Any]) -> Any:
+    """The land near the tile as a HeightField, or None for packs made before it was stored."""
+    near = pack.get("near")
+    if not near:
+        return None
+    step = 2.0 * near["half"] / (near["size"] - 1)
+    return placement.HeightField((-near["half"], -near["half"]), (step, step), (near["size"], near["size"]), near["z"])
+
+
+def tile_half_cm(pack: dict[str, Any]) -> float:
+    n = pack["segments"] * 3
+    return max(abs(v) for v in pack["positions"][n:2 * n:3])
+
+
+def rock_spots(placement: Any, heights: Any, tile: float, shapes: dict[str, dict[str, Any]],
+               slots: dict[str, list[tuple[str, int]]], water_z: float | None, seed: int, wooded: bool) -> dict[str, list[Any]]:
+    """Seated rocks outside the tile: plenty beside it, then fewer and larger ones, and outcrops on steep ground."""
+    def outside(x: float, y: float) -> float | None:
+        return None if abs(x) < tile + 100.0 and abs(y) < tile + 100.0 else heights(x, y)
+
+    out: dict[str, list[Any]] = {}
+    share = 0.5 if wooded else 1.0
+    passes = (("FarBoulders", "BoulderMeshes", 0.009 * share, (0.6, 2.0), tile * 3.0, (0.72, 1.0)),
+              ("FarBoulders", "BoulderMeshes", 0.0009 * share, (1.6, 4.0), 85000.0, (0.66, 1.0)),
+              ("FarCliffs", "CliffMeshes", 0.00007, (0.9, 2.0), 85000.0, (0.0, 0.80)))
+    for k, (kind, slot, density, scale, reach, slope) in enumerate(passes):
+        entries = [e for e in slots.get(slot, []) if e[0] in shapes]
+        if not entries:
+            continue
+        rule = {"seed": seed + 31 * k, "density": density, "scale": ((scale[0],) * 3, (scale[1],) * 3), "normal_z": slope}
+        found = placement.place(outside, (-reach, -reach, reach, reach), shapes, entries, rule, kind, water_z=water_z)
+        for mesh, places in found.items():
+            out.setdefault(mesh, []).extend(places)
+    return out
+
+
+def plant_rocks(unreal: Any, slug: str, spots: dict[str, list[Any]], materials: dict[str, str]) -> int:
+    """Add seated rocks as foliage, next to the trees (``clear_trees`` removes both)."""
+    eal, total = unreal.EditorAssetLibrary, 0
+    world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    for i, (path, places) in enumerate(sorted(spots.items())):
+        if not places:
+            continue
+        name = f"FT_{slug}_Rock_{i}"
+        asset = f"{_foliage_folder(slug)}/{name}"
+        kind = eal.load_asset(asset) if eal.does_asset_exist(asset) else \
+            unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+                name, _foliage_folder(slug), unreal.FoliageType_InstancedStaticMesh, None)
+        kind.set_editor_property("mesh", eal.load_asset(path))
+        kind.set_editor_property("override_materials", [eal.load_asset(materials[path])] if materials.get(path) else [])
+        eal.save_loaded_asset(kind, False)
+        unreal.InstancedFoliageActor.add_instances(world, kind, [unreal.Transform(
+            unreal.Vector(*p["at"]), unreal.MathLibrary.make_rot_from_zx(unreal.Vector(*p["z"]), unreal.Vector(*p["x"])),
+            unreal.Vector(p["scale"], p["scale"], p["scale"])) for p in places])
+        total += len(places)
+    return total

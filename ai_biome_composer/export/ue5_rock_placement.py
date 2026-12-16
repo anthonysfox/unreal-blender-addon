@@ -29,6 +29,11 @@ RULES: dict[str, dict[str, Any]] = {
                       "gaps": (0.008, 450.0), "shrink": (1.0,), "tries": 1, "most": 1.0},
     "CliffMeshes": {"width": 2600.0, "lean": 0.2, "jitter": 3.0, "showing": 0.28, "turns": 16, "spacing": 0.42,
                     "gaps": None, "shrink": (1.0, 0.75, 0.55), "tries": 8, "most": 0.25},
+    # The land outside the tile, seen from above: larger rocks, further apart.
+    "FarBoulders": {"width": 1300.0, "lean": 0.75, "jitter": 7.0, "showing": 0.45, "turns": 2, "spacing": 0.6,
+                    "gaps": None, "shrink": (1.0,), "tries": 1, "most": 1.0, "clump": 1900.0},
+    "FarCliffs": {"width": 4500.0, "lean": 0.2, "jitter": 3.0, "showing": 0.28, "turns": 10, "spacing": 0.45,
+                  "gaps": None, "shrink": (1.0, 0.7), "tries": 6, "most": 0.35},
 }
 COMMON_WIDTH = 200.0  # boulders wider than this get rarer in proportion
 
@@ -200,19 +205,29 @@ def place(height: Height, area: tuple[float, float, float, float], shapes: dict[
     out: dict[str, list[dict[str, Any]]] = {m: [] for m, _ in usable}
     if not usable:
         return out
-    weights = [w * (min(1.0, COMMON_WIDTH / shapes[m]["width"]) if slot == "BoulderMeshes" else 1.0) for m, w in usable]
+    weights = [w * (min(1.0, COMMON_WIDTH / shapes[m]["width"]) if "Boulder" in slot else 1.0) for m, w in usable]
     gaps = []
     if cfg["gaps"]:
         density, radius = cfg["gaps"]
         gaps = [(rng.uniform(x0, x1), rng.uniform(y0, y1), radius * rng.uniform(0.8, 1.6)) for _ in range(int(square_m * density))]
     lo, hi = float(rule["scale"][0][0]), float(rule["scale"][1][0])
     spots = []
+    clump = cfg.get("clump")  # from the air, even spacing looks like polka dots: gather rocks in loose groups
+    homes = [(rng.uniform(x0, x1), rng.uniform(y0, y1), clump * rng.uniform(0.3, 1.8) ** 2)
+             for _ in range(max(1, int(square_m * float(rule["density"]) / 12)))] if clump else []
+
+    def spot() -> tuple[float, float]:
+        if not homes or rng.random() < 0.15:
+            return rng.uniform(x0, x1), rng.uniform(y0, y1)
+        hx, hy, spread = homes[min(int(rng.random() ** 1.7 * len(homes)), len(homes) - 1)]
+        return rng.gauss(hx, spread), rng.gauss(hy, spread)
+
     wanted = square_m * float(rule["density"])
     for _ in range(int(round(wanted * cfg["tries"]))):
         mesh = rng.choices([m for m, _ in usable], weights)[0]
         width = shapes[mesh]["width"]
         top = max(min(hi, cfg["width"] / width), min(lo, cfg["width"] / width))
-        spots.append((rng.uniform(x0, x1), rng.uniform(y0, y1), mesh, rng.uniform(min(lo, top), top), rng.random()))
+        spots.append((*spot(), mesh, rng.uniform(min(lo, top), top), rng.random()))
     spots.sort(key=lambda s: -shapes[s[2]]["width"] * s[3])  # large first, so small ones fit around them
     taken: list[tuple[float, float, float]] = []
     steep_lo, steep_hi = rule["normal_z"]

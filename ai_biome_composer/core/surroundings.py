@@ -1,26 +1,69 @@
-"""Distant land around a biome tile, so the view does not end in a cut edge or an endless sea.
+"""The land around a biome tile: 8 km of terrain that suits the recipe, for wide shots and flyovers.
 
-Pure NumPy. The mesh is a set of rings: the first follows the tile's own edge heights exactly, the later
-ones rise into hills that suit the landform.
+Pure NumPy. Height is worked out in world space (water-carved mountains, dune fields with mesas, or volcanic
+cones), so nothing is copied outward from the tile's square edge. The mesh is a set of rings whose spacing
+grows with distance: about half a metre at the tile, about 25 m on the horizon. Ring 1 follows the tile edge
+exactly, and the difference between tile and land fades out like a stretched sheet, fast for small bumps and
+slowly for broad ones.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
 
 from .schema import BiomeSpec
-from .terrain_heightfield import _fbm_2d, _smoothstep
+from .terrain_heightfield import _smoothstep
 
-EDGE_SEGMENTS = 126  # per side of the tile
-RINGS = 64
-REACH_M = 1900.0
-# How high the far hills get (m). Coasts and islands are meant to sit in open water.
+EDGE_SEGMENTS = 216  # per side of the tile
+RINGS = 560
+REACH_M = 4000.0
+APRON_RINGS, APRON_M = 44, 15000.0  # hazy far ranges that close the horizon
+NEAR_GRID = 1201  # heights within FINE_HALF_M, for seating rocks
+COARSE = 641  # cells across the whole map
+FINE, FINE_HALF_M = 641, 900.0  # second pass around the tile
+# How high the far land gets (m). Coasts and islands are meant to sit in open water.
 HILL_HEIGHT_M = {
-    "BASIN_POND": 420.0, "RIDGE_PEAKS": 340.0, "VALLEY_RIVER": 170.0, "CANYON_PLATEAU": 130.0,
-    "CRATER_CALDERA": 190.0, "ROLLING_PLAINS": 55.0,
+    "BASIN_POND": 620.0, "RIDGE_PEAKS": 680.0, "VALLEY_RIVER": 360.0, "CANYON_PLATEAU": 260.0,
+    "CRATER_CALDERA": 330.0, "ROLLING_PLAINS": 130.0,
 }
+PACK_MAGIC = b"AIH2"
+ARID, VOLCANIC, CARVED = "dunes", "volcanic", "mountains"
+
+
+def _gradient_noise(x: np.ndarray, y: np.ndarray, seed: int) -> np.ndarray:
+    ix, iy = np.floor(x).astype(np.int64), np.floor(y).astype(np.int64)
+    fx, fy = x - ix, y - iy
+    u, v = (t * t * t * (t * (t * 6.0 - 15.0) + 10.0) for t in (fx, fy))
+
+    def corner(dx: int, dy: int) -> np.ndarray:
+        h = ((ix + dx) * 374761393 + (iy + dy) * 668265263 + int(seed) * 1442695041) & 0xFFFFFFFF
+        h = (h ^ (h >> 13)) * 1274126177 & 0xFFFFFFFF
+        turn = ((h ^ (h >> 16)) & 1023) * (2.0 * math.pi / 1024.0)
+        return np.cos(turn) * (fx - dx) + np.sin(turn) * (fy - dy)
+
+    low = corner(0, 0) * (1 - u) + corner(1, 0) * u
+    return low * (1 - v) + (corner(0, 1) * (1 - u) + corner(1, 1) * u) * v
+
+
+def _fbm_2d(x: np.ndarray, y: np.ndarray, *, octaves: int = 5, gain: float = 0.5, seed: int = 42,
+            ridged: bool = False) -> np.ndarray:
+    """Layered noise in about 0..1. Each layer is turned, so no grid shows through from above."""
+    total, amp, norm = np.zeros_like(x, dtype=np.float64), 1.0, 0.0
+    for i in range(octaves):
+        n = _gradient_noise(x + i * 17.3, y - i * 11.7, seed + i * 97)
+        total += amp * ((1.0 - np.minimum(np.abs(n) * 1.9, 1.0)) ** 2 if ridged else 0.5 + 0.85 * n)
+        norm += amp
+        amp *= gain
+        x, y = 1.64 * x - 1.23 * y, 1.23 * x + 1.64 * y
+    return np.clip(total / norm, 0.0, 1.0)
+
+
+def land_style(spec: BiomeSpec) -> str:
+    cover = str(spec.groundcover_style)
+    return ARID if cover == "ARID_SCRUB_PEBBLES" else VOLCANIC if cover == "VOLCANIC_RUBBLE" else CARVED
 
 
 def _perimeter(half: float) -> np.ndarray:
@@ -33,109 +76,370 @@ def _perimeter(half: float) -> np.ndarray:
 def _sample(grid: np.ndarray, half: float, xy: np.ndarray) -> np.ndarray:
     """Bilinear sample of a top-left-origin square grid."""
     n = grid.shape[0] - 1
-    col = np.clip((xy[:, 0] + half) / (2 * half) * n, 0, n)
-    row = np.clip((half - xy[:, 1]) / (2 * half) * n, 0, n)
+    col = np.clip((xy[..., 0] + half) / (2 * half) * n, 0, n)
+    row = np.clip((half - xy[..., 1]) / (2 * half) * n, 0, n)
     c0, r0 = np.minimum(col.astype(int), n - 1), np.minimum(row.astype(int), n - 1)
     fc, fr = col - c0, row - r0
     return ((grid[r0, c0] * (1 - fc) + grid[r0, c0 + 1] * fc) * (1 - fr)
             + (grid[r0 + 1, c0] * (1 - fc) + grid[r0 + 1, c0 + 1] * fc) * fr)
 
 
-def build_surroundings(spec: BiomeSpec, z_grid: np.ndarray, water_z: float | None) -> dict[str, Any] | None:
-    """Vertices and normals in metres, shaped (rings, segments, 3), or None for landforms in open water."""
-    hills = HILL_HEIGHT_M.get(spec.terrain.landform_type)
-    if hills is None:
-        return None
+def _sample_smooth(grid: np.ndarray, half: float, xy: np.ndarray) -> np.ndarray:
+    """Cubic B-spline sample: no visible facets where the mesh is finer than the grid."""
+    n = grid.shape[0] - 1
+    col = np.clip((xy[..., 0] + half) / (2 * half) * n, 0, n - 1e-6)
+    row = np.clip((half - xy[..., 1]) / (2 * half) * n, 0, n - 1e-6)
+    c0, r0 = col.astype(int), row.astype(int)
+
+    def weights(t: np.ndarray) -> tuple[np.ndarray, ...]:
+        return ((1 - t) ** 3 / 6, (3 * t ** 3 - 6 * t ** 2 + 4) / 6, (-3 * t ** 3 + 3 * t ** 2 + 3 * t + 1) / 6, t ** 3 / 6)
+
+    wc, wr = weights(col - c0), weights(row - r0)
+    out = np.zeros(col.shape)
+    for j in range(4):
+        rj = np.clip(r0 + j - 1, 0, n)
+        line = sum(grid[rj, np.clip(c0 + i - 1, 0, n)] * wc[i] for i in range(4))
+        out += line * wr[j]
+    return out
+
+
+def _grid(half: float, count: int) -> tuple[np.ndarray, np.ndarray]:
+    t = np.linspace(-half, half, count)
+    return np.meshgrid(t, -t)
+
+
+def _drain(z: np.ndarray, cell: float, bias: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each cell's steepest downhill neighbour (flat index, itself in a pit) and the distance to it."""
+    rows, cols = z.shape
+    padded = np.pad(z, 1, constant_values=np.inf)
+    index = np.arange(z.size).reshape(z.shape)
+    best = np.zeros_like(z)
+    to, dist = index.copy(), np.full(z.shape, cell)
+    k = 0
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dx or dy:
+                step = cell * math.hypot(dx, dy)
+                slope = (z - padded[1 + dy:rows + 1 + dy, 1 + dx:cols + 1 + dx]) / step * bias[k]
+                better = slope > best
+                best = np.where(better, slope, best)
+                to = np.where(better, index + dy * cols + dx, to)
+                dist = np.where(better, step, dist)
+                k += 1
+    return to.ravel(), dist.ravel()
+
+
+def carve(z: np.ndarray, cell: float, uplift: np.ndarray, steps: int, *, strength: float, seed: int,
+          fixed: np.ndarray, soften: float = 0.06) -> tuple[np.ndarray, np.ndarray]:
+    """Rivers cutting into rising land (stream-power law, solved implicitly). Returns heights and drained area.
+
+    Both the drained area and the heights are sums along downhill paths, so each is solved for the whole grid in
+    a dozen pointer-doubling steps instead of walking the paths cell by cell.
+    """
+    z = z.astype(np.float64).copy()
+    bias = np.random.default_rng(seed).uniform(0.75, 1.25, (8, *z.shape))  # breaks up grid-aligned valleys
+    keep = fixed.ravel()
+    area = np.ones(z.size)
+    for _ in range(steps):
+        to, dist = _drain(z, cell, bias)
+        here = np.arange(z.size)
+        to = np.where(keep, here, to)
+        root = to == here
+        area = np.ones(z.size)
+        ptr, live = to.copy(), ~root
+        while live.any():  # invariant: a live cell's pointer is exactly 2^k steps downhill
+            area = area + np.bincount(ptr[live], weights=area[live], minlength=z.size)
+            live, ptr = live & live[ptr], ptr[ptr]
+        cut = np.where(root, 0.0, strength * np.sqrt(area) * cell / dist)
+        a = np.where(root, z.ravel() + np.where(keep, 0.0, uplift.ravel()), (z.ravel() + uplift.ravel()) / (1 + cut))
+        b = np.where(root, 0.0, cut / (1 + cut))
+        ptr = to.copy()
+        for _ in range(14):
+            if not b.any():
+                break
+            a, b, ptr = a + b * a[ptr], b * b[ptr], ptr[ptr]
+        z = a.reshape(z.shape)
+        soft = np.pad(z, 1, mode="edge")
+        soft = (soft[:-2, 1:-1] + soft[2:, 1:-1] + soft[1:-1, :-2] + soft[1:-1, 2:]) * 0.25
+        z = np.where(fixed, z, z + (soft - z) * soften)
+    return z, area.reshape(z.shape) * cell * cell
+
+
+def _dunes(x: np.ndarray, y: np.ndarray, spacing: np.ndarray, seed: int) -> np.ndarray:
+    """Wind-blown dunes at three sizes: a long climb, a sharp crest, a short slip face. Metres."""
+    wind = (seed % 360) * math.pi / 180.0
+    u, v = x * math.cos(wind) + y * math.sin(wind), -x * math.sin(wind) + y * math.cos(wind)
+    total = np.zeros_like(x)
+    for i, (length, height) in enumerate(((760.0, 52.0), (210.0, 19.0), (58.0, 3.2))):
+        bend = _fbm_2d(v / (length * 2.2) + 3.7 * i, u / (length * 4.5), octaves=3, seed=seed + 41 + i)
+        f = (u / length + bend * 2.6) % 1.0
+        climb = np.clip(f / 0.74, 0.0, 1.0)
+        slip = np.clip((1.0 - f) / 0.26, 0.0, 1.0)
+        shape = np.minimum(climb ** 1.5, slip ** 0.85)
+        size = _fbm_2d(x / (length * 1.7) - 9.0, y / (length * 1.7), octaves=3, seed=seed + 51 + i)
+        if i == 0:
+            size = size * (0.3 + 0.7 * _smoothstep(150.0, 650.0, np.hypot(x, y)))  # the tile sits between big ones
+        total += height * shape * _smoothstep(0.22, 0.68, size) * (1.0 - _smoothstep(length / 9.0, length / 4.0, spacing))
+    return total
+
+
+def _mesas(x: np.ndarray, y: np.ndarray, height: float, seed: int) -> np.ndarray:
+    """Flat-topped rock standing out of the sand, with a rubble apron and one ledge."""
+    n = _fbm_2d(x / 560.0 + 4.0, y / 560.0, octaves=5, gain=0.48, seed=seed + 71)
+    r = np.hypot(x, y)
+    n = n - 0.35 * (1.0 - _smoothstep(350.0, 1100.0, r))
+    flutes = (_fbm_2d(x / 38.0, y / 38.0, octaves=3, seed=seed + 72, ridged=True) - 0.5) * 0.012
+    n = n + flutes
+    tall = 0.45 + 0.9 * _fbm_2d(x / 1400.0, y / 1400.0 + 3.0, octaves=2, seed=seed + 73)
+    return height * tall * (0.24 * _smoothstep(0.555, 0.625, n) + 0.36 * _smoothstep(0.621, 0.634, n)
+                            + 0.40 * _smoothstep(0.665, 0.678, n) + 0.5 * np.maximum(n - 0.68, 0.0))
+
+
+def _cones(x: np.ndarray, y: np.ndarray, height: float, seed: int) -> np.ndarray:
+    """One big volcano on the horizon and a family of cinder cones."""
+    rng = np.random.default_rng(seed + 81)
+    out = np.zeros_like(x)
+    turn = rng.uniform(0.0, math.tau)
+    for i in range(11):
+        big = i == 0
+        away = 2700.0 if big else rng.uniform(420.0, 2900.0)
+        a = turn + i * 2.399963
+        reach = 1900.0 if big else rng.uniform(150.0, 520.0) * (0.6 + away / 4000.0)
+        tall = height * (1.5 if big else 1.0) if big else reach * rng.uniform(0.30, 0.44)
+        d = np.hypot(x - away * math.cos(a), y - away * math.sin(a))
+        d = d * (1.0 + 0.22 * (_fbm_2d(x / (reach * 0.8), y / (reach * 0.8), octaves=3, seed=seed + 90 + i) - 0.5))
+        slope = np.clip(1.0 - d / reach, 0.0, 1.0) ** 1.45
+        rim = 0.16 if big else 0.24
+        bowl = np.clip(1.0 - d / (reach * rim), 0.0, 1.0)
+        top = (1.0 - rim) ** 1.45
+        out = np.maximum(out, tall * np.where(d < reach * rim, top - 0.30 * bowl ** 0.8, slope))
+    return out
+
+
+def _lava(x: np.ndarray, y: np.ndarray, seed: int) -> np.ndarray:
+    """Old flows: broad lobes with raised rims and a wrinkled crust."""
+    wx = x + (_fbm_2d(x / 140.0, y / 140.0, octaves=3, seed=seed + 61) - 0.5) * 150.0
+    wy = y + (_fbm_2d(x / 140.0 + 7.0, y / 140.0, octaves=3, seed=seed + 62) - 0.5) * 150.0
+    lobes = _fbm_2d(wx / 210.0, wy / 210.0, octaves=3, seed=seed + 63)
+    flow = 6.0 * _smoothstep(0.47, 0.56, lobes) + 5.0 * _smoothstep(0.58, 0.65, lobes)
+    crust = _fbm_2d(wx / 24.0, wy / 52.0, octaves=4, seed=seed + 64, ridged=True)
+    return flow + crust * (1.2 + 2.2 * _smoothstep(0.5, 0.55, lobes))
+
+
+def _regional(spec: BiomeSpec, style: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Heights above the plain and drained area, on the coarse and the fine grid."""
+    seed, height = int(spec.terrain.seed), HILL_HEIGHT_M[spec.terrain.landform_type]
     half = float(spec.terrain.size) * 0.5
-    seed = int(spec.terrain.seed)
+    x, y = _grid(REACH_M + half, COARSE)
+    r = np.hypot(x, y)
+    cell = 2 * (REACH_M + half) / (COARSE - 1)
+    border = r > REACH_M
+    wx = x + (_fbm_2d(x / 700.0 + 5.1, y / 700.0, octaves=3, seed=seed + 301) - 0.5) * 520.0
+    wy = y + (_fbm_2d(x / 700.0, y / 700.0 - 8.3, octaves=3, seed=seed + 302) - 0.5) * 520.0
+    grain = _fbm_2d(wx / 160.0, wy / 160.0, octaves=4, seed=seed + 303)
+    massif = _fbm_2d(wx / 1500.0 + 2.0, wy / 1500.0, octaves=4, seed=seed + 312)
+
+    if style == ARID:
+        low = _mesas(x, y, height * 0.8, seed)
+        area = np.full_like(low, cell * cell)
+    elif style == VOLCANIC:
+        low = _cones(x, y, height, seed) + 46.0 * massif * _smoothstep(120.0, 900.0, r) + grain * 10.0
+        low, area = carve(low, cell, np.zeros_like(low), 8, strength=0.03, seed=seed, fixed=border | (r + (grain - 0.5) * 200.0 < half * 1.5))
+    else:
+        valley = spec.terrain.landform_type in {"VALLEY_RIVER", "CANYON_PLATEAU"}
+        # Rivers leave the map along the valley, or gather in the basin the tile sits in.
+        floor = np.abs(wx * 0.75 + x * 0.25 - _meander(y, half)) < 45.0 if valley else r + (grain - 0.5) * 260.0 < half * 1.9
+        rise = _smoothstep(60.0, 1300.0, np.abs(x)) if valley else _smoothstep(half * 2.0, 1500.0, r)
+        uplift = (0.10 + rise) * (0.35 + 1.5 * _smoothstep(0.30, 0.72, massif)) * (1.0 - _smoothstep(0.8, 1.0, r / REACH_M) * 0.6)
+        low, area = carve(grain * 40.0 + rise * 30.0 * grain, cell, uplift * 9.0, 110, strength=0.10, seed=seed, fixed=border | floor)
+    low = low - float(np.median(low[r < half * 1.6]))
+    if style != ARID:
+        low = low * (height / max(float(np.percentile(low[~border], 99.7)), 1.0))
+
+    fx, fy = _grid(FINE_HALF_M, FINE)
+    fr = np.hypot(fx, fy)
+    fcell = 2 * FINE_HALF_M / (FINE - 1)
+    at = np.dstack([fx, fy])
+    fine = _sample_smooth(low, REACH_M + half, at)
+    inside = _smoothstep(FINE_HALF_M, FINE_HALF_M * 0.75, fr)
+    if style == ARID:
+        return low, _mesas(fx, fy, height * 0.8, seed), area, np.full_like(fine, fcell * fcell)
+    steep = np.hypot(*np.gradient(fine, fcell))
+    bumps = _fbm_2d(fx / 46.0, fy / 46.0, octaves=5, seed=seed + 321, ridged=True) - 0.45
+    fine = fine + bumps * inside * np.clip(steep * 34.0, 2.0, 16.0)
+    cut, farea = carve(fine, fcell, np.zeros_like(fine), 9, strength=0.012, seed=seed + 1,
+                       fixed=fr > FINE_HALF_M * 0.97, soften=0.05)
+    return low, cut, area, farea
+
+
+def _meander(y: np.ndarray, half: float) -> np.ndarray:
+    return 0.22 * half * np.sin(y / half * 2.2) / (1.0 + np.abs(y) / (6.0 * half)) + 150.0 * np.sin(y / 700.0) * _smoothstep(half, 900.0, np.abs(y))
+
+
+def build_surroundings(spec: BiomeSpec, z_grid: np.ndarray, water_z: float | None) -> dict[str, Any] | None:
+    """Positions and normals in metres, (rings, segments, 3), and masks, or None for landforms in open water.
+
+    ``masks`` (0..1): drainage lines, sheltered hollows, woodland, bare rock.
+    """
+    if spec.terrain.landform_type not in HILL_HEIGHT_M:
+        return None
+    style = land_style(spec)
+    half, seed = float(spec.terrain.size) * 0.5, int(spec.terrain.seed)
     edge = _perimeter(half)
+    n = len(edge)
     radius = np.hypot(edge[:, 0], edge[:, 1])
     outward = edge / radius[:, None]
     edge_z = _sample(z_grid, half, edge)
 
-    # Ring 0 tucks under the tile so no crack can show; ring 1 is the edge itself; then growing steps.
-    dist = np.concatenate([[-2.0, 0.0], REACH_M * np.linspace(0.0, 1.0, RINGS - 1)[1:] ** 2.6])
-    d = dist[:, None]
-    x = outward[None, :, 0] * (radius[None] + d)
-    y = outward[None, :, 1] * (radius[None] + d)
+    # Ring 0 tucks under the tile so no crack can show, ring 1 is the edge itself, then square-ish cells all the way.
+    dist = np.concatenate([[-2.0], half * (np.exp(np.linspace(0.0, 1.0, RINGS - 1) * math.log(1.0 + REACH_M / half)) - 1.0),
+                           np.geomspace(REACH_M, APRON_M, APRON_RINGS + 1)[1:]])[:, None]
+    rings = len(dist)
+    spacing = np.broadcast_to((np.maximum(dist, 0.0) + half) * 2 * math.pi / n, (rings, n))
+    x = outward[None, :, 0] * (radius[None] + dist)
+    y = outward[None, :, 1] * (radius[None] + dist)
+    at, r = np.dstack([x, y]), np.hypot(x, y)
 
-    # Keep the tile's outline from being copied straight outward: average it more the further out we are.
-    n = edge_z.size
+    low, fine, area, farea = _regional(spec, style)
+    near = _smoothstep(FINE_HALF_M * 0.92, FINE_HALF_M * 0.65, r)
+    land = _sample_smooth(low, REACH_M + half, at) * (1.0 - near) + _sample_smooth(fine, FINE_HALF_M, at) * near
+    drained = np.log10(_sample(area, REACH_M + half, at)) * (1.0 - near) + np.log10(_sample(farea, FINE_HALF_M, at)) * near
+
+    # Small bumps like the tile's own, as strong as they are on the tile.
+    grit_f = max(0.02, float(spec.terrain.detail_scale))
+    bumps = _tile_bumps(z_grid)
+    grit = (_fbm_2d(x * grit_f, y * grit_f, octaves=4, seed=seed + 137) - 0.5) * 5.0 * bumps
+    grit *= 1.0 - _smoothstep(4.0, 12.0, spacing)
+    rock = np.zeros_like(land)
+    if style == ARID:
+        rock = _smoothstep(2.0, 14.0, land)
+        land = land + _dunes(x, y, spacing, seed) * (1.0 - rock)
+    elif style == VOLCANIC:
+        land = land + _lava(x, y, seed) * (1.0 - _smoothstep(8.0, 24.0, spacing))
+    base = float(np.median(edge_z)) if water_z is None else float(water_z) + 3.0
+    if style == ARID:
+        base -= float(np.mean(land[1]))
+    ranges = _fbm_2d(x / 3600.0 + 1.7, y / 3600.0, octaves=5, seed=seed + 401, ridged=True)
+    tall = max(240.0, 0.75 * HILL_HEIGHT_M[spec.terrain.landform_type])
+    if style == ARID:  # flat-topped here too
+        ranges = 0.45 * _smoothstep(0.30, 0.36, ranges) + 0.45 * _smoothstep(0.47, 0.52, ranges) + 0.1
+    land = land * (1.0 - _smoothstep(REACH_M, REACH_M * 1.6, dist)) + base + grit
+    land = land + tall * (0.35 + 0.9 * ranges) * _smoothstep(REACH_M * 1.02, REACH_M * 2.3, dist)
+    if water_z is not None:  # the water plane reaches past the tile, so the land must stay above it there
+        floor = float(water_z) + 1.0 + 2.0 * _smoothstep(20.0, 150.0, dist)
+        land = floor + 5.0 * np.logaddexp(0.0, (land - floor) / 5.0)
+
+    # Join: the mismatch at the edge relaxes outward, each wave of it over its own length.
     freq = np.fft.rfftfreq(n) * n
-    spread = np.maximum(d, 0.0) / (2.0 * half)
-    carried = np.fft.irfft(np.fft.rfft(edge_z)[None] * np.exp(-((freq[None] * spread * 0.9) ** 2)), n=n, axis=1)
-
-    warp_x = (_fbm_2d(x / 420.0 + 5.1, y / 420.0, octaves=3, seed=seed + 301) - 0.5) * 260.0
-    warp_y = (_fbm_2d(x / 420.0, y / 420.0 - 8.3, octaves=3, seed=seed + 302) - 0.5) * 260.0
-    ridges = _fbm_2d((x + warp_x) / 520.0, (y + warp_y) / 520.0, octaves=6, gain=0.46, seed=seed + 311, ridged=True)
-    massif = _fbm_2d(x / 900.0 + 2.0, y / 900.0, octaves=2, seed=seed + 312)
-    crags = _fbm_2d((x + warp_x) / 150.0, (y + warp_y) / 150.0, octaves=5, gain=0.5, seed=seed + 314, ridged=True)
-    rough = _fbm_2d(x / 34.0, y / 34.0, octaves=4, seed=seed + 313) - 0.5
-
-    base = float(np.mean(edge_z)) if water_z is None else float(water_z) + 5.0
-    near = _smoothstep(0.0, 110.0, d)
-    far = _smoothstep(40.0, REACH_M * 0.62, d)
-    # Higher ground at the tile edge runs on as a spur instead of dropping into a moat.
-    spur = np.maximum(carried - base, 0.0) * np.exp(-np.maximum(d, 0.0) / 320.0)
-    target = (base + spur + 9.0 * _smoothstep(40.0, 260.0, d) + rough * 9.0 * near
-              + hills * far * (0.25 + 0.75 * massif) * (0.25 + 1.1 * ridges)
-              + hills * 0.22 * far * (crags - 0.35))
-    target += hills * 0.35 * _smoothstep(REACH_M * 0.62, REACH_M, d)  # a last ridge closes the horizon
-    z = carried * (1.0 - near) + target * near
-    z += rough * 4.0 * _smoothstep(0.0, 14.0, d) * (1.0 - near)
-    for _ in range(2):  # round off needle peaks far out; leaves the first rings alone
-        soft = (np.roll(z, 1, 1) + np.roll(z, -1, 1) + 2.0 * z) * 0.25
-        soft[1:-1] = (soft[:-2] + soft[2:] + 2.0 * soft[1:-1]) * 0.25
-        z = z + (soft - z) * _smoothstep(60.0, 260.0, d)
+    fade = np.exp(-freq[None] * np.log1p(np.maximum(dist, 0.0) / half) * 1.1)
+    fade = fade * np.exp(-np.maximum(dist, 0.0) / (half * 2.4))
+    z = land + np.fft.irfft(np.fft.rfft(edge_z - land[1])[None] * fade, n=n, axis=1)
+    if water_z is not None:
+        z = np.maximum(z, float(water_z) + (edge_z - float(water_z)) * (1.0 - _smoothstep(0.0, 140.0, dist))
+                       + 1.2 * _smoothstep(60.0, 150.0, dist) - 400.0 * (1.0 - _smoothstep(60.0, 150.0, dist)))
     z[1] = edge_z - 0.04
-    z[0] = _sample(z_grid, half, np.column_stack([x[0], y[0]])) - 0.8
+    z[0] = _sample(z_grid, half, at[0]) - 0.8
 
     pos = np.dstack([x, y, z])
-    along_ring = np.roll(pos, -1, axis=1) - np.roll(pos, 1, axis=1)
-    across = np.gradient(pos, axis=0)
-    normal = np.cross(across, along_ring)
+    normal = np.cross(np.gradient(pos, axis=0), np.roll(pos, -1, axis=1) - np.roll(pos, 1, axis=1))
     normal /= np.maximum(np.linalg.norm(normal, axis=2, keepdims=True), 1e-9)
-    return {"positions": pos, "normals": normal}
+    if normal[..., 2].mean() < 0:
+        normal = -normal
+    normal[:2] = normal[2]  # the tucked ring would tilt the edge
+
+    up = normal[..., 2]
+    mean = z.copy()
+    for step in (2, 5, 11):  # height against the average around it: hollows are positive
+        mean = (np.roll(mean, step, 1) + np.roll(mean, -step, 1)
+                + mean[np.clip(np.arange(rings) + step, 0, rings - 1)] + mean[np.clip(np.arange(rings) - step, 0, rings - 1)]) / 4
+    hollow = np.clip(0.5 + (mean - z) / (spacing * 3.0), 0.0, 1.0)
+    streams = _smoothstep(3.1, 5.3, drained)
+    if style != ARID:
+        rock = _smoothstep(0.80, 0.62, up + (hollow - 0.5) * 0.12)
+    woods = np.zeros_like(z)
+    if has_trees(spec):
+        line = base + 0.50 * HILL_HEIGHT_M[spec.terrain.landform_type]  # tree line
+        clumps = _fbm_2d(x / 130.0, y / 130.0, octaves=4, seed=seed + 978)
+        woods = (_smoothstep(0.70, 0.84, up) * _smoothstep(line + 45.0, line - 45.0, z + (clumps - 0.5) * 160.0)
+                 * _smoothstep(0.30, 0.46, clumps + 0.10 * (hollow - 0.5)))
+        if water_z is not None:
+            woods *= _smoothstep(float(water_z) + 0.8, float(water_z) + 2.2, z)
+    fade = 1.0 - _smoothstep(REACH_M * 0.9, REACH_M * 1.2, dist)
+    if style == ARID:
+        rock = np.maximum(rock * fade, _smoothstep(REACH_M * 1.1, REACH_M * 1.5, dist))
+    masks = np.dstack([streams * fade, 0.5 + (hollow - 0.5) * fade, woods, rock])
+    return {"positions": pos, "normals": normal, "masks": masks, "near": _near_grid(z, dist[:, 0], half, z_grid)}
+
+
+def _near_grid(z: np.ndarray, dist: np.ndarray, half: float, z_grid: np.ndarray) -> np.ndarray:
+    """The finished land as a plain square grid (top-left origin), read back from the mesh itself."""
+    x, y = _grid(FINE_HALF_M, NEAR_GRID)
+    out = np.maximum(np.abs(x), np.abs(y))
+    safe = np.maximum(out, 1e-6)
+    ex, ey = x / safe * half, y / safe * half
+    ring = np.interp(np.hypot(x - ex, y - ey) * (out >= half), dist, np.arange(len(dist)))
+    side = np.where(ey <= -half + 1e-6, 0, np.where(ex >= half - 1e-6, 1, np.where(ey >= half - 1e-6, 2, 3)))
+    along = np.choose(side, [ex, ey, -ex, -ey])
+    seg = (side + (along + half) / (2 * half)) * EDGE_SEGMENTS
+    r0, s0 = np.minimum(ring.astype(int), len(dist) - 2), seg.astype(int)
+    fr, fs, n = ring - r0, seg - s0, z.shape[1]
+    land = ((z[r0, s0 % n] * (1 - fs) + z[r0, (s0 + 1) % n] * fs) * (1 - fr)
+            + (z[r0 + 1, s0 % n] * (1 - fs) + z[r0 + 1, (s0 + 1) % n] * fs) * fr)
+    return np.where(out < half, _sample(z_grid, half, np.dstack([x, y])), land)
+
+
+def _tile_bumps(z_grid: np.ndarray) -> float:
+    """How bumpy the tile is at walking scale (m): what is left after smoothing over about a tenth of it."""
+    step = max(1, z_grid.shape[0] // 128)
+    z = z_grid[::step, ::step].astype(np.float64)
+    k = 6
+    pad = np.pad(z, k, mode="edge")
+    total = np.pad(pad.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    w = 2 * k + 1
+    mean = (total[w:, w:] - total[:-w, w:] - total[w:, :-w] + total[:-w, :-w]) / (w * w)
+    return float(np.clip(np.median(np.abs(z - mean)), 0.05, 1.2))
 
 
 def has_trees(spec: BiomeSpec) -> bool:
     return any(p.archetype in {"CONIFER_TREE", "BROADLEAF_TREE"} for p in spec.props)
 
 
-def tree_spots(spec: BiomeSpec, data: dict[str, Any], water_z: float | None, limit: int = 9000) -> np.ndarray:
+def tree_spots(spec: BiomeSpec, data: dict[str, Any], water_z: float | None, limit: int = 30000) -> np.ndarray:
     """(n, 6) x, y, z in metres, yaw in degrees, scale, and a 0..1 pick between tree kinds."""
     if not has_trees(spec):
         return np.zeros((0, 6))
     rng = np.random.default_rng(int(spec.terrain.seed) + 977)
-    pos, normal = data["positions"], data["normals"]
+    pos = data["positions"]
     nxt = np.roll(pos, -1, axis=1)
     a, b, c, e = pos[1:-1], nxt[1:-1], pos[2:], nxt[2:]
-    centre = (a + b + c + e) * 0.25
     area = np.linalg.norm(np.cross(b - a, c - a), axis=2)
-    half = float(spec.terrain.size) * 0.5
-    away = np.hypot(centre[..., 0], centre[..., 1]) - half
-    up = normal[1:-1, :, 2]
-    clumps = _fbm_2d(centre[..., 0] / 60.0, centre[..., 1] / 60.0, octaves=3, seed=int(spec.terrain.seed) + 978)
-    weight = area * (1.0 - _smoothstep(260.0, 760.0, away)) * _smoothstep(0.80, 0.90, up)
-    weight *= 0.10 + _smoothstep(0.38, 0.55, clumps)
-    if water_z is not None:
-        weight *= centre[..., 2] > water_z + 1.2
+    centre = (a + b + c + e) * 0.25
+    away = np.hypot(centre[..., 0], centre[..., 1]) - float(spec.terrain.size) * 0.5
+    # Thins out with distance, where the woodland colour of the ground takes over.
+    weight = area * data["masks"][1:-1, :, 2] * (1.0 - 0.72 * _smoothstep(150.0, 700.0, away)) * (1.0 - _smoothstep(1100.0, 1900.0, away))
     total = float(weight.sum())
     if total <= 0.0:
         return np.zeros((0, 6))
-    count = min(limit, int(total * 0.03))
+    count = min(limit, int(total * 0.045))
     pick = rng.choice(weight.size, size=count, p=(weight / total).ravel())
     r, s = np.unravel_index(pick, weight.shape)
     u, v = rng.random((2, count, 1))
     xyz = (a[r, s] * (1 - u) + b[r, s] * u) * (1 - v) + (c[r, s] * (1 - u) + e[r, s] * u) * v
     return np.column_stack([xyz[:, 0], xyz[:, 1], xyz[:, 2] - 0.15, rng.random(count) * 360.0,
-                            rng.uniform(0.8, 1.35, count), rng.random(count)])
+                            rng.uniform(0.75, 1.4, count), rng.random(count)])
 
 
 def encode_surroundings(data: dict[str, Any], trees: np.ndarray) -> bytes:
-    """Little-endian: int32 rings, segments, trees; then float32 positions (Unreal cm), normals, tree spots."""
-    flip = np.array([1.0, -1.0, 1.0])  # Blender +Y is Unreal -Y
-    pos, normal = data["positions"] * flip * 100.0, data["normals"] * flip
+    """Little-endian, in Unreal cm. Header: magic, int32 rings, segments, trees, grid size, float32 grid half width.
+
+    Then float32 positions and normals, uint8 masks (4 per vertex), float32 near heights (lowest Unreal Y first),
+    and float32 tree spots.
+    """
+    flip = np.array([1.0, -1.0, 1.0])  # Blender +Y is Unreal -Y, so the near grid's row order already fits
+    pos, normal, near = data["positions"] * flip * 100.0, data["normals"] * flip, data["near"] * 100.0
     spots = trees * np.array([100.0, -100.0, 100.0, 1.0, 1.0, 1.0])
-    return (np.array([*pos.shape[:2], len(trees)], dtype="<i4").tobytes()
-            + pos.astype("<f4").tobytes() + normal.astype("<f4").tobytes() + spots.astype("<f4").tobytes())
+    return (PACK_MAGIC + np.array([*pos.shape[:2], len(trees), near.shape[0]], dtype="<i4").tobytes()
+            + np.array([FINE_HALF_M * 100.0], dtype="<f4").tobytes()
+            + pos.astype("<f4").tobytes() + normal.astype("<f4").tobytes()
+            + (np.clip(data["masks"], 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8).tobytes()
+            + near.astype("<f4").tobytes() + spots.astype("<f4").tobytes())
