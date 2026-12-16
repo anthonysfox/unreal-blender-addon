@@ -126,6 +126,7 @@ class TestArchitectureAndBoundaries(unittest.TestCase):
             "core/botanical_textures.py",
             "core/ecology_rules.py",
             "core/erosion_solver.py",
+            "core/terrain_heightfield.py",
             "core/tree_skeleton.py",
             "core/camera_scoring.py",
             "core/index_nas_assets.py",
@@ -150,11 +151,13 @@ class TestArchitectureAndBoundaries(unittest.TestCase):
             "export/__init__.py",
             "export/ue5_format.py",
             "export/ue5_exporter.py",
+            "export/ue5_native_pack.py",
             "export/ue5_bridge_worker.py",
             "export/ue5_import.py",
             "export/ue5_landscape_material.py",
             "export/ue5_lighting.py",
             "export/ue5_catalog_wirer.py",
+            "export/ue5_fab_wirer.py",
             "export/ue5_pcg_scatter.py",
         )
         for rel_path in expected_files:

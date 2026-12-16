@@ -1,0 +1,248 @@
+"""Blender-free UE5 Landscape & Mask Pack generator (pure Python + NumPy, zero bpy imports)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from ..core.ai_client import generate_biome_spec
+from ..core.presets import BUILTIN_PRESETS
+from ..core.schema import BiomeSpec
+from ..core.terrain_heightfield import generate_biome_heightfield
+from .ue5_format import (
+    UE5_DEFAULT_RESOLUTION,
+    blender_camera_vectors_to_ue5_rotator,
+    blender_to_ue5_location,
+    build_source_lattice,
+    compute_ue5_landscape_settings,
+    encode_heightmap_uint16,
+    encode_mask_uint8,
+    horizontal_fov_deg,
+    resample_lattice_to_ue5_grid,
+    slope_degrees_from_heightfield,
+    slugify_biome_name,
+    validate_ue5_resolution,
+    write_png_gray,
+)
+
+PACK_FORMAT = "ai_biome_composer.ue5_landscape_pack"
+PACK_VERSION = 1
+SLOPE_MASK_MAX_DEG = 90.0
+
+_EXPORT_DIR = Path(__file__).resolve().parent
+UE_SCRIPTS: tuple[tuple[str, str, str], ...] = (
+    ("ue5_import.py", "import_to_unreal.py", "unreal_import_script"),
+    ("ue5_landscape_material.py", "ue5_landscape_material.py", "unreal_material_script"),
+    ("ue5_lighting.py", "ue5_lighting.py", "unreal_lighting_script"),
+)
+
+
+def _sample_z_bilinear(hf: dict[str, Any], x: float, y: float) -> float:
+    xs = hf["xs"]
+    ys = hf["ys"]
+    z = hf["z"]
+    cx = float(np.clip(x, xs[0], xs[-1]))
+    cy = float(np.clip(y, ys[-1], ys[0]))
+    ix1 = int(np.clip(np.searchsorted(xs, cx, side="right"), 1, len(xs) - 1))
+    ix0 = ix1 - 1
+    tx = (cx - xs[ix0]) / max(xs[ix1] - xs[ix0], 1e-9)
+    # ys is descending (row 0 = y_max)
+    ys_asc = ys[::-1]
+    iy1_asc = int(np.clip(np.searchsorted(ys_asc, cy, side="right"), 1, len(ys) - 1))
+    iy0_asc = iy1_asc - 1
+    ty = (cy - ys_asc[iy0_asc]) / max(ys_asc[iy1_asc] - ys_asc[iy0_asc], 1e-9)
+    r0 = len(ys) - 1 - iy0_asc
+    r1 = len(ys) - 1 - iy1_asc
+    z0 = z[r0, ix0] * (1.0 - tx) + z[r0, ix1] * tx
+    z1 = z[r1, ix0] * (1.0 - tx) + z[r1, ix1] * tx
+    return float(z0 * (1.0 - ty) + z1 * ty)
+
+
+def _derive_camera(spec: BiomeSpec, hf: dict[str, Any]) -> dict[str, Any]:
+    half = float(spec.terrain.size) * 0.5
+    comp = spec.composition
+    ex = float(comp.camera_approach_xy[0]) * half
+    ey = float(comp.camera_approach_xy[1]) * half
+    tx = float(comp.focal_point_xy[0]) * half
+    ty = float(comp.focal_point_xy[1]) * half
+    if abs(ex - tx) < 6.0 and abs(ey - ty) < 6.0:
+        ex, ey = -half * 0.38, -half * 0.38
+
+    ez = _sample_z_bilinear(hf, ex, ey) + (7.5 if comp.camera_style == "OVERLOOK" else 2.2)
+    water_z = hf.get("water_level_z")
+    if water_z is not None:
+        ez = max(ez, float(water_z) + 1.8)
+    tz = _sample_z_bilinear(hf, tx, ty) + 1.6
+
+    dx, dy, dz = tx - ex, ty - ey, tz - ez
+    mag = max(1e-6, math.sqrt(dx * dx + dy * dy + dz * dz))
+    fwd = (dx / mag, dy / mag, dz / mag)
+    # Orthogonal world-up projected onto camera plane
+    up = (0.0, 0.0, 1.0)
+    if abs(fwd[2]) > 0.98:
+        up = (0.0, 1.0, 0.0)
+    lens = float(spec.camera_focal_length or 36.0)
+    return {
+        "name": "AI_Biome_Hero_Cam",
+        "location_blender_m": [ex, ey, ez],
+        "location_ue_cm": blender_to_ue5_location((ex, ey, ez)),
+        "rotation_ue_deg": blender_camera_vectors_to_ue5_rotator(fwd, up),
+        "focal_length_mm": lens,
+        "sensor_width_mm": 36.0,
+        "sensor_height_mm": 24.0,
+        "horizontal_fov_deg": horizontal_fov_deg(lens, 36.0),
+        "dof": {"enabled": False, "focus_distance_cm": mag * 100.0, "aperture_fstop": 5.6},
+    }
+
+
+def _build_splines_payload(spec: BiomeSpec, hf: dict[str, Any]) -> list[dict[str, Any]]:
+    half = float(spec.terrain.size) * 0.5
+    out: list[dict[str, Any]] = []
+    for idx, sp in enumerate(spec.splines):
+        pts_bl = []
+        for px, py in sp.points_xy:
+            wx, wy = float(px) * half, float(py) * half
+            pts_bl.append([wx, wy, _sample_z_bilinear(hf, wx, wy)])
+        if not pts_bl:
+            continue
+        out.append({
+            "name": f"AI_Biome_Spline_{sp.role.title()}_{idx}",
+            "role": sp.role,
+            "closed": False,
+            "width_m": float(sp.width_m),
+            "carve_depth_m": float(sp.carve_depth),
+            "control_points_blender_m": pts_bl,
+            "control_points_ue_cm": [blender_to_ue5_location(p) for p in pts_bl],
+            "samples_on_terrain_blender_m": pts_bl,
+            "samples_on_terrain_ue_cm": [blender_to_ue5_location(p) for p in pts_bl],
+        })
+    return out
+
+
+def _build_clearing_payload(spec: BiomeSpec, hf: dict[str, Any]) -> dict[str, Any] | None:
+    half = float(spec.terrain.size) * 0.5
+    for z in spec.zones:
+        if z.role == "HERO_CLEARING":
+            cx, cy = float(z.center_xy[0]) * half, float(z.center_xy[1]) * half
+            centre = [cx, cy, _sample_z_bilinear(hf, cx, cy)]
+            return {
+                "center_blender_m": centre,
+                "center_ue_cm": blender_to_ue5_location(centre),
+                "radius_m": float(z.radius_m),
+                "radius_cm": float(z.radius_m) * 100.0,
+            }
+    return None
+
+
+def export_native_ue5_pack(
+    spec: BiomeSpec,
+    output_dir: str | Path,
+    *,
+    resolution: int = UE5_DEFAULT_RESOLUTION,
+    performance_tier: str = "BALANCED",
+) -> dict[str, Any]:
+    """Generate and write a complete UE5 Landscape & Mask pack directly in Python/NumPy without Blender."""
+    res = validate_ue5_resolution(resolution)
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    hf = generate_biome_heightfield(spec, performance_tier=performance_tier)
+    gx, gy = np.meshgrid(hf["xs"], hf["ys"])
+    fields = {"z": hf["z"], **hf["masks"]}
+    lattice = build_source_lattice(gx.ravel(), gy.ravel(), {k: v.ravel() for k, v in fields.items()})
+
+    x_min, x_max, y_min, y_max = hf["x_min"], hf["x_max"], hf["y_min"], hf["y_max"]
+    grids = resample_lattice_to_ue5_grid(lattice, res, (x_min, x_max, y_min, y_max), cubic_names=("z",))
+    z_grid = grids["z"]
+    z_min, z_max = float(z_grid.min()), float(z_grid.max())
+    water_z = hf["water_level_z"]
+    settings = compute_ue5_landscape_settings(res, x_min, x_max, y_min, y_max, z_min, z_max, water_level_z=water_z)
+
+    files: dict[str, str] = {}
+    heightmap_path = out_dir / "heightmap.png"
+    write_png_gray(heightmap_path, encode_heightmap_uint16(z_grid, z_min, z_max), 16)
+    files["heightmap"] = heightmap_path.name
+
+    cell_x = (x_max - x_min) / (res - 1)
+    cell_y = (y_max - y_min) / (res - 1)
+    masks_meta: dict[str, Any] = {}
+    for stem in ("path", "shoreline", "clearing", "slope", "moisture"):
+        if stem == "slope":
+            mask = np.clip(slope_degrees_from_heightfield(z_grid, cell_x, cell_y) / SLOPE_MASK_MAX_DEG, 0.0, 1.0)
+        else:
+            mask = grids.get(stem, np.zeros_like(z_grid))
+        mask_path = out_dir / f"mask_{stem}.png"
+        write_png_gray(mask_path, encode_mask_uint8(mask), 8)
+        files[f"mask_{stem}"] = mask_path.name
+        masks_meta[stem] = {"file": mask_path.name, "bit_depth": 8, "source_present": True}
+
+    spec_dict = spec.to_dict()
+    spec_path = out_dir / "biome_spec.json"
+    spec_path.write_text(json.dumps(spec_dict, indent=2), encoding="utf-8")
+    files["biome_spec"] = spec_path.name
+
+    layout = {
+        "format": PACK_FORMAT,
+        "version": PACK_VERSION,
+        "biome_name": spec.biome_name,
+        "generator": "ue5_native_pack",
+        "landscape": settings,
+        "heightmap": {"file": heightmap_path.name, "bit_depth": 16, "color_type": "grayscale"},
+        "masks": masks_meta,
+        "water": None if water_z is None else {
+            "type": spec.atmosphere.water_type,
+            "level_z_m": float(water_z),
+            "level_z_cm": float(water_z) * 100.0,
+        },
+        "splines": _build_splines_payload(spec, hf),
+        "hero_clearing": _build_clearing_payload(spec, hf),
+        "camera": _derive_camera(spec, hf),
+        "biome_spec": spec_dict,
+    }
+    layout_path = out_dir / "layout.json"
+    layout_path.write_text(json.dumps(layout, indent=2), encoding="utf-8")
+    files["layout"] = layout_path.name
+
+    for src_name, dst_name, key in UE_SCRIPTS:
+        dst = out_dir / dst_name
+        shutil.copyfile(_EXPORT_DIR / src_name, dst)
+        files[key] = dst.name
+
+    return {"output_dir": str(out_dir), "files": files, "landscape": settings, "layout_path": str(layout_path)}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Generate a UE5 Landscape & Mask pack without Blender.")
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--preset", choices=sorted(BUILTIN_PRESETS.keys()), help="Built-in biome preset key")
+    src.add_argument("--spec", help="Path to a BiomeSpec JSON file")
+    src.add_argument("--prompt", help="Natural-language biome prompt (requires AI_BIOME_API_KEY / --api-key)")
+    parser.add_argument("--out", required=True, help="Output root directory for the UE5 pack")
+    parser.add_argument("--res", type=int, default=UE5_DEFAULT_RESOLUTION, choices=(505, 1009, 2017))
+    parser.add_argument("--tier", default="BALANCED", choices=("FAST", "BALANCED", "CINEMATIC"))
+    parser.add_argument("--api-key", default=os.environ.get("AI_BIOME_API_KEY", ""))
+    args = parser.parse_args(argv)
+
+    if args.preset:
+        spec = BiomeSpec.from_dict(BUILTIN_PRESETS[args.preset])
+    elif args.spec:
+        spec = BiomeSpec.from_dict(json.loads(Path(args.spec).read_text(encoding="utf-8")))
+    else:
+        spec = generate_biome_spec(args.prompt, api_key=args.api_key)
+
+    pack_dir = Path(args.out) / slugify_biome_name(spec.biome_name)
+    summary = export_native_ue5_pack(spec, pack_dir, resolution=args.res, performance_tier=args.tier)
+    print(f"Exported native UE5 pack -> {summary['output_dir']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

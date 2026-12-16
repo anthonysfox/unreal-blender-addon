@@ -65,6 +65,8 @@ ue5_import = _load_module("ai_biome_composer.export.ue5_import", PKG_DIR / "expo
 ue5_material = _load_module("ai_biome_composer.export.ue5_landscape_material", PKG_DIR / "export" / "ue5_landscape_material.py")
 ue5_lighting = _load_module("ai_biome_composer.export.ue5_lighting", PKG_DIR / "export" / "ue5_lighting.py")
 ue5_wirer = _load_module("ai_biome_composer.export.ue5_catalog_wirer", PKG_DIR / "export" / "ue5_catalog_wirer.py")
+ue5_fab_wirer = _load_module("ai_biome_composer.export.ue5_fab_wirer", PKG_DIR / "export" / "ue5_fab_wirer.py")
+ue5_native_pack = _load_module("ai_biome_composer.export.ue5_native_pack", PKG_DIR / "export" / "ue5_native_pack.py")
 ue5_scatter = _load_module("ai_biome_composer.export.ue5_pcg_scatter", PKG_DIR / "export" / "ue5_pcg_scatter.py")
 
 
@@ -270,6 +272,7 @@ class TestZipPackaging(unittest.TestCase):
         self.assertIn("ai_biome_composer/core/botanical_textures.py", names)
         self.assertIn("ai_biome_composer/core/asset_loader.py", names)
         self.assertIn("ai_biome_composer/core/erosion_solver.py", names)
+        self.assertIn("ai_biome_composer/core/terrain_heightfield.py", names)
         self.assertIn("ai_biome_composer/core/biome_reference.py", names)
         self.assertIn("ai_biome_composer/core/biome_reference_db.json", names)
         self.assertIn("ai_biome_composer/core/ambientcg_client.py", names)
@@ -280,12 +283,14 @@ class TestZipPackaging(unittest.TestCase):
         self.assertIn("ai_biome_composer/blender/materials/moss_mask.py", names)
         self.assertIn("ai_biome_composer/export/ue5_format.py", names)
         self.assertIn("ai_biome_composer/export/ue5_exporter.py", names)
+        self.assertIn("ai_biome_composer/export/ue5_native_pack.py", names)
         self.assertIn("ai_biome_composer/export/ue5_bridge_worker.py", names)
         self.assertIn("ai_biome_composer/export/ue5_import.py", names)
         self.assertIn("ai_biome_composer/export/ue5_landscape_material.py", names)
         self.assertIn("ai_biome_composer/export/ue5_lighting.py", names)
         self.assertIn("ai_biome_composer/core/index_nas_assets.py", names)
         self.assertIn("ai_biome_composer/export/ue5_catalog_wirer.py", names)
+        self.assertIn("ai_biome_composer/export/ue5_fab_wirer.py", names)
         self.assertIn("ai_biome_composer/export/ue5_pcg_scatter.py", names)
         self.assertIn("ai_biome_composer/blender/props/ecosystem_gn.py", names)
         self.assertNotIn("ai_biome_composer/gemini_client.py", names)
@@ -3113,7 +3118,7 @@ class TestUE5CatalogWirer(unittest.TestCase):
         self.assertLess(sc.SLOT_RULES["CliffMeshes"]["normal_z"][1], sc.SLOT_RULES["GrassMeshes"]["normal_z"][0])  # cliffs on steep ground
 
     def test_wirer_modules_load_without_unreal(self):
-        for rel in ("export/ue5_catalog_wirer.py", "export/ue5_pcg_scatter.py", "export/ue5_lighting.py"):
+        for rel in ("export/ue5_catalog_wirer.py", "export/ue5_fab_wirer.py", "export/ue5_pcg_scatter.py", "export/ue5_lighting.py"):
             tree = ast.parse(_read_modules(rel))
             top = {a.name.split(".")[0] for n in tree.body if isinstance(n, ast.Import) for a in n.names}
             top |= {(n.module or "").split(".")[0] for n in tree.body if isinstance(n, ast.ImportFrom)}
@@ -3204,6 +3209,55 @@ class TestUE5CatalogWirer(unittest.TestCase):
             "scatter": {"debris": [patch_named["asset_id"]]},
         })
         self.assertEqual([m["name"] for m in explicit["models"]], ["debris_rocky_dirt_patch"])
+
+    def test_native_numpy_heightfield_and_pack_without_blender(self):
+        import tempfile
+
+        for preset_key in ("BASALT_CANYON", "ALPINE_LAKE"):
+            spec = schema.BiomeSpec.from_dict(schema.BUILTIN_PRESETS[preset_key])
+            with tempfile.TemporaryDirectory() as td:
+                summary = ue5_native_pack.export_native_ue5_pack(
+                    spec, Path(td) / preset_key.lower(), resolution=505, performance_tier="FAST"
+                )
+                pack_dir = Path(summary["output_dir"])
+                self.assertTrue((pack_dir / "heightmap.png").is_file())
+                for stem in ("path", "shoreline", "clearing", "slope", "moisture"):
+                    self.assertTrue((pack_dir / f"mask_{stem}.png").is_file())
+                for script in ("import_to_unreal.py", "ue5_landscape_material.py", "ue5_lighting.py"):
+                    self.assertTrue((pack_dir / script).is_file())
+                hdr = ue5_format.read_png_header((pack_dir / "heightmap.png").read_bytes())
+                self.assertEqual((hdr["width"], hdr["height"], hdr["bit_depth"]), (505, 505, 16))
+                layout = ue5_import.load_layout(pack_dir)
+                plan = ue5_import.build_import_plan(layout, pack_dir)
+                self.assertEqual(plan["landscape"]["resolution"], 505)
+                self.assertEqual(set(plan["masks"]), {"path", "shoreline", "clearing", "slope", "moisture"})
+
+    def test_ue5_fab_wirer_classification_and_purity(self):
+        tex = ue5_fab_wirer.classify_surface_textures([
+            "/Game/Fab/Mossy_Cliff/T_umelfhllw_4K_B.T_umelfhllw_4K_B",
+            "/Game/Fab/Mossy_Cliff/T_umelfhllw_4K_N.T_umelfhllw_4K_N",
+            "/Game/Fab/Mossy_Cliff/T_umelfhllw_4K_ORM.T_umelfhllw_4K_ORM",
+            "/Game/Fab/Mossy_Cliff/T_umelfhllw_4K_H.T_umelfhllw_4K_H",
+        ])
+        self.assertEqual(set(tex), {"base_color", "normal", "orm", "height"})
+
+        meshes = ue5_fab_wirer.filter_scatter_meshes([
+            "/Game/Fab/Fern/SM_Fern_A.SM_Fern_A",
+            "/Game/Fab/Fern/SM_Fern_A_LOD1.SM_Fern_A_LOD1",
+            "/Game/Fab/Fern/T_Fern_Billboard.T_Fern_Billboard",
+            "/Game/Megaplant/Instances/Branch_Oak_01.Branch_Oak_01",
+            "/Game/Fab/Debris/SM_Forest_Ground_Patch_01.SM_Forest_Ground_Patch_01",
+        ])
+        self.assertEqual(meshes, ["/Game/Fab/Fern/SM_Fern_A"])
+
+        plan = ue5_fab_wirer.build_fab_wire_plan(
+            "woodland",
+            layers={"Cliff": {"textures": tex, "tiling": 0.0025}},
+            slots={"FernMeshes": meshes},
+        )
+        self.assertEqual(plan["layers"]["Cliff"]["displacement_source"], "height_map")
+        self.assertEqual(plan["slots"]["FernMeshes"], ["/Game/Fab/Fern/SM_Fern_A"])
+        self.assertTrue(plan["disable_foliage_nanite"])
 
 
 class TestNasAssetIndexer(unittest.TestCase):
