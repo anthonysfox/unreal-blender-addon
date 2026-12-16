@@ -28,9 +28,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import random
 from typing import Any
 
-SCATTER_BUILD_VERSION = "14"
+SCATTER_BUILD_VERSION = "15"
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 SLOTS_TAG = "AIBiome.ScatterSlots"   # what the graph was built from; seated rocks have no sampler to read it back from
 CONTENT_ROOT = "/Game/AIBiome"
@@ -39,6 +41,7 @@ SLOT_ORDER = ("TreeMeshes", "CliffMeshes", "BoulderMeshes", "DebrisMeshes", "Fer
 WEIGHT_UNIT = 60                     # per-asset weight, split evenly across its variants (60 = lcm 1..6)
 WATER_MARGIN_CM = 15.0               # points this close above the water plane count as underwater
 PATH_KEEP_THRESHOLD = 0.5            # density after subtracting the path mask
+THINNED_SLOTS = ("DebrisMeshes", "FernMeshes", "GrassMeshes")   # these only grow on the tile, so they must fade out
 
 # Per-slot scatter rules. density = points per m^2 before filtering; normal_z = allowed window of
 # the landscape normal's Z (1 = flat); extent = half-size of a point for self-pruning (cm);
@@ -132,9 +135,28 @@ def projection_from_bounds(min_xy: Any, max_xy: Any, scale_xy: Any) -> dict[str,
             "extent": (float(max_xy[0]) - float(min_xy[0]) + sx, float(max_xy[1]) - float(min_xy[1]) + sy)}
 
 
+def ragged_border(x0: float, y0: float, x1: float, y1: float, seed: int = 5) -> list[tuple[float, float, float, float]]:
+    """Bare patches (x, y, half width, half depth) along a tile's border, so its plants do not end in a straight line.
+
+    Most bite only a metre or two in; a few reach well inside.
+    """
+    rng, out = random.Random(seed), []
+    reach = 0.14 * min(x1 - x0, y1 - y0)
+    for side in range(4):
+        along = (x1 - x0) if side < 2 else (y1 - y0)
+        for k in range(max(1, int(along / 260.0))):
+            at, deep, wide = (k + rng.random()) * 260.0, reach * (0.06 + rng.random() ** 2.6), rng.uniform(120.0, 420.0)
+            if side < 2:
+                out.append((x0 + at, y0 if side == 0 else y1, wide, deep))
+            else:
+                out.append((x0 if side == 2 else x1, y0 + at, deep, wide))
+    return [tuple(round(v, 1) for v in row) for row in out]  # type: ignore[misc]
+
+
 def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: float | None,
                  path_mask: str | None, projection: dict[str, tuple[float, float]] | None,
-                 z_range_cm: tuple[float, float], density_scale: float = 1.0) -> dict[str, Any]:
+                 z_range_cm: tuple[float, float], density_scale: float = 1.0,
+                 area: tuple[float, float, float, float] | None = None) -> dict[str, Any]:
     """Everything the graph builder needs, as plain data (also hashed into the signature).
 
     ``slots`` maps slot name -> {"entries": [(mesh, weight)], "proxy": bool}. Empty slots are dropped.
@@ -163,6 +185,7 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
         "graph": f"{graph_folder(slug)}/{graph_name(slug)}",
         "water_z_cm": None if water_z_cm is None else round(float(water_z_cm), 3),
         "path_mask": path_mask,
+        "border": ragged_border(*area) if area else [],
         "mask_transform": mask_texture_transform(projection) if (projection and path_mask) else None,
         "z_range_cm": (round(float(z_range_cm[0]), 3), round(float(z_range_cm[1]), 3)),
         "density_scale": float(density_scale),
@@ -388,6 +411,22 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         except Exception as exc:
             _log(f"PCG: water box coordinate space not set ({exc}).")
 
+    border = None
+    if plan["border"]:
+        points = []
+        for x, y, wide, deep in plan["border"]:
+            point = unreal.PCGPoint()
+            point.set_editor_property("transform", unreal.Transform(unreal.Vector(x, y, sum(plan["z_range_cm"]) / 2.0)))
+            point.set_editor_property("bounds_min", unreal.Vector(-wide, -deep, -1.0e5))
+            point.set_editor_property("bounds_max", unreal.Vector(wide, deep, 1.0e5))
+            point.set_editor_property("steepness", 1.0)
+            point.set_editor_property("density", 1.0)
+            points.append(point)
+        border, bs = g.node("PCGCreatePointsSettings", 0, 4)
+        _set_first_property(bs, ("points_to_create", "points"), points)
+        bs.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
+        bs.set_editor_property("cull_points_outside_volume", False)
+
     spawned = 0
     for row, br in enumerate(plan["branches"]):
         r = row * 2
@@ -403,7 +442,8 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         ss.set_editor_property("seed", int(br["seed"]))
         g.edge(landscape, sampler, "Surface")
         current = sampler
-        diffs = [n for n, use in ((path_tex, br["avoid_path"]), (water_box, br["avoid_water"])) if n is not None and use]
+        diffs = [n for n, use in ((path_tex, br["avoid_path"]), (water_box, br["avoid_water"]),
+                                   (border, br["slot"] in THINNED_SLOTS)) if n is not None and use]
         gap_layers = list(br.get("gap_layers") or ())
         if not gap_layers and br.get("clearing_gaps"):
             gap_layers = [(0.012, 220.0, 0.65, 1.55)]

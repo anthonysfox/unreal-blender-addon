@@ -47,6 +47,9 @@ WATER_MODULE_FILE = "ue5_water.py"
 SURROUNDINGS_MODULE_FILE = "ue5_surroundings.py"
 # With hills around the tile the water only has to reach under their shore.
 WATER_MARGIN_CM = 30000.0
+# Rivers and canyons run on across the whole land around the tile; everything else there stays above the water.
+RIVER_MARGIN_CM = 392000.0
+RIVER_LANDFORMS = ("VALLEY_RIVER", "CANYON_PLATEAU")
 MATERIAL_MODULE_FILE = "ue5_landscape_material.py"
 LIGHTING_MODULE_FILE = "ue5_lighting.py"
 ENGINE_PLANE_MESH = "/Engine/BasicShapes/Plane"
@@ -376,7 +379,8 @@ def _spawn_water(unreal: Any, plan: dict[str, Any], material: Any) -> Any:
     water_type = str((plan.get("layout_water") or {}).get("type") or "WATER").upper()
     sx, sy, sz = (float(v) for v in spec["scale"])
     if plan["surroundings"]:
-        margin = 2.0 * WATER_MARGIN_CM / ENGINE_PLANE_SIZE_CM
+        landform = ((plan.get("biome_spec") or {}).get("terrain") or {}).get("landform_type")
+        margin = 2.0 * (RIVER_MARGIN_CM if landform in RIVER_LANDFORMS else WATER_MARGIN_CM) / ENGINE_PLANE_SIZE_CM
         sx, sy = sx + margin, sy + margin
     elif water_type == "WATER":
         sx, sy = max(sx, 10000.0), max(sy, 10000.0)

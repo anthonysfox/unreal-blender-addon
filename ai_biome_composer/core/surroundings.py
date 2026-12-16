@@ -226,7 +226,7 @@ def _lava(x: np.ndarray, y: np.ndarray, seed: int) -> np.ndarray:
     return flow + crust * (1.2 + 2.2 * _smoothstep(0.5, 0.55, lobes))
 
 
-def _regional(spec: BiomeSpec, style: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _regional(spec: BiomeSpec, style: str, gorge: _Gorge | None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Heights above the plain and drained area, on the coarse and the fine grid."""
     seed, height = int(spec.terrain.seed), HILL_HEIGHT_M[spec.terrain.landform_type]
     half = float(spec.terrain.size) * 0.5
@@ -246,10 +246,9 @@ def _regional(spec: BiomeSpec, style: str) -> tuple[np.ndarray, np.ndarray, np.n
         low = _cones(x, y, height, seed) + 46.0 * massif * _smoothstep(120.0, 900.0, r) + grain * 10.0
         low, area = carve(low, cell, np.zeros_like(low), 8, strength=0.03, seed=seed, fixed=border | (r + (grain - 0.5) * 200.0 < half * 1.5))
     else:
-        valley = spec.terrain.landform_type in {"VALLEY_RIVER", "CANYON_PLATEAU"}
         # Rivers leave the map along the valley, or gather in the basin the tile sits in.
-        floor = np.abs(wx * 0.75 + x * 0.25 - _meander(y, half)) < 45.0 if valley else r + (grain - 0.5) * 260.0 < half * 1.9
-        rise = _smoothstep(60.0, 1300.0, np.abs(x)) if valley else _smoothstep(half * 2.0, 1500.0, r)
+        floor = np.abs(x - gorge.centre(y)) < 45.0 if gorge else r + (grain - 0.5) * 260.0 < half * 1.9
+        rise = _smoothstep(120.0, 1300.0, np.abs(x - gorge.centre(y))) if gorge else _smoothstep(half * 2.0, 1500.0, r)
         uplift = (0.10 + rise) * (0.35 + 1.5 * _smoothstep(0.30, 0.72, massif)) * (1.0 - _smoothstep(0.8, 1.0, r / REACH_M) * 0.6)
         low, area = carve(grain * 40.0 + rise * 30.0 * grain, cell, uplift * 9.0, 110, strength=0.10, seed=seed, fixed=border | floor)
     low = low - float(np.median(low[r < half * 1.6]))
@@ -272,8 +271,42 @@ def _regional(spec: BiomeSpec, style: str) -> tuple[np.ndarray, np.ndarray, np.n
     return low, cut, area, farea
 
 
-def _meander(y: np.ndarray, half: float) -> np.ndarray:
-    return 0.22 * half * np.sin(y / half * 2.2) / (1.0 + np.abs(y) / (6.0 * half)) + 150.0 * np.sin(y / 700.0) * _smoothstep(half, 900.0, np.abs(y))
+class _Gorge:
+    """The tile's own river or canyon, carried on past both edges it leaves through, across the whole map."""
+
+    def __init__(self, z_grid: np.ndarray, half: float, seed: int) -> None:
+        self.half, self.seed, self.turn = half, seed, seed % 7
+        self.across = np.linspace(-half, half, z_grid.shape[1])
+        k = max(3, z_grid.shape[1] // 100)
+        self.cuts = []
+        for row in (z_grid[0], z_grid[-1]):  # +y edge, -y edge
+            cut = np.convolve(np.pad(row.astype(np.float64), k, mode="edge"), np.ones(2 * k + 1) / (2 * k + 1), mode="valid")
+            low = np.maximum(np.percentile(cut, 35) - cut, 0.0)
+            self.cuts.append((cut, float((self.across * low).sum() / max(low.sum(), 1e-9))))
+        self.rim = float(np.median([np.percentile(cut, 75) for cut, _ in self.cuts]))
+
+    def centre(self, y: np.ndarray) -> np.ndarray:
+        """Where the river runs (x) at this y: straight out of the tile, then in ever wider bends."""
+        out = np.maximum(np.abs(y) - self.half, 0.0)
+        side = np.where(y >= 0.0, 1.0, -1.0)
+        bends = (95.0 * np.sin(out / 210.0 + side * self.turn) * _smoothstep(0.0, 500.0, out)
+                 + 330.0 * np.sin(out / 840.0 + 1.3 * side) * _smoothstep(100.0, 1500.0, out))
+        start = np.where(y >= 0.0, self.cuts[0][1], self.cuts[1][1])
+        inside = self.cuts[1][1] + (self.cuts[0][1] - self.cuts[1][1]) * np.clip(0.5 + y / (2 * self.half), 0.0, 1.0)
+        return np.where(out > 0.0, start + bends, inside)
+
+    def height(self, x: np.ndarray, y: np.ndarray, spacing: np.ndarray) -> np.ndarray:
+        """Height of the gorge's floor and walls; far above the land once clear of it."""
+        out = np.maximum(np.abs(y) - self.half, 0.0)
+        wild = _smoothstep(10.0, 160.0, out)
+        bays = (_fbm_2d(x / 130.0, y / 130.0, octaves=3, seed=self.seed + 501) - 0.5) * 85.0  # side bays and spurs
+        ribs = (_fbm_2d(x / 34.0, y / 34.0, octaves=2, seed=self.seed + 502, ridged=True) - 0.4) * 16.0
+        ribs *= 1.0 - _smoothstep(2.5, 6.0, spacing)  # finer than the mesh would only fold into slivers
+        wide = 1.0 + wild * 1.5 * _fbm_2d(y / 420.0, y * 0.0 + 3.3, octaves=2, seed=self.seed + 503)
+        off = (x - self.centre(y) + wild * (bays + ribs)) / wide
+        top, bottom = (np.interp(off + mid, self.across, cut) for cut, mid in self.cuts)
+        wall = np.where(y >= 0.0, top, bottom)
+        return wall + 0.9 * np.maximum(np.abs(off) - 0.62 * self.half, 0.0)
 
 
 def build_surroundings(spec: BiomeSpec, z_grid: np.ndarray, water_z: float | None) -> dict[str, Any] | None:
@@ -300,7 +333,8 @@ def build_surroundings(spec: BiomeSpec, z_grid: np.ndarray, water_z: float | Non
     y = outward[None, :, 1] * (radius[None] + dist)
     at, r = np.dstack([x, y]), np.hypot(x, y)
 
-    low, fine, area, farea = _regional(spec, style)
+    gorge = _Gorge(z_grid, half, seed) if spec.terrain.landform_type in {"VALLEY_RIVER", "CANYON_PLATEAU"} else None
+    low, fine, area, farea = _regional(spec, style, gorge)
     near = _smoothstep(FINE_HALF_M * 0.92, FINE_HALF_M * 0.65, r)
     land = _sample_smooth(low, REACH_M + half, at) * (1.0 - near) + _sample_smooth(fine, FINE_HALF_M, at) * near
     drained = np.log10(_sample(area, REACH_M + half, at)) * (1.0 - near) + np.log10(_sample(farea, FINE_HALF_M, at)) * near
@@ -315,8 +349,10 @@ def build_surroundings(spec: BiomeSpec, z_grid: np.ndarray, water_z: float | Non
         rock = _smoothstep(2.0, 14.0, land)
         land = land + _dunes(x, y, spacing, seed) * (1.0 - rock)
     elif style == VOLCANIC:
-        land = land + _lava(x, y, seed) * (1.0 - _smoothstep(8.0, 24.0, spacing))
-    base = float(np.median(edge_z)) if water_z is None else float(water_z) + 3.0
+        # The tile is smoother than fresh lava: let flows reach it raggedly, not along its outline.
+        ragged = dist + (_fbm_2d(x / 55.0, y / 55.0, octaves=3, seed=seed + 65) - 0.5) * 150.0
+        land = land + _lava(x, y, seed) * (1.0 - _smoothstep(8.0, 24.0, spacing)) * _smoothstep(5.0, 110.0, ragged)
+    base = gorge.rim if gorge else float(np.median(edge_z)) if water_z is None else float(water_z) + 3.0
     if style == ARID:
         base -= float(np.mean(land[1]))
     ranges = _fbm_2d(x / 3600.0 + 1.7, y / 3600.0, octaves=5, seed=seed + 401, ridged=True)
@@ -329,14 +365,29 @@ def build_surroundings(spec: BiomeSpec, z_grid: np.ndarray, water_z: float | Non
         floor = float(water_z) + 1.0 + 2.0 * _smoothstep(20.0, 150.0, dist)
         land = floor + 5.0 * np.logaddexp(0.0, (land - floor) / 5.0)
 
+    in_gorge = np.zeros_like(land)
+    if gorge:
+        cut = gorge.height(x, y, spacing) + grit
+        in_gorge = _smoothstep(0.0, 1.5, land - cut)
+        land = np.minimum(land, cut)
+
     # Join: the mismatch at the edge relaxes outward, each wave of it over its own length.
     freq = np.fft.rfftfreq(n) * n
     fade = np.exp(-freq[None] * np.log1p(np.maximum(dist, 0.0) / half) * 1.1)
     fade = fade * np.exp(-np.maximum(dist, 0.0) / (half * 2.4))
     z = land + np.fft.irfft(np.fft.rfft(edge_z - land[1])[None] * fade, n=n, axis=1)
+    # Carry the tile's slope over the edge as well as its height, or its outline shows as a crease.
+    inside, first = 3.0, int(np.searchsorted(dist[:, 0], 3.0))
+    slope_in = (edge_z - _sample(z_grid, half, edge - outward * inside)) / inside
+    slope_out = (z[first] - edge_z) / dist[first, 0]
+    # Broad slopes only: following every bump would draw streaks fanning out from the tile.
+    bend = np.fft.irfft(np.fft.rfft(np.clip(slope_in - slope_out, -0.5, 0.5)) * np.exp(-(freq / 7.0) ** 2), n=n)
+    run = np.maximum(dist, 0.0)
+    z = z + bend[None] * run * np.exp(-run / 16.0)
     if water_z is not None:
-        z = np.maximum(z, float(water_z) + (edge_z - float(water_z)) * (1.0 - _smoothstep(0.0, 140.0, dist))
+        dry = np.maximum(z, float(water_z) + (edge_z - float(water_z)) * (1.0 - _smoothstep(0.0, 140.0, dist))
                        + 1.2 * _smoothstep(60.0, 150.0, dist) - 400.0 * (1.0 - _smoothstep(60.0, 150.0, dist)))
+        z = z * in_gorge + dry * (1.0 - in_gorge)
     z[1] = edge_z - 0.04
     z[0] = _sample(z_grid, half, at[0]) - 0.8
 

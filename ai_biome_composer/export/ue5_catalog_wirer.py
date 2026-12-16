@@ -535,6 +535,11 @@ def rock_piles_to_boulders(slots: dict[str, dict[str, Any]], size_cm: Any) -> di
     return out
 
 
+def _has_land_around(unreal: Any, slug: str) -> bool:
+    label = f"AI_Biome_{slug}_Surroundings"
+    return any(a.get_actor_label() == label for a in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors())
+
+
 def _mesh_size(unreal: Any, path: str) -> tuple[float, float]:
     mesh = unreal.EditorAssetLibrary.load_asset(path)
     if not isinstance(mesh, unreal.StaticMesh):
@@ -593,7 +598,7 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
     slots = rock_piles_to_boulders(slots, lambda path: _mesh_size(unreal, path))
     plan = scatter.scatter_plan(slug, slots, water_z_cm=_water_z(unreal, scatter, tag), path_mask=mask_path,
                                 projection=projection, z_range_cm=(origin.z - half.z, origin.z + half.z),
-                                density_scale=density_scale)
+                                density_scale=density_scale, area=(*min_xy, *max_xy) if _has_land_around(unreal, slug) else None)
     _seat_rocks(unreal, scatter, mat_mod, landscape, slug, plan)
     graph, rebuilt = scatter.ensure_scatter_graph(unreal, plan)
     volume = scatter.ensure_volume(unreal, plan, graph, ((origin.x, origin.y, origin.z), (half.x, half.y, half.z)))

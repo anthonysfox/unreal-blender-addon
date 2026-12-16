@@ -10,7 +10,7 @@ from typing import Any
 
 CONTENT_ROOT = "/Game/AIBiome"
 MATERIAL_NAME = "M_AIBiome_Surroundings"
-GRAPH_VERSION = "3"
+GRAPH_VERSION = "7"
 VERSION_TAG = "AIBiomeSurroundingsGraph"
 TREE_KINDS = 5
 TREE_MIN_HEIGHT_CM = 900.0
@@ -147,7 +147,7 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any) -> None:
     # 0 at the tile edge, 1 well outside it.
     centre = g.mask(vector("TileCentre", (0.0, 0.0, 0.0)), "rg", 1)
     away = g.op("MaterialExpressionDistance", 2, {"A": xy, "B": centre})
-    fade = g.sat(g.div(g.sub(away, scalar("TileRadius", 11000.0), 3), scalar("FadeLength", 22000.0), 4), 5)
+    fade = g.sat(g.div(g.sub(away, scalar("TileRadius", 11000.0), 3), scalar("FadeLength", 9000.0), 4), 5)
 
     # The tile's ground at three sizes, so neither the texel grid nor the repeat shows from any height.
     luma = g.const3(mat_mod.LUMA, 1)
@@ -157,6 +157,16 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any) -> None:
     tint = g.param("Ground_Tint")
     hue = g.div(tint, g.max(g.dot(tint, luma, 5), 0.02, 6), 7)
     tex = g.lerp(g.lerp(sizes[0], sizes[1], g.lerp(0.35, 0.7, off, 3), 5), sizes[2], g.mul(distant, 0.6, 4), 6)
+    # Right at the tile, its exact surface: same texture mix, sheen and shading, so no outline shows in flat light.
+    uv_tile = g.mul(uv, g.param("MacroTilingScale"), 3)
+    patch = g.sat(g.mul(g.noise(xyz, mat_mod.MACRO_NOISE_SCALE, 3, 1), g.param("MacroBlendStrength"), 2), 3)
+
+    def like_tile(name: str, channel: str) -> Any:
+        return g.lerp((g.texture(name, uv, 4), channel), (g.texture(name, uv_tile, 4), channel), patch, 5)
+
+    tex = g.lerp(like_tile("Ground_BaseColor", "RGB"), tex, fade, 7)
+    sheen = g.max(g.mul(like_tile("Ground_ORM", "G"), g.param("Ground_RoughnessMult"), 6), g.param("DryRoughnessMin"), 7)
+    shade = like_tile("Ground_ORM", "R")
     ground = g.mul(tex, g.lerp(1.0, hue, g.param("TextureTintStrength"), 8), 9)
     land = g.lerp(vector("Lowland", (0.06, 0.09, 0.04)), vector("Midland", (0.12, 0.13, 0.08)), broad, 3)
     color = g.lerp(ground, g.mul(land, g.lerp(0.75, 1.25, fine, 2), 4), g.mul(fade, scalar("FarMix", 0.5), 6), 10)
@@ -191,7 +201,12 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any) -> None:
     detail = g.clamp(g.div(grain, g.max(g.dot(average, luma, 5), 0.02, 6), 8), 0.35, 1.9, 9)
     detail = g.lerp(detail, g.lerp(0.72, 1.28, g.noise(xyz, 0.0007, 5, 1), 2), g.lerp(0.25, 0.85, distant, 4), 10)
     beds = g.noise(g.mul(xyz, g.const3((0.02, 0.02, 1.0), 1), 2), 0.0011, 4, 3)  # level bands through the whole land
-    rock = g.mul(g.mul(vector("Rock", (0.2, 0.2, 0.2)), detail, 10),
+    # Beside the tile it is the tile's own cliff colour; the recipe's takes over with distance.
+    cliff_tint = g.param("Cliff_Tint")
+    cliff_hue = g.div(cliff_tint, g.max(g.dot(cliff_tint, luma, 5), 0.02, 6), 7)
+    tile_rock = g.mul(average, g.lerp(1.0, cliff_hue, g.param("TextureTintStrength"), 8), 9)
+    tone = g.lerp(tile_rock, vector("Rock", (0.2, 0.2, 0.2)), g.sat(g.div(g.sub(away, 15000.0, 3), 110000.0, 4), 5), 10)
+    rock = g.mul(g.mul(tone, detail, 10),
                  g.lerp(1.0, g.lerp(0.55, 1.5, beds, 4), scalar("Strata", 0.35), 5), 11)
     rock = g.mul(rock, g.lerp(1.15, 0.7, hollow, 2), 12)
     bare_t = g.sat(g.mul(g.sub(g.add(bare, g.mul(g.sub(fine, 0.5, 2), 0.5, 3), 4), 0.35, 5), 3.0, 6), 7)
@@ -200,15 +215,20 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any) -> None:
     # Snow or pale summits: only high up, and not on faces too steep to hold it.
     high = g.sat(g.div(g.sub(g.add(height, g.mul(g.sub(middle, 0.5, 2), 9000.0, 3), 4), scalar("PeakStart", 20000.0), 5),
                        4500.0, 6), 7)
-    peak = g.mul(high, g.sat(g.mul(g.sub(up, g.lerp(0.62, 0.34, hollow, 2), 3), 5.0, 4), 5), 8)
+    # Peaks are nearly all steep, so snow also clings in gullies and in broken streaks across the faces.
+    hold = g.add(up, g.mul(g.sub(g.noise(g.mul(xyz, g.const3((1.0, 1.0, 2.6), 1), 2), 0.0006, 5, 3), 0.5, 4), 0.55, 5), 6)
+    peak = g.mul(high, g.sat(g.mul(g.sub(hold, g.lerp(0.50, 0.16, hollow, 2), 7), 4.0, 8), 9), 10)
     color = g.lerp(color, vector("Peak", (0.5, 0.5, 0.5)), peak, 14)
 
     bumps = g.lerp((g.texture("Ground_Normal", uv, 4), "RGB"), (g.texture("Ground_Normal", uv_mid, 4), "RGB"), off, 5)
     flat = g.max(g.mul(distant, 0.7, 4), g.max(g.mul(bare_t, 0.8, 8), peak, 9), 10)
     g.output(color, "MP_BASE_COLOR")
+    bumps = g.lerp(like_tile("Ground_Normal", "RGB"), bumps, fade, 6)
     g.output(g.lerp(bumps, g.const3((0.0, 0.0, 1.0), 4), flat, 11), "MP_NORMAL")
-    g.output(g.lerp(0.92, 0.7, peak, 9), "MP_ROUGHNESS")
-    g.output(g.lerp(0.2, 0.3, peak, 9), "MP_SPECULAR")
+    g.output(g.lerp(g.lerp(sheen, 0.92, g.max(fade, bare_t, 8), 9), 0.7, peak, 11), "MP_ROUGHNESS")
+    # Measured in the editor: the landscape renders with 0.5 whatever its DrySpecular says, so the edge must too.
+    g.output(g.lerp(0.5, 0.3, g.max(fade, peak, 10), 11), "MP_SPECULAR")
+    g.output(g.lerp(shade, 1.0, fade, 9), "MP_AMBIENT_OCCLUSION")
 
 
 def ensure_material(unreal: Any, mat_mod: Any, *, force: bool = False) -> Any:
@@ -245,8 +265,9 @@ def color_params(spec: dict[str, Any], top_z_cm: float, base_z_cm: float, wooded
         "Lowland": color("lowland_color", [0.12, 0.16, 0.08], 0.30 if wooded else 0.9 if bright else 0.45),
         "Midland": color("midland_color", [0.18, 0.18, 0.12], 0.42 if wooded else 0.9 if bright else 0.5),
         "Rock": color("cliff_color", [0.2, 0.2, 0.2], 0.8),
-        "Peak": color("peak_color", [0.5, 0.5, 0.5], 0.8),
-        "PeakStart": base_z_cm + (top_z_cm - base_z_cm) * ratio * 0.72,
+        "Peak": color("peak_color", [0.5, 0.5, 0.5], 0.95),
+        "PeakStart": base_z_cm + (top_z_cm - base_z_cm) * ratio * 0.6,
+        "FadeLength": 9000.0,
         "FarMix": 0.7 if wooded else 0.45 if not bright else 0.28 if spec.get("groundcover_style") == "VOLCANIC_RUBBLE" else 0.2,
         "Strata": 0.8 if spec.get("groundcover_style") == "ARID_SCRUB_PEBBLES" else 0.3,
     }
@@ -285,15 +306,17 @@ def match_ground(unreal: Any, mi: Any, landscape_mi: Any) -> None:
     """Copy the tile's ground texture and tint, so the two meet without a visible line."""
     mel = unreal.MaterialEditingLibrary
     if landscape_mi is not None:
-        for name in ("Ground_BaseColor", "Ground_Normal", "Cliff_BaseColor"):
+        for name in ("Ground_BaseColor", "Ground_Normal", "Ground_ORM", "Cliff_BaseColor"):
             tex = mel.get_material_instance_texture_parameter_value(landscape_mi, name)
             if tex is not None:
                 mel.set_material_instance_texture_parameter_value(mi, name, tex)
-        for name in ("Ground_Tiling", "Cliff_Tiling", "TextureTintStrength"):
+        for name in ("Ground_Tiling", "Cliff_Tiling", "TextureTintStrength", "MacroTilingScale", "MacroBlendStrength",
+                     "Ground_RoughnessMult", "DryRoughnessMin"):
             mel.set_material_instance_scalar_parameter_value(
                 mi, name, mel.get_material_instance_scalar_parameter_value(landscape_mi, name))
-        mel.set_material_instance_vector_parameter_value(
-            mi, "Ground_Tint", mel.get_material_instance_vector_parameter_value(landscape_mi, "Ground_Tint"))
+        for name in ("Ground_Tint", "Cliff_Tint"):
+            mel.set_material_instance_vector_parameter_value(
+                mi, name, mel.get_material_instance_vector_parameter_value(landscape_mi, name))
     mel.update_material_instance(mi)
     unreal.EditorAssetLibrary.save_loaded_asset(mi, False)
 
