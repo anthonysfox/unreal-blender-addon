@@ -113,6 +113,10 @@ def trees_folder(domain: str, biome: str) -> str:
     return f"{LIBRARY_ROOT}/{ue_name(domain)}/{ue_name(biome)}/Trees"
 
 
+def ferns_folder(domain: str, biome: str) -> str:
+    return f"{LIBRARY_ROOT}/{ue_name(domain)}/{ue_name(biome)}/Ferns"
+
+
 def _asset_tokens(asset: dict[str, Any]) -> set[str]:
     tokens = set(re.findall(r"[a-z0-9]+", str(asset.get("name") or "").lower()))
     for tag in asset.get("tags") or ():
@@ -271,7 +275,8 @@ def build_plan(catalog: dict[str, Any], biome: str, manifest: dict[str, Any] | N
     for patch_name in selection.get("skipped_patches") or ():
         warnings.append(f"Skipped flat ground-patch cutout {patch_name!r} from DebrisMeshes to avoid sloped-ground floating discs.")
     return {"biome": biome, "domain": domain, "root_path": root, "catalog_hash": catalog.get("content_hash"),
-            "layers": layers, "models": models, "trees_folder": trees_folder(domain, biome), "warnings": warnings}
+            "layers": layers, "models": models, "trees_folder": trees_folder(domain, biome),
+            "ferns_folder": ferns_folder(domain, biome), "warnings": warnings}
 
 
 def source_stamp(path: Path | str) -> str | None:
@@ -476,7 +481,8 @@ def _water_z(unreal: Any, scatter: Any, tag: str) -> float | None:
 
 
 def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str, list[list[str]]],
-                 tree_meshes: list[str], slug_hint: str | None, density_scale: float) -> dict[str, Any]:
+                 tree_meshes: list[str], slug_hint: str | None, density_scale: float,
+                 fern_meshes: list[str] | None = None) -> dict[str, Any]:
     landscape, slug = find_landscape(unreal, slug_hint)
     tag = f"AIBiome:{slug}"
     origin, half = landscape.get_actor_bounds(False)
@@ -492,6 +498,8 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
     proxy = not tree_meshes
     slots["TreeMeshes"] = {"entries": scatter.weighted_entries([[m] for m in tree_meshes] if tree_meshes
                                                                else [[scatter.TREE_PROXY_MESH]]), "proxy": proxy}
+    if fern_meshes:
+        slots["FernMeshes"] = {"entries": scatter.weighted_entries([[m] for m in fern_meshes])}
     plan = scatter.scatter_plan(slug, slots, water_z_cm=_water_z(unreal, scatter, tag), path_mask=mask_path,
                                 projection=projection, z_range_cm=(origin.z - half.z, origin.z + half.z),
                                 density_scale=density_scale)
@@ -551,19 +559,22 @@ def run(biome: str | None = None, *, catalog: str | None = None, manifest: str |
     for m in plan["models"]:
         slot_groups.setdefault(m["slot"], []).append(import_model(unreal, m, force_reimport, report))
 
-    # 3. Trees: baked Megaplants meshes, or the engine proxy.
+    # 3. Trees & Ferns: baked Megaplants meshes, or the engine proxy for trees.
     tree_meshes = select_variant_meshes(_static_meshes_in(unreal, plan["trees_folder"]), [])
+    fern_meshes = select_variant_meshes(_static_meshes_in(unreal, plan["ferns_folder"]), [])
     if not tree_meshes:
         _log(f"TREES: no Static Meshes in {plan['trees_folder']} yet, so TreeMeshes uses the engine cone proxy. "
              f"Bake Megaplants trees to Static Meshes in that folder and re-run this script to swap them in.")
     report["trees"] = {"folder": plan["trees_folder"], "meshes": tree_meshes, "proxy": not tree_meshes}
+    report["ferns"] = {"folder": plan["ferns_folder"], "meshes": fern_meshes}
     report["slots"] = {slot: sum(len(g) for g in groups) for slot, groups in slot_groups.items()}
 
     # 4. PCG scatter over the landscape.
     if pcg:
         scatter = _load_sibling(SCATTER_MODULE_FILE, "aibiome_pcg_scatter_wirer")
         try:
-            report["pcg"] = wire_scatter(unreal, scatter, mat_mod, slot_groups, tree_meshes, landscape, density_scale)
+            report["pcg"] = wire_scatter(unreal, scatter, mat_mod, slot_groups, tree_meshes, landscape, density_scale,
+                                         fern_meshes=fern_meshes)
         except WirerError as exc:
             report["pcg"] = {"skipped": str(exc)}
             _log(f"PCG skipped: {exc}")

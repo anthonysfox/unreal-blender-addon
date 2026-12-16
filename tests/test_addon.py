@@ -2982,6 +2982,7 @@ class TestUE5CatalogWirer(unittest.TestCase):
     def test_auto_selection_paths_and_warnings(self):
         plan = ue5_wirer.build_plan(self._catalog(), "woodland")
         self.assertEqual((plan["domain"], plan["trees_folder"]), ("nature", "/Game/BiomeLibrary/nature/woodland/Trees"))
+        self.assertEqual(plan["ferns_folder"], "/Game/BiomeLibrary/nature/woodland/Ferns")
         self.assertEqual(plan["layers"]["Ground"]["name"], "ground_b_soil")       # height map + 4K + name
         self.assertIsNone(plan["layers"]["Cliff"])
         self.assertEqual(plan["layers"]["Path"]["tiling"], 0.003333)
@@ -3084,10 +3085,11 @@ class TestUE5CatalogWirer(unittest.TestCase):
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", "GrassMeshes"])   # empty slots dropped
         tree, grass = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "6")
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "7")
         self.assertEqual((tree["proxy"], tree["scale"], tree["upright"]), (True, sc.TREE_PROXY_SCALE, True))
         self.assertEqual(grass["scale"], ((0.85, 0.85, 0.85), (1.75, 1.75, 1.75)))
         self.assertFalse(grass["self_prune"])
+        self.assertIn("FernMeshes", sc.SLOT_RULES)
         self.assertEqual(len(sc.SLOT_RULES["GrassMeshes"]["gap_layers"]), 1)
         self.assertEqual(len(sc.SLOT_RULES["BoulderMeshes"]["gap_layers"]), 1)
         self.assertAlmostEqual(grass["density"], sc.SLOT_RULES["GrassMeshes"]["density"] * 0.5)

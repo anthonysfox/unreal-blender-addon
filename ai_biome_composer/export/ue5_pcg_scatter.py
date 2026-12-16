@@ -27,11 +27,11 @@ import hashlib
 import json
 from typing import Any
 
-SCATTER_BUILD_VERSION = "6"
+SCATTER_BUILD_VERSION = "7"
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 CONTENT_ROOT = "/Game/AIBiome"
 ACTOR_TAG_PREFIX = "AIBiome:"
-SLOT_ORDER = ("TreeMeshes", "CliffMeshes", "BoulderMeshes", "DebrisMeshes", "GrassMeshes")
+SLOT_ORDER = ("TreeMeshes", "CliffMeshes", "BoulderMeshes", "DebrisMeshes", "FernMeshes", "GrassMeshes")
 WEIGHT_UNIT = 60                     # per-asset weight, split evenly across its variants (60 = lcm 1..6)
 WATER_MARGIN_CM = 15.0               # points this close above the water plane count as underwater
 PATH_KEEP_THRESHOLD = 0.5            # density after subtracting the path mask
@@ -40,7 +40,7 @@ PATH_KEEP_THRESHOLD = 0.5            # density after subtracting the path mask
 # the landscape normal's Z (1 = flat); extent = half-size of a point for self-pruning (cm);
 # sink = Z offset along the point's up axis (cm); upright = ignore the landscape tilt.
 SLOT_RULES: dict[str, dict[str, Any]] = {
-    "TreeMeshes": {"density": 0.012, "normal_z": (0.86, 1.0), "extent": 240.0, "scale": (0.65, 1.45),
+    "TreeMeshes": {"density": 0.024, "normal_z": (0.86, 1.0), "extent": 210.0, "scale": (0.75, 1.45),
                    "sink": (-25.0, -8.0), "looseness": 1.4, "self_prune": True, "tilt_deg": 0.0,
                    "upright": True, "avoid_path": True, "avoid_water": True, "seed": 1101},
     "CliffMeshes": {"density": 0.0022, "normal_z": (0.0, 0.72), "extent": 420.0, "scale": (0.5, 1.0),
@@ -54,6 +54,10 @@ SLOT_RULES: dict[str, dict[str, Any]] = {
                      "sink": (-16.0, -6.0), "looseness": 1.7, "self_prune": True, "tilt_deg": 5.0,
                      "gap_layers": ((0.012, 340.0, 0.75, 1.55),),
                      "upright": False, "avoid_path": True, "avoid_water": True, "seed": 4409},
+    "FernMeshes": {"density": 0.65, "normal_z": (0.78, 1.0), "extent": 50.0, "scale": (0.75, 1.45),
+                   "sink": (-6.0, -2.0), "looseness": 1.6, "self_prune": True, "tilt_deg": 8.0,
+                   "gap_layers": ((0.010, 260.0, 0.7, 1.4),),
+                   "upright": False, "avoid_path": True, "avoid_water": True, "seed": 4951},
     "GrassMeshes": {"density": 18.0, "normal_z": (0.76, 1.0), "extent": 12.0, "scale": (0.85, 1.75),
                     "sink": (-4.0, -1.0), "looseness": 1.6, "self_prune": False, "tilt_deg": 7.0,
                     "clearing_gaps": True, "gap_layers": ((0.008, 210.0, 0.7, 1.3),),
