@@ -27,7 +27,7 @@ import hashlib
 import json
 from typing import Any
 
-SCATTER_BUILD_VERSION = "5"
+SCATTER_BUILD_VERSION = "6"
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 CONTENT_ROOT = "/Game/AIBiome"
 ACTOR_TAG_PREFIX = "AIBiome:"
@@ -50,13 +50,13 @@ SLOT_RULES: dict[str, dict[str, Any]] = {
                       "sink": (-45.0, -15.0), "looseness": 1.6, "self_prune": True, "tilt_deg": 14.0,
                       "gap_layers": ((0.008, 450.0, 0.8, 1.6),),
                       "upright": False, "avoid_path": True, "avoid_water": False, "seed": 3307},
-    "DebrisMeshes": {"density": 0.14, "normal_z": (0.86, 1.0), "extent": 75.0, "scale": (0.75, 1.35),
-                     "sink": (-7.0, -2.0), "looseness": 1.7, "self_prune": True, "tilt_deg": 6.0,
+    "DebrisMeshes": {"density": 0.14, "normal_z": (0.93, 1.0), "extent": 75.0, "scale": (0.75, 1.35),
+                     "sink": (-16.0, -6.0), "looseness": 1.7, "self_prune": True, "tilt_deg": 5.0,
                      "gap_layers": ((0.012, 340.0, 0.75, 1.55),),
                      "upright": False, "avoid_path": True, "avoid_water": True, "seed": 4409},
-    "GrassMeshes": {"density": 9.0, "normal_z": (0.76, 1.0), "extent": 12.0, "scale": (0.95, 1.85),
-                    "sink": (-4.0, -1.0), "looseness": 2.0, "self_prune": False, "tilt_deg": 7.0,
-                    "clearing_gaps": True, "gap_layers": ((0.014, 280.0, 0.7, 1.6), (0.045, 120.0, 0.6, 1.4)),
+    "GrassMeshes": {"density": 18.0, "normal_z": (0.76, 1.0), "extent": 12.0, "scale": (0.85, 1.75),
+                    "sink": (-4.0, -1.0), "looseness": 1.6, "self_prune": False, "tilt_deg": 7.0,
+                    "clearing_gaps": True, "gap_layers": ((0.008, 210.0, 0.7, 1.3),),
                     "upright": False, "avoid_path": True, "avoid_water": True, "seed": 5501},
 }
 # Engine proxy for an empty Trees folder: the 100 cm cone stretched to a ~3.5 m x 10 m conifer.

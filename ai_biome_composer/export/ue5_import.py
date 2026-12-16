@@ -368,7 +368,11 @@ def _spawn_water(unreal: Any, plan: dict[str, Any]) -> Any:
     comp.set_static_mesh(unreal.EditorAssetLibrary.load_asset(ENGINE_PLANE_MESH))
     comp.set_material(0, _ensure_water_material(unreal))
     comp.set_editor_property("cast_shadow", False)
-    actor.set_actor_scale3d(unreal.Vector(*spec["scale"]))
+    water_type = str((plan.get("layout_water") or {}).get("type") or "WATER").upper()
+    sx, sy, sz = (float(v) for v in spec["scale"])
+    if water_type == "WATER":
+        sx, sy = max(sx, 10000.0), max(sy, 10000.0)
+    actor.set_actor_scale3d(unreal.Vector(sx, sy, sz))
     _tag_actor(unreal, actor, plan, spec["label"])
     return actor
 

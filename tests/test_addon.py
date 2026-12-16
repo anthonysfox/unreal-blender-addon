@@ -3084,11 +3084,11 @@ class TestUE5CatalogWirer(unittest.TestCase):
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", "GrassMeshes"])   # empty slots dropped
         tree, grass = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "5")
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "6")
         self.assertEqual((tree["proxy"], tree["scale"], tree["upright"]), (True, sc.TREE_PROXY_SCALE, True))
-        self.assertEqual(grass["scale"], ((0.95, 0.95, 0.95), (1.85, 1.85, 1.85)))
+        self.assertEqual(grass["scale"], ((0.85, 0.85, 0.85), (1.75, 1.75, 1.75)))
         self.assertFalse(grass["self_prune"])
-        self.assertEqual(len(sc.SLOT_RULES["GrassMeshes"]["gap_layers"]), 2)
+        self.assertEqual(len(sc.SLOT_RULES["GrassMeshes"]["gap_layers"]), 1)
         self.assertEqual(len(sc.SLOT_RULES["BoulderMeshes"]["gap_layers"]), 1)
         self.assertAlmostEqual(grass["density"], sc.SLOT_RULES["GrassMeshes"]["density"] * 0.5)
         self.assertTrue(grass["avoid_path"] and grass["avoid_water"])
@@ -3126,11 +3126,11 @@ class TestUE5CatalogWirer(unittest.TestCase):
 
     def test_ue5_lighting_plan_and_cli_flags(self):
         defaults = ue5_lighting.lighting_plan(None, biome_name="woodland")
-        self.assertEqual(defaults["sun_pitch_deg"], -22.0)
-        self.assertEqual(defaults["sun_intensity_lux"], 5.5)
-        self.assertEqual(defaults["fog_density"], 0.012)
-        self.assertEqual(defaults["exposure_bias"], -0.5)
-        self.assertEqual((defaults["exposure_min_ev100"], defaults["exposure_max_ev100"]), (0.2, 1.6))
+        self.assertEqual(defaults["sun_pitch_deg"], -20.0)
+        self.assertEqual(defaults["sun_intensity_lux"], 8.5)
+        self.assertEqual(defaults["fog_density"], 0.015)
+        self.assertEqual(defaults["exposure_bias"], 0.35)
+        self.assertEqual((defaults["exposure_min_ev100"], defaults["exposure_max_ev100"]), (0.0, 2.0))
 
         clamped = ue5_lighting.lighting_plan({
             "biome_name": "Alpine",
@@ -3145,10 +3145,10 @@ class TestUE5CatalogWirer(unittest.TestCase):
         })
         self.assertEqual(clamped["sun_pitch_deg"], -38.0)
         self.assertEqual(clamped["sun_yaw_deg"], 270.0)
-        self.assertEqual(clamped["sun_intensity_lux"], 7.5)
+        self.assertEqual(clamped["sun_intensity_lux"], 11.0)
         self.assertEqual(clamped["fog_density"], 0.035)
         self.assertEqual(clamped["fog_height_falloff"], 0.85)
-        self.assertEqual(clamped["exposure_bias"], -1.2)
+        self.assertEqual(clamped["exposure_bias"], -0.8)
 
         self.assertFalse(ue5_import.parse_args(["--no-lighting"])["lighting"])
         self.assertTrue(ue5_import.parse_args([])["lighting"])
