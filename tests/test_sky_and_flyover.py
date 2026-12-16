@@ -147,11 +147,102 @@ class TestFlyover(unittest.TestCase):
         self.assertLess(sum(off) / len(off), 4500.0)
 
     def test_valley_flight_keeps_a_drones_pace_over_the_tile(self):
-        places = [p for _, p, _ in self.flight("Follow the valley", water_z=-500.0)]
+        flight = self.flight("Follow the valley", water_z=-500.0)
+        places = [p for _, p, _ in flight]
+        turns = [r for _, _, r in flight]
         pace = [math.hypot(b[0] - a[0], b[1] - a[1]) / fly.KEY_SECONDS for a, b in zip(places, places[1:])]
+        mid_pace = pace[len(pace) // 4: 3 * len(pace) // 4]
         self.assertLess(max(pace), fly.VALLEY_CM_PER_S * 1.35)
-        self.assertGreater(min(pace), fly.VALLEY_CM_PER_S * 0.6)
+        self.assertGreater(min(mid_pace), fly.VALLEY_CM_PER_S * 0.75)
+        self.assertLess(pace[0], min(mid_pace))
+        self.assertLess(pace[-1], min(mid_pace))
         self.assertLess(min(math.hypot(p[0], p[1]) for p in places), 7000.0)
+        self.assertTrue(all(abs(r[0]) <= 7.51 for r in turns))
+        self.assertLess(abs(turns[0][0]), 1.5)
+        self.assertLess(abs(turns[-1][0]), 1.5)
+
+    def test_render_cvar_map_merges_overrides(self):
+        base = fly.render_cvar_map()
+        for key in ("foliage.ForceLOD", "r.ForceLOD", "r.Nanite.MaxPixelsPerEdge",
+                    "r.RayTracing.Culling.Radius", "foliage.CullDistanceScale"):
+            self.assertIn(key, base)
+        merged = fly.render_cvar_map({"r.ForceLOD": 1, "custom.CVar": 2.5})
+        self.assertEqual(merged["r.ForceLOD"], 1.0)
+        self.assertEqual(merged["custom.CVar"], 2.5)
+        self.assertEqual(base["r.ForceLOD"], 0.0)
+
+
+class TestFlightWeatherAndSurroundings(unittest.TestCase):
+    def test_flight_weather_avoids_clumpy_snow_and_applies_to_world(self):
+        self.assertGreaterEqual(uds.FLIGHT_WEATHER["CollisionPathBufferLength"], 16000)
+        self.assertLess(uds.FLIGHT_WEATHER["SnowParticleSpawnCount"], 120000.0)
+        self.assertEqual(uds.FLIGHT_WEATHER["WindFogIntensityFromSnow"], 0.0)
+
+        class CollisionMode:
+            def __init__(self, val):
+                self.val = val
+
+        CollisionMode.SIMPLE_COLLISION = CollisionMode(0)
+        CollisionMode.NO_COLLISION = CollisionMode(2)
+        state = {
+            "TimeOfDay": 820.0,
+            "Snow": 5.0,
+            "ParticleCollisionMode": CollisionMode.SIMPLE_COLLISION,
+            "CollisionPathBufferLength": 2000,
+            "SnowParticleSpawnCount": 20000.0,
+            "RefreshSettings": False,
+        }
+        called = []
+
+        class FakeActor:
+            def __init__(self, cls_name):
+                self._cls = cls_name
+
+            def get_class(self):
+                return types.SimpleNamespace(get_name=lambda: self._cls)
+
+            def get_editor_property(self, name):
+                return state[name]
+
+            def set_editor_property(self, name, val, _mode=None):
+                state[name] = val
+
+            def set_shared_weather_particle_parameters(self):
+                called.append("shared")
+
+            def update_active_variables(self):
+                called.append("active")
+
+            def update_static_variables(self):
+                called.append("static")
+
+        actors = [FakeActor(f"{uds.SKY_CLASS}_C"), FakeActor(f"{uds.WEATHER_CLASS}_C")]
+        unreal = types.SimpleNamespace(
+            Actor=object,
+            PropertyAccessChangeNotifyMode=types.SimpleNamespace(NEVER="never"),
+            GameplayStatics=types.SimpleNamespace(get_all_actors_of_class=lambda _w, _cls: actors),
+        )
+        ok = uds.apply_flight_weather_in_world(unreal, object(), sky_override=sky.look("Snowfall"))
+        self.assertTrue(ok)
+        self.assertEqual(state["ParticleCollisionMode"], CollisionMode.NO_COLLISION)
+        self.assertEqual(state["CollisionPathBufferLength"], uds.FLIGHT_WEATHER["CollisionPathBufferLength"])
+        self.assertTrue(state["RefreshSettings"])
+        self.assertIn("shared", called)
+
+    def test_near_spots_taper_smoothly_beyond_tile(self):
+        surr = load("ue5_surroundings")
+        scatter = load("ue5_pcg_scatter")
+        self.assertGreaterEqual(surr.NEAR_REACH_CM, 10000.0)
+        heights = lambda x, y: 0.0 if max(abs(x), abs(y)) <= 30000.0 else None
+        slots = {
+            "GrassMeshes": {"entries": [("/Game/M/Grass", 10)], "density": 1.0},
+            "FernMeshes": {"entries": [("/Game/M/Fern", 10)], "density": 1.0},
+        }
+        spots = surr.near_spots(None, heights, 5000.0, slots, scatter.SLOT_RULES, None, 7)
+        grass = spots[("GrassMeshes", "/Game/M/Grass")]
+        inner = [p for p in grass if 5030.0 <= max(abs(p[0]), abs(p[1])) <= 8000.0]
+        outer = [p for p in grass if max(abs(p[0]), abs(p[1])) >= 13000.0]
+        self.assertGreater(len(inner), len(outer))
 
     def test_it_still_works_with_only_the_tile(self):
         small = lambda x, y: 100.0 if max(abs(x), abs(y)) <= 7000 else None

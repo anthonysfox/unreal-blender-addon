@@ -23,10 +23,21 @@ WEATHER_PROPS = {"clouds": "CloudCoverage", "fog": "Fog", "dust": "Dust", "rain"
 
 # Ultra Dynamic Sky drops snow and rain in a small box around someone walking. A flying camera leaves that box before
 # anything has fallen into view, so a render uses a larger, fuller one, with nothing right in front of the lens.
-FLIGHT_WEATHER = {"MaxSpawnDistance": 6000.0, "SpawnBoxHeight": 3000.0, "SnowParticleSpawnCount": 160000.0,
-                  "RainParticleSpawnCount": 120000.0, "SnowFlakesScale": 2.2, "RainDropsScale": 1.5,
-                  "MinimumParticleDistance": 500.0, "WeatherParticleMotionStretch": 0.4,
-                  "ParticleSpriteMotionBlurWithCameraMovement": 0.2}
+FLIGHT_WEATHER = {
+    "MaxSpawnDistance": 4200.0,
+    "SpawnBoxHeight": 2000.0,
+    "CollisionPathBufferLength": 32000,
+    "CollisionPathBufferPeriod": 1.0,
+    "SnowParticleSpawnCount": 85000.0,
+    "RainParticleSpawnCount": 75000.0,
+    "SnowFlakesScale": 1.95,
+    "RainDropsScale": 1.35,
+    "MinimumParticleDistance": 400.0,
+    "WeatherParticleMotionStretch": 0.12,
+    "ParticleSpriteMotionBlurWithCameraMovement": 0.0,
+    "SnowExtraAmbientLight": 0.45,
+    "WindFogIntensityFromSnow": 0.0,
+}
 
 
 def _rules() -> Any:
@@ -184,6 +195,19 @@ def apply(unreal: Any, sky: dict[str, float]) -> dict[str, Any]:
     return {"sky": rules.clean_sky(sky), "missing": missing}
 
 
+def _disable_particle_collision(weather: Any, quiet: Any, before: dict[str, Any] | None = None) -> None:
+    """Switch UDW particles off CPU collision path buffers so high-speed drone flights don't sheet."""
+    try:
+        current = weather.get_editor_property("ParticleCollisionMode")
+        enum_val = getattr(type(current), "NO_COLLISION", None)
+        if enum_val is not None and current != enum_val:
+            if before is not None:
+                before["ParticleCollisionMode"] = current
+            weather.set_editor_property("ParticleCollisionMode", enum_val, quiet)
+    except Exception:
+        pass
+
+
 def weather_for_flight(unreal: Any) -> Callable[[], None]:
     """Make falling weather fill the view of a moving camera. Returns what puts the level's own settings back.
 
@@ -191,6 +215,8 @@ def weather_for_flight(unreal: Any) -> Callable[[], None]:
     """
     weather, quiet = actor_of(unreal, WEATHER_CLASS), unreal.PropertyAccessChangeNotifyMode.NEVER
     before: dict[str, Any] = {}
+    if weather is not None:
+        _disable_particle_collision(weather, quiet, before)
     for name, value in FLIGHT_WEATHER.items() if weather is not None else ():
         try:
             now = weather.get_editor_property(name)
@@ -224,6 +250,68 @@ def refresh(unreal: Any) -> None:
             main.set_editor_property("RefreshSettings", True)
 
     state["handle"] = unreal.register_slate_post_tick_callback(_tick)
+
+
+def find_actors_in_world(unreal: Any, world: Any, name: str) -> list[Any]:
+    """All actors of blueprint class ``<name>_C`` inside ``world`` (editor or Play In Editor)."""
+    if world is None:
+        return [a for a in _actors(unreal) if a.get_class().get_name() == f"{name}_C"]
+    actors = unreal.GameplayStatics.get_all_actors_of_class(world, unreal.Actor)
+    return [a for a in actors if a.get_class().get_name() == f"{name}_C"]
+
+
+def apply_flight_weather_in_world(unreal: Any, world: Any, *, sky_override: dict[str, float] | None = None,
+                                  weather_overrides: dict[str, Any] | None = None) -> bool:
+    """Apply sky state and flight-weather overrides directly inside ``world`` (used in PIE renders)."""
+    main = next(iter(find_actors_in_world(unreal, world, SKY_CLASS)), None)
+    weather = next(iter(find_actors_in_world(unreal, world, WEATHER_CLASS)), None)
+    if main is None and weather is None:
+        return False
+    quiet = unreal.PropertyAccessChangeNotifyMode.NEVER
+    if sky_override is not None:
+        if weather is not None:
+            for prop, val in weather_settings(sky_override).items():
+                try:
+                    weather.set_editor_property(prop, val, quiet)
+                except Exception:
+                    continue
+        if main is not None:
+            for prop, val in sky_settings(sky_override).items():
+                try:
+                    main.set_editor_property(prop, val, quiet)
+                except Exception:
+                    continue
+    if weather is not None:
+        overrides = FLIGHT_WEATHER if weather_overrides is None else weather_overrides
+        if overrides:
+            _disable_particle_collision(weather, quiet)
+        for prop, val in overrides.items():
+            try:
+                weather.set_editor_property(prop, val, quiet)
+            except Exception:
+                continue
+        for method in (
+            "static_properties_snow",
+            "static_properties_rain",
+            "static_properties_shared_particles",
+            "set_shared_weather_particle_parameters",
+            "update_active_variables",
+            "update_static_variables",
+        ):
+            try:
+                if hasattr(weather, method):
+                    getattr(weather, method)()
+            except Exception:
+                try:
+                    weather.call_method(method)
+                except Exception:
+                    pass
+    if main is not None:
+        try:
+            main.set_editor_property("RefreshSettings", True)
+        except Exception:
+            pass
+    return True
 
 
 def read(unreal: Any) -> dict[str, float] | None:

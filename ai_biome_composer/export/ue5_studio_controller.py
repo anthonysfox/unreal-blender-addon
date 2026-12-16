@@ -1441,17 +1441,7 @@ class StudioSession:
             raise RuntimeError("Save the level first (File > Save All), so the render shows what you see.")
         folder = self._hills_file(slug).parents[1] / "renders"
         folder.mkdir(parents=True, exist_ok=True)
-        restore = self._sky().weather_for_flight(unreal)
-
-        def _done(ok: bool) -> None:
-            restore()
-            on_done(ok, str(folder))
-
-        try:
-            self._flights().render(unreal, slug, folder, _done)
-        except Exception:
-            restore()
-            raise
+        self._flights().render(unreal, slug, folder, lambda ok: on_done(ok, str(folder)))
         return str(folder)
 
     def profile_frame(self, on_done: Callable[[dict[str, Any], str], None]) -> None:

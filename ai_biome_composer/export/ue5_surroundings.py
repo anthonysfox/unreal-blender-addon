@@ -440,10 +440,11 @@ def rock_spots(placement: Any, heights: Any, tile: float, shapes: dict[str, dict
     return out
 
 
-NEAR_REACH_CM = 7000.0  # small plants thin out over this distance beyond the tile
+NEAR_REACH_CM = 12000.0  # small plants thin out over this distance beyond the tile
 NEAR_KINDS: dict[str, tuple[float, int]] = {  # plants per m^2 right at the tile, and how many kinds of them
-    "GrassMeshes": (1.1, 8), "FernMeshes": (0.22, 5), "PlantMeshes": (0.18, 6), "PebbleMeshes": (0.22, 4), "LeafMeshes": (0.05, 3),
-    "ShrubMeshes": (0.03, 6), "ScrubMeshes": (0.025, 3), "DeadwoodMeshes": (0.005, 3)}
+    "GrassMeshes": (2.2, 8), "FernMeshes": (0.42, 5), "PlantMeshes": (0.38, 6), "PebbleMeshes": (0.32, 4),
+    "LeafMeshes": (0.12, 3), "ShrubMeshes": (0.04, 6), "ScrubMeshes": (0.03, 3), "DeadwoodMeshes": (0.008, 3),
+}
 
 
 def near_spots(placement: Any, heights: Any, tile: float, slots: dict[str, dict[str, Any]], rules: dict[str, dict[str, Any]],
@@ -462,7 +463,8 @@ def near_spots(placement: Any, heights: Any, tile: float, slots: dict[str, dict[
         for _ in range(int((2.0 * reach / 100.0) ** 2 * density * float(info.get("density", 1.0)))):
             x, y = rng.uniform(-reach, reach), rng.uniform(-reach, reach)
             beyond = max(abs(x), abs(y)) - tile
-            if beyond < 30.0 or rng.random() < beyond / NEAR_REACH_CM or any((x - a) ** 2 + (y - b) ** 2 < r * r for a, b, r in bare):
+            keep_prob = (1.0 - max(0.0, min(1.0, beyond / NEAR_REACH_CM))) ** 1.65
+            if beyond < 30.0 or rng.random() > keep_prob or any((x - a) ** 2 + (y - b) ** 2 < r * r for a, b, r in bare):
                 continue
             z, east, north = heights(x, y), heights(x + 60.0, y), heights(x, y + 60.0)
             if z is None or east is None or north is None or (water_z is not None and z < water_z + 15.0):
