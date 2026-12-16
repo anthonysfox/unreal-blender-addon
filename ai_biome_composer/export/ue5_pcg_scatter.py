@@ -208,8 +208,13 @@ class _PCG:
 def _clear_graph(graph: Any) -> None:
     keep = {graph.get_input_node(), graph.get_output_node()}
     nodes = [n for n in list(graph.get_editor_property("nodes")) if n not in keep]
-    if nodes:
-        graph.remove_nodes(nodes)
+    if not nodes:
+        return
+    if hasattr(graph, "remove_node"):
+        for node in nodes:
+            graph.remove_node(node)
+    else:
+        graph.remove_nodes()
 
 
 def _get_or_create_graph(unreal: Any, plan: dict[str, Any]) -> tuple[Any, bool]:
@@ -392,16 +397,27 @@ def ensure_volume(unreal: Any, plan: dict[str, Any], graph: Any, bounds: tuple[A
 def generate(unreal: Any, volume: Any) -> dict[str, Any]:
     """Clean up and regenerate the volume's PCG component; count spawned instances."""
     comp = volume.get_editor_property("pcg_component")
-    sub = unreal.get_editor_subsystem(unreal.PCGEditorSubsystem)
     result: dict[str, Any] = {"generated": False}
     try:
         comp.cleanup(True)
     except Exception:
         pass
     try:
-        sub.execute_graph_instance(comp)
-        sub.wait_for_graph_instance(comp)
-        result["generated"] = True
+        sub_cls = getattr(unreal, "PCGEditorSubsystem", None)
+        sub = unreal.get_editor_subsystem(sub_cls) if sub_cls is not None else None
+        if sub is not None and hasattr(sub, "execute_graph_instance"):
+            sub.execute_graph_instance(comp)
+            if hasattr(sub, "wait_for_graph_instance"):
+                sub.wait_for_graph_instance(comp)
+            result["generated"] = True
+        elif hasattr(comp, "generate_local"):
+            comp.generate_local(True)
+            result["generated"] = True
+        elif hasattr(comp, "generate"):
+            comp.generate(True)
+            result["generated"] = True
+        else:
+            raise RuntimeError("No Python trigger found on PCGEditorSubsystem or PCGComponent")
     except Exception as exc:
         result["error"] = str(exc)
         _log(f"PCG: generate the volume from the editor (Details > Generate): {exc}")
