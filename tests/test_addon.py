@@ -3101,7 +3101,7 @@ class TestUE5CatalogWirer(unittest.TestCase):
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", "GrassMeshes"])   # empty slots dropped
         tree, grass = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "14")
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "15")
         self.assertEqual((tree["proxy"], tree["scale"], tree["upright"]), (True, sc.TREE_PROXY_SCALE, True))
         self.assertEqual(grass["scale"], ((1.05, 1.05, 1.05), (1.55, 1.55, 1.55)))
         self.assertFalse(grass["self_prune"])
@@ -3774,6 +3774,33 @@ class _FakeSession:
     def generate_pack_async(self, **kwargs):
         self.calls.append(("generate", kwargs))
 
+    _sky = staticmethod(lambda: _load_module("aibiome_test_sky", PKG_DIR / "export" / "ue5_sky.py"))
+    _flights = staticmethod(lambda: _load_module("aibiome_test_flights", PKG_DIR / "export" / "ue5_flyover.py"))
+    sky_installed, sky, flight = True, None, None
+
+    def sky_state(self):
+        return {"installed": self.sky_installed, "active": self.sky is not None, "sky": self.sky}
+
+    def set_sky(self, sky):
+        self.sky = sky
+
+    def use_level_lights(self):
+        self.sky = None
+
+    def recipe_sky(self, slug):
+        return self._sky().rules.clean_sky({"hour": 8.0, "clouds": 2.0})
+
+    def ask_sky(self, text, current, key, on_done):
+        self.calls.append(("ask_sky", text, key))
+        self.answer_sky = on_done
+
+    def has_flyover(self, slug):
+        return self.flight is not None
+
+    def make_flyover(self, slug, style, seconds, hours):
+        self.flight = (slug, style, seconds, hours)
+        return {"sequence": f"/Game/AIBiome/{slug}/LS.LS", "seconds": seconds, "keys": 5, "timelapse": hours > 0}
+
 
 class TestScatterMeshRecovery(unittest.TestCase):
     def test_slots_round_trip_through_graph_nodes(self):
@@ -3982,6 +4009,63 @@ class TestUE5StudioUI(unittest.TestCase):
         env.ui._next_watch = 0.0
         env.pump()
         self.assertEqual(old["btn_profile"].on_clicked.callables, [])
+
+    def test_sky_words_work_without_a_key_and_ask_the_ai_with_one(self):
+        ui = self._open().ui
+        session, widget = ui.session, ui.widget
+        ui.on_scan(quiet=True)
+        widget("txt_sky_words").set_text("thunderstorm")
+        ui.on_sky_words()
+        self.assertGreater(session.sky["lightning"], 5.0)
+        self.assertEqual(session.sky["hour"], 8.0)  # the biome's own time is kept
+        self.assertFalse(widget(ue5_studio_ui.slider_widget_name("sun_pitch")).enabled)
+        before = session.sky
+        widget("txt_sky_words").set_text("make it purple")
+        ui.on_sky_words()
+        self.assertEqual(session.sky, before)
+        self.assertIn("common sky words", ui.status)
+
+        widget("txt_api_key").set_text("k")
+        ui.on_sky_words()
+        self.assertEqual(session.calls[-1], ("ask_sky", "make it purple", "k"))
+        self.assertFalse(widget("btn_sky_words").enabled)
+        session.answer_sky({**before, "saturation": 1.6}, "")
+        self.assertEqual(session.sky["saturation"], 1.6)
+        self.assertTrue(widget("btn_sky_words").enabled)
+        widget("txt_sky_words").set_text("snowy night")
+        ui.on_sky_words()
+        session.answer_sky(None, "no network")
+        self.assertGreater(session.sky["snow"], 3.0)  # falls back to the words it knows
+        self.assertIn("could not be reached", ui.status)
+
+    def test_first_sky_slider_keeps_the_rest_of_the_biomes_sky(self):
+        ui = self._open().ui
+        session = ui.session
+        ui.on_scan(quiet=True)
+        ui.widget("sky_fog").set_value(6.0)
+        ui._apply_sky_sliders()
+        self.assertEqual((session.sky["fog"], session.sky["hour"], session.sky["clouds"]), (6.0, 8.0, 2.0))
+        ui.on_sky_off()
+        self.assertIsNone(session.sky)
+        self.assertTrue(ui.widget(ue5_studio_ui.slider_widget_name("sun_pitch")).enabled)
+
+    def test_without_the_sky_plugin_the_controls_wait(self):
+        ui = self._open().ui
+        ui.session.sky_installed = False
+        ui.on_scan(quiet=True)
+        self.assertTrue(ui.widget("btn_sky_add").visible)
+        self.assertFalse(ui.widget("btn_sky_words").enabled)
+        self.assertTrue(ui.widget("btn_fly_make").enabled)  # flights do not need it
+
+    def test_flyover_buttons_follow_the_flight(self):
+        ui = self._open().ui
+        ui.on_scan(quiet=True)
+        self.assertFalse(ui.widget("btn_fly_play").enabled)
+        ui.widget("cmb_fly_style").set_selected_option("Orbit")
+        ui.widget("spin_fly_seconds").set_value(12.0)
+        ui.on_fly_make()
+        self.assertEqual(ui.session.flight[:3], ("fen", "Orbit", 12.0))
+        self.assertTrue(ui.widget("btn_fly_play").enabled and ui.widget("btn_fly_render").enabled)
 
     def test_scanning_an_empty_level_says_what_to_do(self):
         env = self._open()
@@ -4301,6 +4385,29 @@ class TestWaterAndSurroundings(unittest.TestCase):
         near = pos[(out > 0.5) & (out < 500.0)]
         error = np.abs(mod._sample(data["near"], mod.FINE_HALF_M, near[:, :2]) - near[:, 2])
         self.assertLess(np.percentile(error, 99), 0.4)
+
+    def test_land_continues_the_tiles_slope(self):
+        import numpy as np
+
+        mod, spec, field, data = self._build("VOLCANIC_CALDERA")
+        half, z, edge = spec.terrain.size / 2, data["positions"][..., 2], mod._perimeter(spec.terrain.size / 2)
+        out = np.hypot(edge[:, 0], edge[:, 1])
+        far = np.hypot(data["positions"][8, :, 0], data["positions"][8, :, 1]) - out
+        beyond = (z[8] - z[1]) / far
+        within = (z[1] - mod._sample(field["z"], half, edge * (1 - 3.0 / out)[:, None])) / 3.0
+        broad = np.abs(np.fft.rfft(beyond - within))[:4] / len(out)  # along the edge, the broad part must agree
+        self.assertLess(broad.max(), 0.05)
+
+    def test_a_canyon_runs_on_past_the_tile(self):
+        import numpy as np
+
+        mod, spec, field, data = self._build("BASALT_CANYON")
+        half = spec.terrain.size / 2
+        gorge = mod._Gorge(field["z"], half, int(spec.terrain.seed))
+        for y in (-1500.0, -400.0, 400.0, 1500.0):
+            near = np.abs(data["positions"][..., 1] - y) < 25.0
+            floor = data["positions"][..., 2][near & (np.abs(data["positions"][..., 0] - gorge.centre(np.array(y))) < 40.0)]
+            self.assertLess(floor.min(), field["water_level_z"], f"no river at {y}")
 
     def test_rivers_run_downhill_and_gather(self):
         import numpy as np

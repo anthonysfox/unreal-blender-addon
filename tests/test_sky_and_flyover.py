@@ -1,0 +1,125 @@
+"""Sky descriptions and camera flights (no Blender, no Unreal)."""
+
+import importlib.util
+import json
+import math
+import unittest
+from pathlib import Path
+
+PKG = Path(__file__).resolve().parents[1] / "ai_biome_composer"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(f"aib_test_{name}", PKG / "export" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+uds, fly = load("ue5_sky"), load("ue5_flyover")
+sky = uds.rules
+
+
+class TestSky(unittest.TestCase):
+    def words(self, text, **start):
+        before = sky.clean_sky(start)
+        after, understood = sky.sky_from_words(text, before)
+        self.assertTrue(understood, text)
+        return after, {k for k in after if after[k] != before[k]}
+
+    def test_plain_words_set_time_and_weather(self):
+        storm, _ = self.words("a violent thunderstorm in the afternoon")
+        self.assertGreater(min(storm["rain"], storm["lightning"], storm["clouds"]), 5.0)
+        self.assertEqual(storm["hour"], 15.0)
+        night, _ = self.words("clear starry night with northern lights")
+        self.assertGreater(night["aurora"], 0.3)
+        self.assertTrue(night["hour"] > 22.0 and night["clouds"] < 2.0)
+        self.assertEqual(self.words("sandstorm at 4:30 pm")[0]["hour"], 16.5)
+        self.assertEqual(self.words("12 am")[0]["hour"], 0.0)
+
+    def test_words_change_only_what_they_mention(self):
+        self.assertEqual(self.words("more clouds and no fog", clouds=3, fog=4)[1], {"clouds", "fog"})
+        self.assertEqual(self.words("less wind", wind=5)[0]["wind"], 3.0)
+        self.assertEqual(self.words("storm with no fog")[0]["fog"], 0.0)
+        self.assertEqual(self.words("sunlight from the west")[0]["sun_yaw"], 90.0)
+        self.assertEqual(self.words("golden hour with a few clouds")[0]["clouds"], 3.5)
+
+    def test_a_stormy_sunset_still_shows_the_sun(self):
+        out, _ = self.words("stormy sunset")
+        self.assertLess(out["clouds"], 8.0)
+        self.assertGreater(out["rain"], 5.0)
+
+    def test_unknown_words_are_not_guessed(self):
+        self.assertFalse(sky.sky_from_words("make it purple")[1])
+
+    def test_values_stay_in_range_whatever_comes_in(self):
+        out = sky.clean_sky({"hour": 99, "fog": -3, "sun_yaw": 725, "clouds": "x", "rain": float("nan"), "wind": True, "nope": 1})
+        self.assertEqual((out["hour"], out["fog"], out["sun_yaw"], out["clouds"], out["rain"], out["wind"]), (24.0, 0.0, 5.0, 3.0, 0.0, 2.0))
+        for name in sky.LOOKS:
+            self.assertEqual(set(sky.look(name)), set(sky.SKY_FIELDS))
+
+    def test_sun_geometry_matches_the_editor(self):
+        # Measured from Ultra Dynamic Sky's sun at Sun Yaw 0: hour -> (height, yaw).
+        for hour, high, yaw in ((7, 13.0, -82.4), (8, 25.7, -73.9), (9, 37.8, -63.4), (15, 37.8, 63.4), (17, 13.0, 82.4)):
+            self.assertAlmostEqual(sky.hour_for_elevation(high, hour > 12), hour, delta=0.03)
+            self.assertAlmostEqual(sky.light_yaw_offset(hour), yaw, delta=0.1)
+
+    def test_settings_round_trip(self):
+        start = sky.clean_sky({"hour": 17.3, "sun_yaw": 200, "clouds": 4, "aurora": 0.2, "rain": 3})
+        back = uds.sky_from_settings(uds.sky_settings(start), uds.weather_settings(start))
+        for key, value in start.items():
+            self.assertAlmostEqual(back[key], value, delta=0.02, msg=key)
+
+    def test_every_biome_gets_a_sky_that_fits(self):
+        lake = sky.sky_for_biome({"atmosphere": {"sun_elevation_deg": 14, "sun_rotation_deg": 110}, "biome_name": "Alpine Lake Dawn"})
+        self.assertTrue(6.5 < lake["hour"] < 8.0)
+        self.assertEqual(lake["sun_yaw"], 110.0)
+        dunes = sky.sky_for_biome({"atmosphere": {"sun_elevation_deg": 14}, "biome_name": "Dunes", "mood_summary": "at sunset"})
+        self.assertTrue(16.0 < dunes["hour"] < 17.5)
+        self.assertEqual(sky.sky_for_biome({"sky": {"hour": 22, "clouds": 1}})["hour"], 22.0)
+        self.assertEqual(sky.sky_for_biome(None), sky.clean_sky(sky.sky_for_biome(None)))
+
+    def test_ai_schema_covers_every_field(self):
+        schema = sky.sky_response_schema()
+        self.assertEqual(set(schema["properties"]), set(sky.SKY_FIELDS))
+        json.dumps(schema)
+
+
+class TestFlyover(unittest.TestCase):
+    @staticmethod
+    def land(x, y):
+        if max(abs(x), abs(y)) > 90000:
+            return None
+        river = 4000 * math.sin(y / 20000)
+        return 3000 * math.sin(x / 9000) + 9000 * (1 - math.exp(-((x - river) / 6000) ** 2))
+
+    def flight(self, style, **kw):
+        return fly.flyover(self.land, style, 20.0, reach=90000.0, tile=7000.0, **kw)
+
+    def test_flights_clear_the_ground_and_fill_the_time(self):
+        for style in fly.STYLES:
+            for wooded in (False, True):
+                keys = self.flight(style, water_z=-500.0, wooded=wooded)
+                self.assertEqual((keys[0][0], keys[-1][0]), (0.0, 20.0))
+                room = min(p[2] - max(self.land(p[0], p[1]), -500.0) for _, p, _ in keys)
+                self.assertGreater(room, 3000.0 if wooded else 1300.0, style)
+
+    def test_flights_are_smooth(self):
+        for style in fly.STYLES:
+            turns = [r for _, _, r in self.flight(style)]
+            self.assertLess(max(abs(a[2] - b[2]) for a, b in zip(turns, turns[1:])) / fly.KEY_SECONDS, 35.0, style)
+            self.assertTrue(all(-56.0 < r[1] < 13.0 for r in turns))
+
+    def test_valley_flight_follows_the_river(self):
+        line = fly.valley_line(self.land, 80000.0, -1e9)
+        off = [abs(x - 4000 * math.sin(y / 20000)) for x, y in line]
+        self.assertLess(sum(off) / len(off), 4500.0)
+
+    def test_it_still_works_with_only_the_tile(self):
+        small = lambda x, y: 100.0 if max(abs(x), abs(y)) <= 7000 else None
+        for style in fly.STYLES:
+            self.assertTrue(fly.flyover(small, style, 8.0, reach=7000.0, tile=7000.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

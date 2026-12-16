@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
+from .sky import clean_sky, sky_response_schema
+
 
 NOISE_TYPES = (
     "FBM",
@@ -654,6 +656,7 @@ class BiomeSpec:
     composition: CompositionSpec = field(default_factory=CompositionSpec)
     surface_story: SurfaceStorySpec = field(default_factory=SurfaceStorySpec)
     camera_focal_length: float = 35.0
+    sky: dict[str, float] = field(default_factory=dict)  # core/sky.py; empty means "derive it from the atmosphere"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "BiomeSpec":
@@ -695,6 +698,7 @@ class BiomeSpec:
             composition=CompositionSpec.from_dict(d.get("composition")),
             surface_story=SurfaceStorySpec.from_dict(d.get("surface_story")),
             camera_focal_length=_clamp(d.get("camera_focal_length"), 18.0, 85.0, 35.0),
+            sky=clean_sky(d["sky"]) if isinstance(d.get("sky"), dict) and d["sky"] else {},
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -887,6 +891,7 @@ def get_biome_response_schema() -> dict[str, Any]:
                 },
             },
             "atmosphere": get_atmosphere_response_schema(),
+            "sky": sky_response_schema(),
             "assets": {
                 "type": "OBJECT",
                 "description": "Exact Poly Haven CC0 asset IDs selected strictly from the provided candidate lists (or empty string if none provided).",

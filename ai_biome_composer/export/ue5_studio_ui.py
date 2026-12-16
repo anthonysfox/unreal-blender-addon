@@ -59,7 +59,8 @@ HEADING_FONT_SIZE = 13
 PROFILE_SAMPLES = 9
 PROFILE_WARMUP = 6
 
-TABS = (("generate", "Generate"), ("fab", "Fab Assets"), ("lookdev", "Scatter & Lookdev"))
+TABS = (("generate", "Generate"), ("fab", "Fab Assets"), ("lookdev", "Scatter & Lookdev"),
+        ("sky", "Sky & Camera"))
 PRESETS = ("ALPINE_LAKE", "BASALT_CANYON", "DESERT_RUINS", "VOLCANIC_CALDERA")
 RESOLUTIONS = ("505", "1009", "2017")
 TIERS = ("FAST", "BALANCED", "CINEMATIC")
@@ -87,6 +88,17 @@ SLIDERS = (
     ("wind_strength", "Wind strength", 0.0, 100.0, 0.0, 2.0, 0.01),
 )
 SCATTER_ONLY_KEYS = ("density_scale",)
+SKY_CONTROLLED_KEYS = ("sun_pitch", "sun_intensity", "fog_density")  # Ultra Dynamic Sky has these once it is in the level
+
+# key in core/sky.py, label, step. Ranges come from there.
+SKY_SLIDERS = (
+    ("hour", "Time of day (0 to 24)", 0.05), ("clouds", "Clouds", 0.1), ("fog", "Fog", 0.1), ("wind", "Wind", 0.1),
+    ("rain", "Rain", 0.1), ("snow", "Snow", 0.1), ("lightning", "Lightning", 0.1), ("dust", "Dust", 0.1),
+    ("sun_yaw", "Sunlight direction", 1.0), ("brightness", "Brightness", 0.02), ("saturation", "Color", 0.02),
+    ("stars", "Stars", 0.05), ("moon", "Moon phase", 0.5), ("aurora", "Northern lights", 0.01),
+)
+PICK_LOOK = "Choose a look..."
+FLIGHT_SECONDS = 20.0
 
 # Button widget name -> StudioUI method. Tab and Fab row buttons are bound by index.
 BUTTON_HANDLERS = {
@@ -104,6 +116,14 @@ BUTTON_HANDLERS = {
     "btn_apply": "on_apply",
     "btn_scatter": "on_rescatter",
     "btn_profile": "on_profile",
+    "btn_sky_add": "on_sky_add",
+    "btn_sky_words": "on_sky_words",
+    "btn_sky_look": "on_sky_look",
+    "btn_sky_recipe": "on_sky_recipe",
+    "btn_sky_off": "on_sky_off",
+    "btn_fly_make": "on_fly_make",
+    "btn_fly_play": "on_fly_play",
+    "btn_fly_render": "on_fly_render",
 }
 
 
@@ -248,12 +268,55 @@ def _lookdev_tab() -> dict[str, Any]:
     )
 
 
+def _sky_tab() -> dict[str, Any]:
+    fields = _load_sibling("ue5_sky.py", "aibiome_sky_layout").rules.SKY_FIELDS
+    sliders = [_field(label, _node("EditorUtilitySpinBox", f"sky_{key}", min=fields[key][0], max=fields[key][1],
+                                   slider_min=fields[key][0], slider_max=fields[key][1], delta=step))
+               for key, label, step in SKY_SLIDERS]
+    half = {"fill": 1.0, "pad": (0, 0, 3, 0)}
+    return _node(
+        "ScrollBox", "tab_sky",
+        _heading("Sky"),
+        _note("", "txt_sky"),
+        _button("btn_sky_add", "Add Ultra Dynamic Sky From My Fab Library", slot={"pad": (0, 2, 0, 6)},
+                tooltip="Downloads it into this project. You need to own it on Fab."),
+        _node("SizeBox", "", _node("EditorUtilityMultiLineEditableTextBox", "txt_sky_words",
+                                   hint="stormy sunset, more clouds, no fog, sun from the west"),
+              min_height=44.0, slot={"pad": (0, 0, 0, 4)}),
+        _button("btn_sky_words", "Change the Sky", slot={"pad": (0, 2, 0, 4)},
+                tooltip="Common words work without an API key. With a key, the AI reads anything you write."),
+        _field("Ready-made look", _node("EditorUtilityComboBoxString", "cmb_sky_look")),
+        _node("HorizontalBox", "",
+              _button("btn_sky_look", "Use This Look", slot=half),
+              _button("btn_sky_recipe", "Match the Biome", slot={"fill": 1.0, "pad": (3, 0, 0, 0)},
+                      tooltip="The sky this biome was generated with."),
+              slot={"pad": (0, 2, 0, 6)}),
+        *sliders,
+        _button("btn_sky_off", "Back to the Level's Own Lights", slot={"pad": (0, 6, 0, 4)},
+                tooltip="Takes Ultra Dynamic Sky out of this level and switches the original sun, sky and fog back on."),
+        _heading("Flyover"),
+        _note("No flight yet.", "txt_fly"),
+        _field("Flight", _node("EditorUtilityComboBoxString", "cmb_fly_style")),
+        _field("Length (seconds)", _node("EditorUtilitySpinBox", "spin_fly_seconds", min=4.0, max=180.0, slider_min=5.0,
+                                         slider_max=60.0, delta=1.0)),
+        _field("Hours that pass on the way", _node("EditorUtilitySpinBox", "spin_fly_hours", min=0.0, max=24.0, slider_min=0.0,
+                                                   slider_max=12.0, delta=0.25)),
+        _button("btn_fly_make", "Make Flyover", slot={"pad": (0, 6, 0, 4)},
+                tooltip="Plans a camera flight over this biome and saves it as a Level Sequence you can edit."),
+        _node("HorizontalBox", "",
+              _button("btn_fly_play", "Play", slot=half),
+              _button("btn_fly_render", "Render Video", slot={"fill": 1.0, "pad": (3, 0, 0, 0)},
+                      tooltip="Renders the flight at 1920 x 1080 with Movie Render Queue."),
+              slot={"pad": (0, 2, 0, 10)}),
+    )
+
+
 def build_layout() -> dict[str, Any]:
     """Return the complete widget tree as nested dicts; every node ends up with a unique name."""
     tab_bar = _node("HorizontalBox", "tab_bar",
                     *[_button(f"btn_tab_{key}", label, slot={"fill": 1.0, "pad": (2, 0, 2, 0)}) for key, label in TABS],
                     slot={"pad": (8, 8, 8, 4)})
-    switcher = _node("WidgetSwitcher", "tabs", _generate_tab(), _fab_tab(), _lookdev_tab(),
+    switcher = _node("WidgetSwitcher", "tabs", _generate_tab(), _fab_tab(), _lookdev_tab(), _sky_tab(),
                      slot={"fill": 1.0, "pad": (12, 4, 12, 4)})
     root = _node("VerticalBox", "studio_root", tab_bar, switcher,
                  _text("Ready.", "txt_status", wrap=True, slot={"pad": (12, 6, 12, 10)}),
@@ -565,6 +628,11 @@ class StudioUI:
         self._keepalive: list[Any] = []
         self._deferred: list[list[Any]] = []
         self._live_at: float | None = None
+        self._sky_at: float | None = None
+        self.sky: dict[str, Any] = {"installed": False, "active": False, "sky": None}
+        self.sky_rules = self.session._sky().rules
+        self.sky_busy = False
+        self.rendering = False
         self._next_watch = 0.0
         self._closed = False
         self._tick_handle = unreal.register_slate_post_tick_callback(self._tick)
@@ -612,6 +680,9 @@ class StudioUI:
             if self._live_at is not None and now >= self._live_at:
                 self._live_at = None
                 self._guard(self.on_apply)()
+            if self._sky_at is not None and now >= self._sky_at:
+                self._sky_at = None
+                self._guard(self._apply_sky_sliders)()
             if now >= self._next_watch:
                 self._next_watch = now + self.WATCH_SECONDS
                 self.ensure_bound()
@@ -735,6 +806,16 @@ class StudioUI:
                 self._connect(spin, "on_value_committed", self.on_slider_released)
                 self._connect(spin, "on_end_slider_movement", self.on_slider_released)
 
+        self._fill_combo("cmb_sky_look", (PICK_LOOK, *self.sky_rules.LOOKS), PICK_LOOK)
+        flights = self.session._flights().STYLES
+        self._fill_combo("cmb_fly_style", flights, flights[0])
+        find("spin_fly_seconds").set_value(FLIGHT_SECONDS)
+        for key, *_ in SKY_SLIDERS:
+            spin = find(f"sky_{key}")
+            spin.set_value(float(self.sky_rules.SKY_FIELDS[key][2]))
+            self._connect(spin, "on_value_committed", self.on_sky_slider)
+            self._connect(spin, "on_end_slider_movement", self.on_sky_slider)
+
         self.show_tab(self.active_tab)
         self._set_text("txt_status", self.status)
         self._render_results()
@@ -744,6 +825,8 @@ class StudioUI:
         self.recipe = None
         self._refresh_buttons()
         self._live_at = None
+        self._sky_at = None
+        self._refresh_sky()
         self._later(lambda: self.on_scan(quiet=True))
 
     def show_tab(self, index: int) -> None:
@@ -1124,6 +1207,7 @@ class StudioUI:
         self.scan = result
         self.recipe = self.session.read_recipe(result["slug"])
         self._refresh_buttons()
+        self._refresh_sky()
         self._live_at = None
         self._set_text("txt_scan", f"{result['landscape']}: {result['total_instances']:,} instances "
                                    f"of {result['pcg_mesh_count']} meshes")
@@ -1136,6 +1220,7 @@ class StudioUI:
             self.scan = None
             self.recipe = None
             self._refresh_buttons()
+            self._refresh_sky()
             if type(exc).__name__ != "WirerError":
                 raise
             if "Several" in str(exc):
@@ -1169,6 +1254,151 @@ class StudioUI:
             result = self.session.apply_lookdev(state)
             self._scan(result["slug"])
             self.say(f"Lookdev applied to {result['slug']}. Ctrl+Z undoes it.")
+
+    # -- sky and camera --
+
+    def _refresh_sky(self) -> None:
+        """Read the sky from the level into the sliders, and offer only what can work now."""
+        if self.widget("txt_sky") is None:
+            return
+        self.sky = self.session.sky_state()
+        installed, active = self.sky["installed"], self.sky["active"]
+        for key, *_ in SKY_SLIDERS:
+            spin = self.widget(f"sky_{key}")
+            spin.set_is_enabled(installed)
+            if active:
+                spin.set_value(float(self.sky["sky"][key]))
+        for name in ("btn_sky_words", "btn_sky_look"):
+            self.widget(name).set_is_enabled(installed and not self.sky_busy)
+        self.widget("btn_sky_recipe").set_is_enabled(installed and self.recipe is not None)
+        self._show("btn_sky_add", not installed)
+        self._show("btn_sky_off", active)
+        for key in SKY_CONTROLLED_KEYS:
+            self.widget(slider_widget_name(key)).set_is_enabled(not active)
+        if not installed:
+            note = "These controls drive Ultra Dynamic Sky, which is not in this project yet."
+        elif active:
+            note = "Ultra Dynamic Sky is lighting this level. Rain, snow and lightning show when you play or render."
+        else:
+            note = "This level uses its own lights. Change anything below to switch to Ultra Dynamic Sky."
+        self._set_text("txt_sky", note)
+        ready = self.scan is not None
+        made = ready and self.session.has_flyover(self.scan["slug"])
+        self.widget("btn_fly_make").set_is_enabled(ready)
+        self.widget("btn_fly_play").set_is_enabled(made)
+        self.widget("btn_fly_render").set_is_enabled(made and not self.rendering)
+        self.widget("spin_fly_hours").set_is_enabled(active)
+
+    def _sky_now(self) -> dict[str, float]:
+        """The sky to start a change from: the level's, or the biome's when the level has none yet."""
+        if self.sky["sky"]:
+            return self.sky["sky"]
+        return self.session.recipe_sky(self.scan["slug"]) if self.scan else self.sky_rules.clean_sky(None)
+
+    def _show_sky(self, sky: dict[str, float], message: str) -> None:
+        self.session.set_sky(sky)
+        self._refresh_sky()
+        self.say(message)
+
+    def on_sky_slider(self, *_: Any) -> None:
+        self._sky_at = time.monotonic() + self.LIVE_APPLY_SECONDS
+
+    def _apply_sky_sliders(self) -> None:
+        values = {key: float(self.widget(f"sky_{key}").get_value()) for key, *_ in SKY_SLIDERS}
+        base = self._sky_now()
+        if not self.sky["active"]:  # first touch: keep the biome's sky, change only what was moved
+            values = {k: v for k, v in values.items() if abs(v - self.sky_rules.SKY_FIELDS[k][2]) > 1e-3}
+        self._show_sky(self.sky_rules.clean_sky(values, base), "Sky changed. Ctrl+Z undoes it.")
+
+    def on_sky_words(self) -> None:
+        words = str(self.widget("txt_sky_words").get_text()).strip()
+        if not words:
+            self.say("Describe the sky first, for example: stormy sunset with low fog.")
+            return
+        key, current = self._api_key(), self._sky_now()
+        if not key:
+            sky, understood = self.sky_rules.sky_from_words(words, current)
+            if understood:
+                self._show_sky(sky, f"Sky: {words}. Ctrl+Z undoes it.")
+            else:
+                self.say("Without an API key I only know common sky words: times of day, clouds, fog, rain, snow, storm, "
+                         "wind, dust, stars and northern lights.")
+            return
+        self.sky_busy = True
+        self._refresh_sky()
+        self.say(f"Asking the AI for: {words}")
+
+        def _done(sky: dict[str, float] | None, error: str) -> None:
+            self.sky_busy = False
+            if sky is None:
+                _log(error, error=True)
+                sky, understood = self.sky_rules.sky_from_words(words, current)
+                if not understood:
+                    self._refresh_sky()
+                    self.say(f"The AI could not be reached: {error.strip().splitlines()[-1][:200]}")
+                    return
+                self._show_sky(sky, f"Sky: {words}. The AI could not be reached, so I used the words I know.")
+                return
+            self._show_sky(sky, f"Sky: {words}. Ctrl+Z undoes it.")
+
+        self.session.ask_sky(words, current, key, self._guard(_done))
+
+    def on_sky_look(self) -> None:
+        name = str(self.widget("cmb_sky_look").get_selected_option())
+        if name not in self.sky_rules.LOOKS:
+            self.say("Choose a look from the list first.")
+            return
+        self._show_sky(self.sky_rules.look(name, self._sky_now()), f"Sky: {name}. Ctrl+Z undoes it.")
+
+    def on_sky_recipe(self) -> None:
+        if self.scan is not None:
+            self._show_sky(self.session.recipe_sky(self.scan["slug"]), "The sky matches the biome again.")
+
+    def on_sky_off(self) -> None:
+        self.session.use_level_lights()
+        self._refresh_sky()
+        self.say("The level's own lights are back on.")
+
+    def on_sky_add(self) -> None:
+        self.widget("btn_sky_add").set_is_enabled(False)
+        self.say("Looking for Ultra Dynamic Sky in your Fab library.")
+
+        def _done(error: str) -> None:
+            self.widget("btn_sky_add").set_is_enabled(True)
+            self._refresh_sky()
+            self.say(error or "Ultra Dynamic Sky is ready. Describe a sky or pick a look.")
+
+        self.session.add_sky_plugin(self.say, self._guard(_done))
+
+    def on_fly_make(self) -> None:
+        if self.scan is None:
+            self.say("Open a level with a biome first.")
+            return
+        style = str(self.widget("cmb_fly_style").get_selected_option())
+        result = self.session.make_flyover(self.scan["slug"], style, float(self.widget("spin_fly_seconds").get_value()),
+                                           float(self.widget("spin_fly_hours").get_value()))
+        self._refresh_sky()
+        passing = " Time passes on the way." if result["timelapse"] else ""
+        self._set_text("txt_fly", f"{style}, {result['seconds']:.0f} seconds. Edit it in {result['sequence'].rsplit('.', 1)[0]}.")
+        self.say(f"The flight is ready.{passing} Press Play to watch it.")
+
+    def on_fly_play(self) -> None:
+        if self.scan is not None and not self.session.play_flyover(self.scan["slug"]):
+            self.say("Press Make Flyover first.")
+
+    def on_fly_render(self) -> None:
+        if self.scan is None:
+            return
+
+        def _done(ok: bool, folder: str) -> None:
+            self.rendering = False
+            self._refresh_sky()
+            self.say(f"The video is in {folder}." if ok else "The render stopped before it finished. The Output Log says why.")
+
+        folder = self.session.render_flyover(self.scan["slug"], self._guard(_done))
+        self.rendering = True
+        self._refresh_sky()
+        self.say(f"Rendering into {folder}. A preview window opens; leave it open until it closes by itself.")
 
     def on_discover(self) -> None:
         self._start_scatter("Scattering every matching project asset.", self.session.auto_discover_and_scatter)

@@ -338,6 +338,9 @@ def build_native_pack_command(
     return [*cmd, "--preset", preset or DEFAULT_PRESET]
 
 
+SKY_BOOTSTRAP = NATIVE_PACK_BOOTSTRAP.replace("export.ue5_native_pack", "core.sky")
+
+
 def editor_numpy_python() -> tuple[str, str]:
     """(interpreter, NumPy's folder) for the editor's own Python, or ("", "") when NumPy is not installed there.
 
@@ -1040,6 +1043,7 @@ class StudioSession:
         own_ground = self._dress_ground(slug, layout["biome_spec"])
         self._write_recipe(slug, {"spec": layout["biome_spec"], "resolution": resolution, "tier": tier, "history": []})
         self._plant_hills(slug)
+        self.sky_from_recipe(slug)
         if new_level:
             unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).save_current_level()
         return {"slug": slug, "name": layout["biome_name"], "replaced": replaced, "new_level": new_level,
@@ -1073,12 +1077,14 @@ class StudioSession:
         scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
         new_spec = importer.load_layout(Path(pack_dir))["biome_spec"]
         old = self.read_recipe(slug) or recipe
-        relight = new_spec.get("atmosphere") != old["spec"].get("atmosphere")
+        relight = any(new_spec.get(k) != old["spec"].get(k) for k in ("atmosphere", "sky"))
         density = scatter.read_density(unreal, slug)
         report = importer.run(pack_dir, slug=slug, lighting=relight, pilot=False)
         self.slug = slug
         self._keep_hills(pack_dir, slug)
         self._write_recipe(slug, {**recipe, "spec": new_spec})
+        if relight and self.sky_state()["active"]:
+            self.sky_from_recipe(slug)
         if density:
             self.rescatter({"slug": slug, "density_scale": density})
         return {"slug": slug, "relit": relight, "rescattered": bool(density), "report": report}
@@ -1102,6 +1108,152 @@ class StudioSession:
             except Exception as exc:
                 on_done({}, str(exc))
         self.runner.run(ts, tool, payload, _parsed)
+
+    # -- sky --
+
+    @staticmethod
+    def _sky() -> Any:
+        return _load_sibling("ue5_sky.py", "aibiome_sky_studio")
+
+    def sky_state(self) -> dict[str, Any]:
+        """Whether Ultra Dynamic Sky is in the project and in the level, and what it shows."""
+        import unreal
+
+        mod = self._sky()
+        sky = mod.read(unreal)
+        return {"installed": sky is not None or mod.is_installed(unreal), "active": sky is not None, "sky": sky}
+
+    def set_sky(self, sky: dict[str, float]) -> dict[str, float]:
+        import unreal
+
+        result = self._sky().apply(unreal, sky)
+        if result["missing"]:
+            unreal.log_warning(f"[AI Biome] This Ultra Dynamic Sky version has no {', '.join(result['missing'])}.")
+        return result["sky"]
+
+    def use_level_lights(self) -> bool:
+        import unreal
+
+        with unreal.ScopedEditorTransaction("AI Biome Sky"):
+            return self._sky().remove(unreal)
+
+    def recipe_sky(self, slug: str) -> dict[str, float]:
+        return self._sky().rules.sky_for_biome((self.read_recipe(slug) or {}).get("spec"))
+
+    def sky_from_recipe(self, slug: str) -> bool:
+        """Give a generated biome its own sky, in projects that have Ultra Dynamic Sky."""
+        if not self.sky_state()["installed"]:
+            return False
+        self.set_sky(self.recipe_sky(slug))
+        return True
+
+    def ask_sky(self, text: str, current: dict[str, float], api_key: str,
+                on_done: Callable[[dict[str, float] | None, str], None]) -> None:
+        """Let the AI turn words into a sky, in a background Python."""
+        py_exe, numpy_path = editor_numpy_python()
+        py_exe = py_exe or find_numpy_python() or ""
+        if not py_exe:
+            on_done(None, "No Python was found to ask the AI with.")
+            return
+        root = str(Path(__file__).resolve().parents[2])
+        cmd = [py_exe, "-c", SKY_BOOTSTRAP, root.replace("\\", "/"), json.dumps({"text": text, "current": current})]
+        self._run_background(cmd, root, native_pack_environment(api_key, python_path=numpy_path), r"^SKY (.+)$",
+                             lambda found, error: on_done(None if error else json.loads(found), error))
+
+    def add_sky_plugin(self, on_progress: Callable[[str], None], on_done: Callable[[str], None]) -> None:
+        """Bring Ultra Dynamic Sky in from the user's Fab library. Never buys anything."""
+        import unreal
+
+        mod = self._sky()
+
+        def _found(items: list[dict[str, Any]], error: str) -> None:
+            item = next((i for i in items if i["title"] == mod.LISTING_TITLE), None)
+            if error or item is None:
+                on_done(error or "Ultra Dynamic Sky is not in your Fab library.")
+                return
+            self.install_fab(item, _started)
+
+        def _started(_response: dict[str, Any], error: str) -> None:
+            if error:
+                on_done(error)
+                return
+            on_progress("Downloading Ultra Dynamic Sky from your Fab library. You can keep working.")
+            until, state = time.monotonic() + 1800.0, {"next": 0.0, "handle": None}
+
+            def _tick(_delta: float) -> None:
+                now = time.monotonic()
+                if now < state["next"]:
+                    return
+                state["next"] = now + 2.0
+                ready = mod.is_installed(unreal)
+                if ready or now > until:
+                    unreal.unregister_slate_post_tick_callback(state["handle"])
+                    on_done("" if ready else "The download did not finish. Check the editor's Fab notification.")
+
+            state["handle"] = unreal.register_slate_post_tick_callback(_tick)
+
+        self.search_fab(mod.LISTING_TITLE, "my_library", _found)
+
+    # -- flyover --
+
+    @staticmethod
+    def _flights() -> Any:
+        return _load_sibling("ue5_flyover.py", "aibiome_flyover_studio")
+
+    def make_flyover(self, slug: str, style: str, seconds: float, hours_passing: float = 0.0) -> dict[str, Any]:
+        """Plan a camera flight over this biome and save it as a Level Sequence."""
+        import unreal
+
+        fly, placement = self._flights(), _load_sibling("ue5_rock_placement.py", "aibiome_placement_studio")
+        hills = _load_sibling("ue5_surroundings.py", "aibiome_surroundings_studio")
+        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+        landscape, _slug = wirer.find_landscape(unreal, slug)
+        tile = placement.read_heights(unreal, landscape)
+        half = tile.sx * (tile.nx - 1) / 2.0
+        pack = hills.read_pack(self._hills_file(slug)) if self._hills_file(slug).is_file() else {}
+        land = hills.near_heights(placement, pack) if pack else None
+        reach = pack["near"]["half"] if land else half
+
+        def height(x: float, y: float) -> float | None:
+            # The tile itself first: it may have been sculpted since the land around it was made.
+            z = tile(x, y)
+            return z if z is not None or land is None else land(x, y)
+
+        water = [a for a in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
+                 if a.get_actor_label() == f"AI_Biome_{slug}_Water"]
+        sky = self.sky_state()["sky"]
+        keys = fly.flyover(height, style, seconds, reach=reach, tile=half, wooded=bool(pack.get("trees")),
+                           water_z=water[0].get_actor_location().z if water else None,
+                           heading=(sky["sun_yaw"] + 55.0) if sky else 45.0)
+        hours = (sky["hour"], sky["hour"] + hours_passing) if sky and hours_passing > 0.0 else None
+        mod = self._sky()
+        seq = fly.build_sequence(unreal, slug, keys, hours=hours,
+                                 sky_actor=mod.actor_of(unreal, mod.SKY_CLASS) if hours else None)
+        return {"sequence": seq.get_path_name(), "seconds": seconds, "keys": len(keys), "timelapse": bool(hours)}
+
+    def has_flyover(self, slug: str) -> bool:
+        import unreal
+
+        return bool(unreal.EditorAssetLibrary.does_asset_exist(self._flights().sequence_path(slug)))
+
+    def play_flyover(self, slug: str) -> bool:
+        import unreal
+
+        mod = self._sky()
+        return self._flights().play(unreal, slug, mod.actor_of(unreal, mod.SKY_CLASS))
+
+    def render_flyover(self, slug: str, on_done: Callable[[bool, str], None]) -> str:
+        """Render the flight to a video. Returns the folder it is written to."""
+        import unreal
+
+        if not unreal.EditorAssetLibrary.does_asset_exist(self._flights().sequence_path(slug)):
+            raise RuntimeError("Press Make Flyover first.")
+        if self.has_unsaved_level():
+            raise RuntimeError("Save the level first (File > Save All), so the render shows what you see.")
+        folder = self._hills_file(slug).parents[1] / "renders"
+        folder.mkdir(parents=True, exist_ok=True)
+        self._flights().render(unreal, slug, folder, lambda ok: on_done(ok, str(folder)))
+        return str(folder)
 
     def profile_frame(self, on_done: Callable[[dict[str, Any], str], None]) -> None:
         def _parsed(val: str, err: str) -> None:
@@ -1148,23 +1300,33 @@ class StudioSession:
                                         seed=seed)
         env = native_pack_environment(api_key, python_path=numpy_path)
 
+        def _built(found: str, error: str) -> None:
+            if on_done:
+                on_done("" if error else found or target_root, error)
+
+        self._run_background(cmd, repo_root, env, r"->\s*(.+)$", _built)
+
+    def _run_background(self, cmd: list[str], cwd: str, env: dict[str, str], pattern: str,
+                        on_done: Callable[[str, str], None]) -> None:
+        """Run a Python without blocking the editor, then hand (text matching ``pattern``, error) back on its thread."""
+        import unreal
+
         def _worker() -> None:
             try:
-                proc = subprocess.run(cmd, cwd=repo_root, env=env, capture_output=True, text=True, encoding="utf-8",
+                proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8",
                                       errors="replace", check=False,
                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 if proc.returncode != 0:
                     err = (proc.stderr or proc.stdout or f"Exit code {proc.returncode}").strip()
                     result_dir, result_err = "", err
                 else:
-                    match = re.search(r"->\s*(.+)$", proc.stdout.strip(), re.MULTILINE)
-                    result_dir = match.group(1).strip() if match else target_root
+                    match = re.search(pattern, proc.stdout.strip(), re.MULTILINE)
+                    result_dir = match.group(1).strip() if match else ""
                     result_err = ""
             except Exception as exc:
                 result_dir, result_err = "", str(exc)
-            if on_done:
-                with self._bg_lock:
-                    self._bg_done.append((on_done, result_dir, result_err))
+            with self._bg_lock:
+                self._bg_done.append((on_done, result_dir, result_err))
 
         if self._bg_tick_handle is None:
             self._bg_tick_handle = unreal.register_slate_post_tick_callback(self._poll_bg_queue)
