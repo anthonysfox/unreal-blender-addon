@@ -14,6 +14,9 @@ Graph, one branch per slot (TreeMeshes, CliffMeshes, BoulderMeshes, DebrisMeshes
       -> Normal To Density (Set) -> Density Filter (slope window)
       -> Transform Points (yaw, scale, sink) -> Self Pruning -> Static Mesh Spawner
 
+Boulders and cliffs are seated by ``ue5_rock_placement.py`` instead: their branch is Create Points (exact
+transforms) -> Difference (path) -> Static Mesh Spawner, one per mesh. Re-scatter after sculpting under them.
+
 Each slot's meshes are written straight into its Static Mesh Spawner's weighted entries
 (PCG graph parameters cannot hold mesh arrays from Python), so a slot change means re-running
 the wirer, which rebuilds the graph and regenerates in seconds.
@@ -27,8 +30,9 @@ import hashlib
 import json
 from typing import Any
 
-SCATTER_BUILD_VERSION = "13"
+SCATTER_BUILD_VERSION = "14"
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
+SLOTS_TAG = "AIBiome.ScatterSlots"   # what the graph was built from; seated rocks have no sampler to read it back from
 CONTENT_ROOT = "/Game/AIBiome"
 ACTOR_TAG_PREFIX = "AIBiome:"
 SLOT_ORDER = ("TreeMeshes", "CliffMeshes", "BoulderMeshes", "DebrisMeshes", "FernMeshes", "GrassMeshes")
@@ -161,7 +165,10 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
         "path_mask": path_mask,
         "mask_transform": mask_texture_transform(projection) if (projection and path_mask) else None,
         "z_range_cm": (round(float(z_range_cm[0]), 3), round(float(z_range_cm[1]), 3)),
+        "density_scale": float(density_scale),
         "branches": branches,
+        "seated": {},            # {slot: {mesh: [placement]}} from ue5_rock_placement
+        "materials": {},         # {mesh: material} overrides from ue5_rock_material
     }
     plan["signature"] = plan_signature(plan)
     return plan
@@ -185,6 +192,20 @@ def slots_from_nodes(nodes: list[tuple[str, Any]]) -> dict[str, dict[str, Any]]:
                 slots[current] = {"entries": entries, "proxy": [m for m, _ in entries] == [TREE_PROXY_MESH]}
             current = None
     return slots
+
+
+def slots_record(plan: dict[str, Any]) -> str:
+    return json.dumps({"density": plan["density_scale"],
+                       "slots": {b["slot"]: {"entries": b["entries"], "proxy": b["proxy"]} for b in plan["branches"]}})
+
+
+def slots_from_record(raw: str) -> tuple[dict[str, dict[str, Any]], float] | None:
+    """(slots, density scale) from a graph's record, or None for graphs built before it existed."""
+    if not str(raw or "").strip():
+        return None
+    data = json.loads(str(raw))
+    return ({slot: {"entries": [(str(m), int(w)) for m, w in info["entries"]], "proxy": bool(info["proxy"])}
+             for slot, info in data["slots"].items()}, float(data["density"]))
 
 
 def density_from_samplers(samplers: list[tuple[int, float]]) -> float | None:
@@ -370,6 +391,12 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
     spawned = 0
     for row, br in enumerate(plan["branches"]):
         r = row * 2
+        if br["slot"] in plan["seated"]:
+            for k, (mesh, places) in enumerate(sorted(plan["seated"][br["slot"]].items())):
+                if places:
+                    _seated_branch(unreal, g, br, mesh, places, plan["materials"].get(mesh), path_tex, r + k * 0.5)
+            spawned += 1
+            continue
         sampler, ss = g.node("PCGSurfaceSamplerSettings", 1, r, points_per_squared_meter=float(br["density"]),
                              point_extents=_vec(unreal, (br["extent"], br["extent"], br["extent"])),
                              looseness=float(br.get("looseness", 1.0)), unbounded=True)
@@ -445,40 +472,78 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
                 ps.set_editor_property("randomized_pruning", True)
             g.edge(xform, prune, "In")
             spawner_src = prune
-        spawner, sps = g.node("PCGStaticMeshSpawnerSettings", 8, r)
-        selector = sps.get_editor_property("mesh_selector_parameters")
-        cull_start, cull_end = br.get("cull_distance", (0, 0))
-        desc_props = (
-            ("instance_start_cull_distance", int(cull_start)),
-            ("instance_end_cull_distance", int(cull_end)),
-            ("cast_shadow", bool(br.get("cast_shadow", True))),
-            ("cast_dynamic_shadow", bool(br.get("cast_shadow", True))),
-            ("affect_distance_field_lighting", bool(br.get("affect_distance_field", True))),
-            ("world_position_offset_disable_distance", int(br.get("wpo_disable_distance", 0))),
-            ("visible_in_ray_tracing", bool(br.get("visible_in_ray_tracing", True))),
-            ("affect_dynamic_indirect_lighting", bool(br.get("affect_dynamic_indirect_lighting", True))),
-        )
-        entries = []
-        for mesh_path, weight in br["entries"]:
-            mesh = unreal.EditorAssetLibrary.load_asset(mesh_path)
-            if mesh is None:
-                _log(f"PCG: {br['slot']}: mesh {mesh_path} not found, skipped.")
-                continue
-            entry = unreal.PCGMeshSelectorWeightedEntry()
-            desc = entry.get_editor_property("descriptor")
-            desc.set_editor_property("static_mesh", mesh)
-            for prop, val in desc_props:
-                try:
-                    desc.set_editor_property(prop, val)
-                except Exception:
-                    pass
-            entry.set_editor_property("descriptor", desc)
-            entry.set_editor_property("weight", int(weight))
-            entries.append(entry)
-        selector.set_editor_property("mesh_entries", entries)
-        g.edge(spawner_src, spawner, "In")
+        _spawner(unreal, g, br, br["entries"], plan["materials"], spawner_src, r)
         spawned += 1
     return spawned
+
+
+def _seated_branch(unreal: Any, g: _PCG, br: dict[str, Any], mesh: str, places: list[dict[str, Any]],
+                   material: str | None, path_tex: Any, row: float) -> None:
+    """Spawn one rock mesh at exact transforms, still keeping it off the path."""
+    points = []
+    for i, place in enumerate(places):
+        rot = unreal.MathLibrary.make_rot_from_zx(_vec(unreal, place["z"]), _vec(unreal, place["x"]))
+        point = unreal.PCGPoint()
+        point.set_editor_property("transform", unreal.Transform(_vec(unreal, place["at"]), rot, _vec(unreal, [place["scale"]] * 3)))
+        half = 25.0
+        point.set_editor_property("bounds_min", unreal.Vector(-half, -half, -half))
+        point.set_editor_property("bounds_max", unreal.Vector(half, half, half))
+        point.set_editor_property("density", 1.0)
+        point.set_editor_property("seed", int(br["seed"]) + i)
+        points.append(point)
+    source, ps = g.node("PCGCreatePointsSettings", 1, row)
+    _set_first_property(ps, ("points_to_create", "points"), points)
+    ps.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
+    ps.set_editor_property("cull_points_outside_volume", False)
+    if path_tex is not None and br["avoid_path"]:
+        diff, ds = g.node("PCGDifferenceSettings", 2, row)
+        ds.set_editor_property("mode", _enum(unreal, "PCGDifferenceMode", "DISCRETE"))
+        ds.set_editor_property("density_function", _enum(unreal, "PCGDifferenceDensityFunction", "CLAMPED_SUBSTRACTION",
+                                                         "CLAMPED_SUBTRACTION"))
+        g.edge(source, diff, "Source")
+        g.edge(path_tex, diff, "Differences")
+        keep, _ = g.node("PCGDensityFilterSettings", 3, row, lower_bound=PATH_KEEP_THRESHOLD, upper_bound=1.0)
+        g.edge(diff, keep, "In")
+        source = keep
+    _spawner(unreal, g, br, [(mesh, WEIGHT_UNIT)], {mesh: material} if material else {}, source, row)
+
+
+def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, int]], materials: dict[str, str],
+             source: Any, row: float) -> None:
+    spawner, sps = g.node("PCGStaticMeshSpawnerSettings", 8, row)
+    selector = sps.get_editor_property("mesh_selector_parameters")
+    cull_start, cull_end = br.get("cull_distance", (0, 0))
+    desc_props = (
+        ("instance_start_cull_distance", int(cull_start)),
+        ("instance_end_cull_distance", int(cull_end)),
+        ("cast_shadow", bool(br.get("cast_shadow", True))),
+        ("cast_dynamic_shadow", bool(br.get("cast_shadow", True))),
+        ("affect_distance_field_lighting", bool(br.get("affect_distance_field", True))),
+        ("world_position_offset_disable_distance", int(br.get("wpo_disable_distance", 0))),
+        ("visible_in_ray_tracing", bool(br.get("visible_in_ray_tracing", True))),
+        ("affect_dynamic_indirect_lighting", bool(br.get("affect_dynamic_indirect_lighting", True))),
+    )
+    entries = []
+    for mesh_path, weight in meshes:
+        mesh = unreal.EditorAssetLibrary.load_asset(mesh_path)
+        if mesh is None:
+            _log(f"PCG: {br['slot']}: mesh {mesh_path} not found, skipped.")
+            continue
+        entry = unreal.PCGMeshSelectorWeightedEntry()
+        desc = entry.get_editor_property("descriptor")
+        desc.set_editor_property("static_mesh", mesh)
+        for prop, val in desc_props:
+            try:
+                desc.set_editor_property(prop, val)
+            except Exception:
+                pass
+        if materials.get(mesh_path):
+            desc.set_editor_property("override_materials", [unreal.EditorAssetLibrary.load_asset(materials[mesh_path])])
+        entry.set_editor_property("descriptor", desc)
+        entry.set_editor_property("weight", int(weight))
+        entries.append(entry)
+    selector.set_editor_property("mesh_entries", entries)
+    g.edge(source, spawner, "In")
 
 
 def ensure_scatter_graph(unreal: Any, plan: dict[str, Any], force: bool = False) -> tuple[Any, bool]:
@@ -490,6 +555,7 @@ def ensure_scatter_graph(unreal: Any, plan: dict[str, Any], force: bool = False)
     _clear_graph(graph)
     count = _build_graph(unreal, graph, plan)
     eal.set_metadata_tag(graph, SIGNATURE_TAG, plan["signature"])
+    eal.set_metadata_tag(graph, SLOTS_TAG, slots_record(plan))
     eal.save_loaded_asset(graph, False)
     _log(f"Built {plan['graph']} v{SCATTER_BUILD_VERSION} ({count} slot branches).")
     return graph, True
@@ -500,6 +566,9 @@ def read_scatter_slots(unreal: Any, slug: str) -> dict[str, dict[str, Any]]:
     path = f"{graph_folder(slug)}/{graph_name(slug)}"
     if not unreal.EditorAssetLibrary.does_asset_exist(path):
         return {}
+    record = slots_from_record(unreal.EditorAssetLibrary.get_metadata_tag(unreal.EditorAssetLibrary.load_asset(path), SLOTS_TAG))
+    if record:
+        return record[0]
     nodes: list[tuple[str, Any]] = []
     for node in unreal.EditorAssetLibrary.load_asset(path).get_editor_property("nodes"):
         settings = node.get_settings()
@@ -520,6 +589,9 @@ def read_density(unreal: Any, slug: str) -> float | None:
     path = f"{graph_folder(slug)}/{graph_name(slug)}"
     if not unreal.EditorAssetLibrary.does_asset_exist(path):
         return None
+    record = slots_from_record(unreal.EditorAssetLibrary.get_metadata_tag(unreal.EditorAssetLibrary.load_asset(path), SLOTS_TAG))
+    if record:
+        return record[1]
     samplers = []
     for node in unreal.EditorAssetLibrary.load_asset(path).get_editor_property("nodes"):
         settings = node.get_settings()

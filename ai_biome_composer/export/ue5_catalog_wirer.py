@@ -513,6 +513,58 @@ def _landscape_world_bounds(unreal: Any, landscape: Any) -> tuple[Any, Any]:
     )
 
 
+def rock_piles_to_boulders(slots: dict[str, dict[str, Any]], size_cm: Any) -> dict[str, dict[str, Any]]:
+    """Move metre-wide rocks out of the loose-stone slot: they need seating like any boulder."""
+    debris = slots.get("DebrisMeshes")
+    if not debris or debris.get("proxy"):
+        return slots
+    big = [e for e in debris["entries"] if re.search(r"rock|boulder|stone", e[0].rsplit("/", 1)[-1], re.I)
+           and size_cm(e[0])[0] > 150.0 and size_cm(e[0])[1] > 15.0]
+    if not big:
+        return slots
+    boulders = slots.get("BoulderMeshes") or {"entries": [], "proxy": False}
+    have = [] if boulders.get("proxy") else list(boulders["entries"])
+    weight = max(1, round(sum(w for _, w in have) / len(have))) if have else big[0][1]
+    out = {**slots, "BoulderMeshes": {**boulders, "proxy": False, "entries":
+                                      have + [(m, weight) for m, _ in big if m not in {h[0] for h in have}]}}
+    rest = [e for e in debris["entries"] if e not in big]
+    if rest:
+        out["DebrisMeshes"] = {**debris, "entries": rest}
+    else:
+        out.pop("DebrisMeshes")
+    return out
+
+
+def _mesh_size(unreal: Any, path: str) -> tuple[float, float]:
+    mesh = unreal.EditorAssetLibrary.load_asset(path)
+    if not isinstance(mesh, unreal.StaticMesh):
+        return 0.0, 0.0
+    box = mesh.get_bounding_box()
+    return max(box.max.x - box.min.x, box.max.y - box.min.y), box.max.z - box.min.z
+
+
+def _seat_rocks(unreal: Any, scatter: Any, mat_mod: Any, landscape: Any, slug: str, plan: dict[str, Any]) -> None:
+    """Fit the plan's boulders and cliffs to the terrain and blend their bases into it."""
+    placement = _load_sibling("ue5_rock_placement.py", "aibiome_rock_placement")
+    if not any(b["slot"] in placement.RULES for b in plan["branches"]):
+        return
+    heights = placement.read_heights(unreal, landscape)
+    seated, shapes = placement.bake(unreal, heights, plan["branches"], plan["water_z_cm"])
+    rock_mat = _load_sibling("ue5_rock_material.py", "aibiome_rock_material")
+    saved = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir()))
+    ground = mat_mod.landscape_instance(unreal, landscape)
+    # Moss and grass already soften temperate rocks; bare sand and ash drift onto them more.
+    planted = any(b["slot"] in ("GrassMeshes", "FernMeshes") for b in plan["branches"])
+    plan["seated"] = seated
+    tall = {m: s["tall"] for m, s in shapes.items()}
+    for branch in plan["branches"]:  # loose stones are scattered by PCG, but should match the rocks they came from
+        for path, _ in branch["entries"] if branch["slot"] == "DebrisMeshes" else ():
+            tall[path] = _mesh_size(unreal, path)[1]
+    plan["materials"] = rock_mat.ground_rocks(unreal, mat_mod, slug, heights, tall, ground, saved / "AIBiome" / "work",
+                                              dust=0.08 if planted else 0.3, match=0.2 if planted else 0.6)
+    plan["signature"] = scatter.plan_signature(plan)
+
+
 def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str, list[list[str]]],
                  tree_meshes: list[str], slug_hint: str | None, density_scale: float,
                  fern_meshes: list[str] | None = None,
@@ -538,9 +590,11 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
     if slots_override is not None:
         slots = dict(slots_override)
         proxy = bool(slots.get("TreeMeshes", {}).get("proxy"))
+    slots = rock_piles_to_boulders(slots, lambda path: _mesh_size(unreal, path))
     plan = scatter.scatter_plan(slug, slots, water_z_cm=_water_z(unreal, scatter, tag), path_mask=mask_path,
                                 projection=projection, z_range_cm=(origin.z - half.z, origin.z + half.z),
                                 density_scale=density_scale)
+    _seat_rocks(unreal, scatter, mat_mod, landscape, slug, plan)
     graph, rebuilt = scatter.ensure_scatter_graph(unreal, plan)
     volume = scatter.ensure_volume(unreal, plan, graph, ((origin.x, origin.y, origin.z), (half.x, half.y, half.z)))
     result = scatter.generate(unreal, volume)
