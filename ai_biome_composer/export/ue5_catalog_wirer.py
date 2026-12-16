@@ -565,7 +565,11 @@ def run(biome: str | None = None, *, catalog: str | None = None, manifest: str |
     # 1. Landscape material: make sure the master is v4, then wire the selected surfaces.
     defaults = mat_mod.ensure_default_textures(unreal)
     master, rebuilt = mat_mod.build_master_material(unreal, defaults)
-    mi = mat_mod.ensure_active_instance(unreal, master)
+    try:
+        target, target_slug = find_landscape(unreal, landscape)
+        mi = mat_mod.landscape_instance(unreal, target) or mat_mod.ensure_biome_instance(unreal, master, target_slug)
+    except WirerError:
+        mi = mat_mod.ensure_active_instance(unreal, master)
     mel = unreal.MaterialEditingLibrary
     user_slots = mat_mod.layer_texture_overrides(mi)
     layers_report: dict[str, Any] = {}

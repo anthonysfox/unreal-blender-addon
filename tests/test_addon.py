@@ -3704,6 +3704,21 @@ class _FakeWidget:
 class _FakeSession:
     def __init__(self):
         self.slug, self.calls, self.search_callbacks = None, [], []
+        self.unsaved, self.biomes, self.recipe = False, ["fen"], None
+        self.placed = 1200
+
+    def has_unsaved_level(self): return self.unsaved
+    def level_biomes(self): return self.biomes
+    def read_recipe(self, slug): return self.recipe
+    def write_spec_file(self, slug, spec): return f"{slug}.json"
+
+    def import_new(self, pack, **kwargs):
+        self.calls.append(("import_new", pack, kwargs))
+        return {"slug": "lake", "name": "Lake", "replaced": [], "new_level": kwargs["new_level"]}
+
+    def import_revision(self, pack, slug, recipe):
+        self.calls.append(("import_revision", pack, slug, recipe))
+        return {"relit": False}
 
     def scan_level(self, slug=None):
         self.slug = slug or self.slug or "fen"
@@ -3721,6 +3736,10 @@ class _FakeSession:
     def rescatter(self, state):
         self.calls.append(("rescatter", state))
         return {"slug": "fen", "slot_counts": {"TreeMeshes": 3}}
+
+    def watch_scatter(self, slug, on_done):
+        self.calls.append(("watch", slug))
+        on_done(self.placed)
 
     def search_fab(self, query, mode, on_done):
         self.calls.append(("search", query, mode))
@@ -3894,6 +3913,7 @@ class TestUE5StudioUI(unittest.TestCase):
     def test_scan_syncs_sliders_and_apply_keeps_values_without_a_slider(self):
         env = self._open()
         self.assertAlmostEqual(env.widgets["spin_fog_density"].value, 0.02)
+        self.assertAlmostEqual(env.widgets["spin_density_scale"].value, 1.0)
         env.widgets["spin_density_scale"].value = 1.7
         env.widgets["spin_sun_pitch"].value = -12.0
         env.widgets["btn_scan"].on_clicked.broadcast()
@@ -3904,11 +3924,11 @@ class TestUE5StudioUI(unittest.TestCase):
         self.assertEqual((kind, state["sun_pitch"], state["cliff_tiling"]), ("apply", -12.0, 0.0099))
         env.widgets["btn_discover"].on_clicked.broadcast()
         env.pump()
-        self.assertEqual(env.ui.session.calls[-1][0], "scatter")
-        self.assertAlmostEqual(env.ui.session.calls[-1][1]["density_scale"], 1.7)
+        self.assertEqual(env.ui.session.calls[-2][0], "scatter")
+        self.assertAlmostEqual(env.ui.session.calls[-2][1]["density_scale"], 1.7)
         env.widgets["btn_scatter"].on_clicked.broadcast()
         env.pump()
-        self.assertEqual(env.ui.session.calls[-1][0], "rescatter")
+        self.assertEqual(env.ui.session.calls[-2][0], "rescatter")
 
     def test_rebinding_the_same_widget_does_not_double_the_clicks(self):
         env = self._open()
@@ -3917,7 +3937,7 @@ class TestUE5StudioUI(unittest.TestCase):
         env.pump()
         env.widgets["btn_scatter"].on_clicked.broadcast()
         env.pump()
-        self.assertEqual([c[0] for c in env.ui.session.calls], ["rescatter"])
+        self.assertEqual([c[0] for c in env.ui.session.calls], ["rescatter", "watch"])
 
     def test_a_tab_from_an_older_version_is_left_alone(self):
         env = self._open()
@@ -3939,6 +3959,96 @@ class TestUE5StudioUI(unittest.TestCase):
         env.widgets["btn_scatter"].on_clicked.broadcast()
         env.pump()
         self.assertEqual(env.ui.session.calls, [])
+
+    def test_new_level_is_the_default_and_protects_unsaved_work(self):
+        env = self._open()
+        env.ui.session.unsaved = True
+        env.widgets["btn_generate"].on_clicked.broadcast()
+        self.assertIn("unsaved", env.widgets["txt_status"].text)
+        self.assertEqual(env.ui.session.calls, [])
+        env.ui.session.unsaved = False
+        env.widgets["txt_prompt"].text = ""
+        env.widgets["btn_generate"].on_clicked.broadcast()
+        env.ui.session.calls[-1][1]["on_done"]("C:/pack", "")
+        env.pump()
+        kind, pack, options = env.ui.session.calls[-1]
+        self.assertEqual((kind, pack, options["new_level"]), ("import_new", "C:/pack", True))
+        self.assertTrue(env.widgets["btn_generate"].enabled)
+
+    def test_replacing_a_biome_takes_two_presses(self):
+        env = self._open()
+        env.widgets["cmb_place"].set_selected_option(ue5_studio_ui.THIS_LEVEL)
+        env.widgets["btn_generate"].on_clicked.broadcast()
+        self.assertIn("fen", env.widgets["txt_status"].text)
+        self.assertEqual(env.ui.session.calls, [])
+        env.widgets["btn_generate"].on_clicked.broadcast()
+        self.assertEqual([c[0] for c in env.ui.session.calls], ["generate"])
+
+    def _with_recipe(self, history=()):
+        env = self._open()
+        env.ui.session.recipe = {"spec": {"biome_name": "Fen", "v": 2}, "resolution": 505, "tier": "FAST",
+                                 "history": list(history)}
+        env.widgets["btn_scan"].on_clicked.broadcast()
+        return env
+
+    def test_biomes_from_elsewhere_cannot_be_changed(self):
+        env = self._open()
+        self.assertFalse(env.widgets["btn_variation"].enabled)
+        self.assertIn("wasn't generated from this tab", env.widgets["txt_recipe"].text)
+
+    def test_variation_then_back(self):
+        env = self._with_recipe()
+        self.assertFalse(env.widgets["btn_back"].enabled)
+        env.widgets["btn_variation"].on_clicked.broadcast()
+        options = env.ui.session.calls[-1][1]
+        self.assertEqual((options["spec_path"], options["resolution"], options["tier"]), ("fen.json", 505, "FAST"))
+        self.assertIsInstance(options["seed"], int)
+        options["on_done"]("C:/pack", "")
+        env.pump()
+        kind, _, slug, recipe = env.ui.session.calls[-1]
+        self.assertEqual((kind, slug, recipe["history"]), ("import_revision", "fen", [{"biome_name": "Fen", "v": 2}]))
+
+        env = self._with_recipe(history=[{"biome_name": "Fen", "v": 1}])
+        env.widgets["btn_back"].on_clicked.broadcast()
+        self.assertNotIn("seed", env.ui.session.calls[-1][1])
+        env.ui.session.calls[-1][1]["on_done"]("C:/pack", "")
+        env.pump()
+        recipe = env.ui.session.calls[-1][3]
+        self.assertEqual((recipe["spec"]["v"], recipe["history"]), (1, []))
+
+    def test_describing_a_change_needs_text_and_a_key(self):
+        env = self._with_recipe()
+        with mock.patch.dict(os.environ, {"AI_BIOME_API_KEY": ""}):
+            env.widgets["btn_update"].on_clicked.broadcast()
+            env.widgets["txt_change"].text = "steeper cliffs"
+            env.widgets["btn_update"].on_clicked.broadcast()
+            self.assertEqual(env.ui.session.calls, [])
+            env.widgets["txt_api_key"].text = "k"
+            env.widgets["btn_update"].on_clicked.broadcast()
+        options = env.ui.session.calls[-1][1]
+        self.assertEqual((options["change"], options["api_key"]), ("steeper cliffs", "k"))
+
+    def test_a_revision_is_dropped_when_another_level_is_open(self):
+        env = self._with_recipe()
+        env.widgets["btn_variation"].on_clicked.broadcast()
+        env.ui.session.biomes = []
+        env.ui.session.calls[-1][1]["on_done"]("C:/pack", "")
+        env.pump()
+        self.assertNotIn("import_revision", [c[0] for c in env.ui.session.calls])
+        self.assertIn("no longer in the open level", env.widgets["txt_status"].text)
+
+    def test_opening_a_level_keeps_the_form_but_not_the_key(self):
+        env = self._open()
+        env.widgets["txt_api_key"].text = "secret"
+        env.widgets["txt_prompt"].text = "fjord"
+        env.widgets["cmb_tier"].set_selected_option("FAST")
+        env.widgets["btn_generate"].on_clicked.broadcast()
+        fresh = env.new_instance()
+        env.ui._next_watch = 0.0
+        env.pump()
+        self.assertEqual((fresh["txt_prompt"].text, fresh["cmb_tier"].get_selected_option(), fresh["txt_api_key"].text),
+                         ("fjord", "FAST", ""))
+        self.assertNotIn("secret", json.dumps(env.ui.form))
 
     def test_unmoved_sliders_do_not_overwrite_the_level(self):
         synced = {"sun_pitch": -25.0, "fog_density": 0.008}
@@ -4002,6 +4112,55 @@ class TestUE5StudioUI(unittest.TestCase):
         self.assertIn("bad spec", env.widgets["txt_status"].text)
 
 
+class TestBiomeRevisions(unittest.TestCase):
+    def test_slugs_stay_unique(self):
+        self.assertEqual(ue5_studio.unique_slug("lake", {"dune"}.__contains__), "lake")
+        self.assertEqual(ue5_studio.unique_slug("lake", {"lake", "lake_2"}.__contains__), "lake_3")
+
+    def test_history_round_trip_and_limit(self):
+        recipe = {"spec": 0, "tier": "FAST", "history": []}
+        for spec in range(1, 9):
+            recipe = ue5_studio.next_recipe(recipe, spec)
+        self.assertEqual((recipe["spec"], recipe["history"]), (8, [3, 4, 5, 6, 7]))
+        back = ue5_studio.previous_recipe(recipe)
+        self.assertEqual((back["spec"], back["history"], back["tier"]), (7, [3, 4, 5, 6], "FAST"))
+        self.assertIsNone(ue5_studio.previous_recipe({"spec": 1}))
+
+    def test_density_is_read_back_from_the_graph(self):
+        rules = ue5_scatter.SLOT_RULES
+        samplers = [(r["seed"], round(r["density"] * 1.5, 6)) for r in rules.values()] + [(4084, 0.008)]
+        self.assertAlmostEqual(ue5_scatter.density_from_samplers(samplers), 1.5)
+        self.assertIsNone(ue5_scatter.density_from_samplers([(1, 2.0)]))
+
+    def test_seed_and_spec_options_change_the_terrain(self):
+        with tempfile.TemporaryDirectory() as td:
+            spec_path = Path(td) / "spec.json"
+            spec_path.write_text(json.dumps(schema.BUILTIN_PRESETS["ALPINE_LAKE"]), encoding="utf-8")
+            heights = []
+            for name, seed in (("a", 5), ("b", 6), ("c", 5)):
+                out = Path(td) / name
+                self.assertEqual(ue5_native_pack.main(["--spec", str(spec_path), "--out", str(out), "--res", "505",
+                                                       "--tier", "FAST", "--seed", str(seed)]), 0)
+                pack = next(out.iterdir())
+                heights.append((pack / "heightmap.png").read_bytes())
+                self.assertEqual(json.loads((pack / "layout.json").read_text())["biome_spec"]["terrain"]["seed"], seed)
+            self.assertNotEqual(heights[0], heights[1])
+            self.assertEqual(heights[0], heights[2], "the same seed must rebuild the same terrain")
+            plan = ue5_import.build_import_plan(json.loads((pack / "layout.json").read_text()), pack, "alpine_lake_dawn_2")
+            self.assertEqual((plan["slug"], plan["tag"]), ("alpine_lake_dawn_2", "AIBiome:alpine_lake_dawn_2"))
+
+    def test_revise_keeps_name_and_seed(self):
+        spec = schema.BiomeSpec.from_dict(schema.BUILTIN_PRESETS["ALPINE_LAKE"])
+        answer = spec.to_dict()
+        answer["biome_name"] = "Renamed"
+        answer["terrain"] = {**answer["terrain"], "seed": 1, "height_scale": 40.0}
+        with mock.patch.object(ai_client, "_call_structured_json", return_value=answer) as call:
+            revised = ai_client.revise_biome_spec(spec, "taller mountains", api_key="k")
+        self.assertIn("taller mountains", call.call_args.kwargs["prompt"])
+        self.assertEqual((revised.biome_name, revised.terrain.seed), (spec.biome_name, spec.terrain.seed))
+        self.assertGreater(revised.terrain.height_scale, spec.terrain.height_scale)
+
+
 class TestNativePackSubprocess(unittest.TestCase):
     def test_command_keeps_the_api_key_out_of_the_arguments(self):
         cmd = ue5_studio.build_native_pack_command("python", r"C:\repo", "out", prompt="fjord")
@@ -4022,6 +4181,72 @@ class TestNativePackSubprocess(unittest.TestCase):
             proc = subprocess.run(cmd, env=ue5_studio.native_pack_environment(), capture_output=True, text=True, cwd=td)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(len(list(Path(td).glob("*/layout.json"))), 1)
+
+
+
+class TestLakeRegressions(unittest.TestCase):
+    """Bugs found by looking at the first lake generated without Blender."""
+
+    def test_lake_basin_slopes_into_water_for_any_seed(self):
+        from ai_biome_composer.core.schema import get_builtin_preset
+        from ai_biome_composer.core.terrain_heightfield import generate_biome_heightfield
+
+        for seed in (88, 1, 2, 3):
+            spec = get_builtin_preset("ALPINE_LAKE")
+            spec.terrain.seed = seed
+            field = generate_biome_heightfield(spec, grid_res=128, performance_tier="FAST")
+            z, n = field["z"], 128
+            wet = float((z < field["water_level_z"]).mean())
+            self.assertGreater(wet, 0.10, seed)
+            self.assertLess(wet, 0.65, seed)
+            # Water opens toward +X/+Y (top right); the wooded slopes are on -X/-Y (bottom left).
+            self.assertGreater(z[-n // 4:, : n // 4].mean(), z[: n // 4, -n // 4:].mean() + 5.0, seed)
+
+    def test_smoothstep_accepts_reversed_edges(self):
+        import numpy as np
+        from ai_biome_composer.core.terrain_heightfield import _smoothstep
+
+        ramp = _smoothstep(1.0, 0.0, np.array([-1.0, 0.0, 0.5, 1.0, 2.0]))
+        np.testing.assert_allclose(ramp, [1.0, 1.0, 0.5, 0.0, 0.0], atol=1e-9)
+
+    def test_water_fog_is_per_pixel_and_viewport_call_is_complete(self):
+        source = (Path(__file__).resolve().parents[1] / "ai_biome_composer/export/ue5_import.py").read_text(encoding="utf-8")
+        self.assertIn('set_editor_property("compute_fog_per_pixel", True)', source)
+        self.assertIn("get_active_viewport_config_key()", source)
+
+
+class TestScatterWatch(unittest.TestCase):
+    """The first scatter of a biome can lose its generate request, so the tab has to check."""
+
+    def _run(self, generated_after, count=lambda t: 22848):
+        clock, ticks, executed, done = [0.0], {}, [], []
+        fake = types.SimpleNamespace(
+            register_slate_post_tick_callback=lambda fn: ticks.setdefault("fn", fn) and "h",
+            unregister_slate_post_tick_callback=lambda h: ticks.clear(),
+            PCGEditorSubsystem=object,
+            get_editor_subsystem=lambda cls: types.SimpleNamespace(execute_graph_instance=executed.append),
+        )
+        session = ue5_studio.StudioSession()
+        session._scatter_status = lambda slug: ("comp", len(executed) >= generated_after, count(clock[0]))
+        with mock.patch.dict(sys.modules, {"unreal": fake}), mock.patch.object(ue5_studio.time, "monotonic", lambda: clock[0]):
+            session.watch_scatter("lake", done.append)
+            while ticks and clock[0] < 100:
+                clock[0] += 0.3
+                ticks["fn"](0.3)
+        return executed, done
+
+    def test_no_retry_when_generated(self):
+        self.assertEqual(self._run(0), ([], [22848]))
+
+    def test_lost_request_is_asked_again(self):
+        self.assertEqual(self._run(1), (["comp"], [22848]))
+
+    def test_flat_ground_first_pass_is_not_reported(self):
+        self.assertEqual(self._run(0, lambda t: 50198 if t < 1.5 else 24858), ([], [24858]))
+
+    def test_gives_up_honestly(self):
+        executed, done = self._run(99)
+        self.assertEqual((len(executed), done), (3, [None]))
 
 
 if __name__ == "__main__":

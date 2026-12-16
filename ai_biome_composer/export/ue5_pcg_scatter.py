@@ -187,6 +187,13 @@ def slots_from_nodes(nodes: list[tuple[str, Any]]) -> dict[str, dict[str, Any]]:
     return slots
 
 
+def density_from_samplers(samplers: list[tuple[int, float]]) -> float | None:
+    """The density scale a graph was built with, from its (seed, points per m^2) samplers."""
+    rules = {rule["seed"]: rule["density"] for rule in SLOT_RULES.values()}
+    found = [(rules[seed], points / rules[seed]) for seed, points in samplers if seed in rules]
+    return round(max(found)[1], 3) if found else None
+
+
 def plan_signature(plan: dict[str, Any]) -> str:
     body = {k: v for k, v in plan.items() if k != "signature"}
     return "sha256:" + hashlib.sha256(json.dumps(body, sort_keys=True, default=list).encode("utf-8")).hexdigest()[:24]
@@ -507,6 +514,19 @@ def read_scatter_slots(unreal: Any, slug: str) -> dict[str, dict[str, Any]]:
                     entries.append((mesh.get_path_name(), entry.get_editor_property("weight")))
             nodes.append(("spawner", entries))
     return slots_from_nodes(nodes)
+
+
+def read_density(unreal: Any, slug: str) -> float | None:
+    path = f"{graph_folder(slug)}/{graph_name(slug)}"
+    if not unreal.EditorAssetLibrary.does_asset_exist(path):
+        return None
+    samplers = []
+    for node in unreal.EditorAssetLibrary.load_asset(path).get_editor_property("nodes"):
+        settings = node.get_settings()
+        if isinstance(settings, unreal.PCGSurfaceSamplerSettings):
+            samplers.append((int(settings.get_editor_property("seed")),
+                             float(settings.get_editor_property("points_per_squared_meter"))))
+    return density_from_samplers(samplers)
 
 
 def find_tagged(unreal: Any, tag: str, cls: Any) -> list[Any]:

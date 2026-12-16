@@ -129,7 +129,8 @@ def apply_fab_scene(
 
     defaults = mat_mod.ensure_default_textures(unreal)
     master, rebuilt = mat_mod.build_master_material(unreal, defaults)
-    mi = mat_mod.ensure_active_instance(unreal, master)
+    landscape, slug = wirer.find_landscape(unreal, landscape_slug or plan["slug"])
+    mi = mat_mod.landscape_instance(unreal, landscape) or mat_mod.ensure_biome_instance(unreal, master, slug)
 
     wired_layers: dict[str, Any] = {}
     for layer, info in plan["layers"].items():

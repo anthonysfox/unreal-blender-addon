@@ -12,7 +12,9 @@ from .schema import BiomeSpec
 
 
 def _smoothstep(edge0: float | np.ndarray, edge1: float | np.ndarray, x: np.ndarray) -> np.ndarray:
-    span = np.maximum(1e-6, np.asarray(edge1, dtype=np.float64) - np.asarray(edge0, dtype=np.float64))
+    # Reversed edges (edge0 > edge1) are a falling ramp; only a zero-width span needs guarding.
+    span = np.asarray(edge1, dtype=np.float64) - np.asarray(edge0, dtype=np.float64)
+    span = np.where(np.abs(span) < 1e-6, 1e-6, span)
     t = np.clip((x - edge0) / span, 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
 

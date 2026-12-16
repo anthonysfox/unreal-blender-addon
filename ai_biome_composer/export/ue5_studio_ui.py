@@ -27,6 +27,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import random
 import statistics
 import sys
 import time
@@ -35,7 +36,7 @@ import types
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-STUDIO_UI_VERSION = "4"
+STUDIO_UI_VERSION = "5"
 EUW_FOLDER = "/Game/AIBiome/UI"
 EUW_NAME = "EUW_AIBiomeComposer"
 EUW_ASSET_PATH = f"{EUW_FOLDER}/{EUW_NAME}"
@@ -62,6 +63,9 @@ TABS = (("generate", "Generate"), ("fab", "Fab Assets"), ("lookdev", "Scatter & 
 PRESETS = ("ALPINE_LAKE", "BASALT_CANYON", "DESERT_RUINS", "VOLCANIC_CALDERA")
 RESOLUTIONS = ("505", "1009", "2017")
 TIERS = ("FAST", "BALANCED", "CINEMATIC")
+NEW_LEVEL, THIS_LEVEL = "A new level", "This level (replaces its biome)"
+PLACES = (NEW_LEVEL, THIS_LEVEL)
+CONFIRM_SECONDS = 15.0
 FAB_MODES = (
     ("Free UE Packs", "free_packs"),
     ("Megascans 3D Plants", "megascans_gltf"),
@@ -87,6 +91,9 @@ SCATTER_ONLY_KEYS = ("density_scale",)
 # Button widget name -> StudioUI method. Tab and Fab row buttons are bound by index.
 BUTTON_HANDLERS = {
     "btn_generate": "on_generate",
+    "btn_update": "on_update",
+    "btn_variation": "on_variation",
+    "btn_back": "on_back",
     "btn_search": "on_search",
     "btn_choice_install": "on_choice_install",
     "btn_choice_cancel": "on_choice_cancel",
@@ -155,11 +162,24 @@ def _generate_tab() -> dict[str, Any]:
         _field("Preset", _node("EditorUtilityComboBoxString", "cmb_preset")),
         _field("Resolution", _node("EditorUtilityComboBoxString", "cmb_resolution")),
         _field("Quality tier", _node("EditorUtilityComboBoxString", "cmb_tier")),
+        _field("Build it in", _node("EditorUtilityComboBoxString", "cmb_place")),
         _field("API key", _node("EditorUtilityEditableTextBox", "txt_api_key", password=True)),
         _note("", "txt_api_note"),
         _button("btn_generate", "Generate & Import Biome", slot={"pad": (0, 8, 0, 4)},
-                tooltip="Builds the pack in the background, then imports it into the open level."),
-        _note("Imports into the level that is open. A biome with the same name is replaced."),
+                tooltip="Generates in the background, then builds it where you chose."),
+        _heading("Change the biome in this level"),
+        _note("", "txt_recipe"),
+        _node("SizeBox", "", _node("EditorUtilityMultiLineEditableTextBox", "txt_change",
+                                   hint="steeper cliffs, a wider river, warmer evening light"),
+              min_height=52.0, slot={"pad": (0, 0, 0, 6)}),
+        _button("btn_update", "Update Biome", slot={"pad": (0, 2, 0, 4)},
+                tooltip="Changes what you describe and keeps the rest. Needs an API key."),
+        _node("HorizontalBox", "",
+              _button("btn_variation", "New Variation", slot={"fill": 1.0, "pad": (0, 0, 3, 0)},
+                      tooltip="Same biome, different terrain shape. No API key needed."),
+              _button("btn_back", "Back to Previous", slot={"fill": 1.0, "pad": (3, 0, 0, 0)},
+                      tooltip="Returns to the version before the last change."),
+              slot={"pad": (0, 0, 0, 10)}),
     )
 
 
@@ -503,6 +523,9 @@ class StudioUI:
         self.choice: dict[str, Any] | None = None
         self.scan: dict[str, Any] | None = None
         self.synced: dict[str, float] = {}
+        self.recipe: dict[str, Any] | None = None
+        self.form: dict[str, str] = {}
+        self._confirm: tuple[str, float] = ("", 0.0)
         self.generating = False
         self._profiling = False
         self.last_timings: dict[str, Any] = {}
@@ -585,9 +608,7 @@ class StudioUI:
     def say(self, message: str) -> None:
         self.status = str(message)
         _log(self.status)
-        widget = self.widget("txt_status")
-        if widget:
-            widget.set_text(self.status)
+        self._set_text("txt_status", self.status)
 
     def _set_text(self, name: str, value: str) -> None:
         widget = self.widget(name)
@@ -665,6 +686,7 @@ class StudioUI:
         self._fill_combo("cmb_preset", PRESETS, defaults["preset"])
         self._fill_combo("cmb_resolution", RESOLUTIONS, str(defaults["resolution"]))
         self._fill_combo("cmb_tier", TIERS, defaults["tier"])
+        self._fill_combo("cmb_place", PLACES, NEW_LEVEL)
         self._fill_combo("cmb_fab_mode", [label for label, _ in FAB_MODES], FAB_MODES[0][0])
         has_env_key = bool(os.environ.get(API_KEY_ENV, "").strip())
         self._set_text("txt_api_note", f"Using {API_KEY_ENV} unless you type a key here. Keys are never saved."
@@ -685,12 +707,15 @@ class StudioUI:
                 self._connect(spin, "on_end_slider_movement", self.on_slider_released)
 
         self.show_tab(self.active_tab)
+        self._set_text("txt_status", self.status)
         self._render_results()
         self._render_choice()
-        find("btn_generate").set_is_enabled(not self.generating)
+        self._restore_form()
         self.scan = None
+        self.recipe = None
+        self._refresh_buttons()
         self._live_at = None
-        self._later(self.on_scan)
+        self._later(lambda: self.on_scan(quiet=True))
 
     def show_tab(self, index: int) -> None:
         import unreal
@@ -703,49 +728,169 @@ class StudioUI:
 
     # -- generate --
 
+    def _remember_form(self) -> None:
+        """Opening a level recreates the tab, so keep what was filled in (never the API key)."""
+        self.form = {name: str(self.widget(name).get_text()) for name in ("txt_prompt", "txt_change")}
+        self.form.update({name: str(self.widget(name).get_selected_option())
+                          for name in ("cmb_preset", "cmb_resolution", "cmb_tier", "cmb_place")})
+
+    def _restore_form(self) -> None:
+        for name, value in self.form.items():
+            if name.startswith("cmb_"):
+                self.widget(name).set_selected_option(value)
+            else:
+                self.widget(name).set_text(value)
+
+    def _api_key(self) -> str:
+        return str(self.widget("txt_api_key").get_text()).strip() or os.environ.get(API_KEY_ENV, "").strip()
+
+    def _confirmed(self, action: str) -> bool:
+        """True on the second press of the same action within CONFIRM_SECONDS."""
+        now = time.monotonic()
+        asked, when = self._confirm
+        if asked == action and now - when <= CONFIRM_SECONDS:
+            self._confirm = ("", 0.0)
+            return True
+        self._confirm = (action, now)
+        return False
+
     def on_generate(self) -> None:
         if self.generating:
             self.say("A biome is already being generated.")
             return
         prompt = str(self.widget("txt_prompt").get_text()).strip()
-        key = str(self.widget("txt_api_key").get_text()).strip() or os.environ.get(API_KEY_ENV, "").strip()
+        key = self._api_key()
+        new_level = str(self.widget("cmb_place").get_selected_option()) != THIS_LEVEL
         if prompt and not key:
             self.say(f"A prompt needs an API key. Enter one, set {API_KEY_ENV}, or clear the prompt to use a preset.")
             return
+        if new_level and self.session.has_unsaved_level():
+            self.say("The open level has unsaved changes. Save it first (File > Save All), then press Generate again.")
+            return
+        if not new_level:
+            existing = self.session.level_biomes()
+            if existing and not self._confirmed("replace:" + ",".join(existing)):
+                self.say(f"This removes {', '.join(existing)} and its scatter from this level. Your other actors stay. "
+                         "Press Generate again to go ahead.")
+                return
         preset = str(self.widget("cmb_preset").get_selected_option())
+        resolution = int(self.widget("cmb_resolution").get_selected_option())
+        tier = str(self.widget("cmb_tier").get_selected_option())
+        self._remember_form()
         self._set_generating(True)
         self.say(f"Generating {'from your prompt' if prompt else preset}. You can keep working.")
         try:
             self.session.generate_pack_async(
                 prompt=prompt, preset=preset, api_key=key,
-                resolution=int(self.widget("cmb_resolution").get_selected_option()),
-                tier=str(self.widget("cmb_tier").get_selected_option()),
-                on_done=self._guard(self._generated))
+                resolution=resolution, tier=tier,
+                on_done=self._guard(lambda pack, error: self._generated(
+                    pack, error, lambda: self._import_new(pack, new_level, resolution, tier))))
         except Exception:
             self._set_generating(False)
             raise
 
     def _set_generating(self, busy: bool) -> None:
         self.generating = busy
-        button = self.widget("btn_generate")
-        if button:
-            button.set_is_enabled(not busy)
+        self._refresh_buttons()
 
-    def _generated(self, pack_dir: str, error: str) -> None:
+    def _refresh_buttons(self) -> None:
+        """Enable only what can work now, and say what the open level's biome can do."""
+        if self.widget("btn_generate") is None:
+            return
+        recipe = self.recipe or {}
+        ready = self.recipe is not None and not self.generating
+        self.widget("btn_generate").set_is_enabled(not self.generating)
+        self.widget("btn_update").set_is_enabled(ready)
+        self.widget("btn_variation").set_is_enabled(ready)
+        self.widget("btn_back").set_is_enabled(ready and bool(recipe.get("history")))
+        if self.scan is None:
+            note = "Open a level with a generated biome to change it."
+        elif self.recipe is None:
+            note = (f"{self.scan['slug']} wasn't generated from this tab, so it can't be changed here. "
+                    "Scatter & Lookdev still works on it.")
+        else:
+            versions = len(recipe.get("history") or [])
+            note = f"{recipe['spec'].get('biome_name', self.scan['slug'])}. Materials, meshes and density are kept."
+            if versions:
+                note += f" You can go back {versions} version{'s' if versions > 1 else ''}."
+        self._set_text("txt_recipe", note)
+
+    def _generated(self, pack_dir: str, error: str, import_step: Callable[[], None]) -> None:
         if error:
             self._set_generating(False)
             _log(error, error=True)
             self.say(f"Generation failed: {error.strip().splitlines()[-1][:300]}")
             return
-        self.say("Importing into the open level. The editor will pause.")
-        self._later(lambda: self._import_pack(pack_dir))
+        self.say("Building it in Unreal. The editor will pause.")
+        self._later(import_step)
 
-    def _import_pack(self, pack_dir: str) -> None:
+    def _import_new(self, pack_dir: str, new_level: bool, resolution: int, tier: str) -> None:
         try:
-            importer = _load_sibling("ue5_import.py", "aibiome_studio_import")
-            report = importer.run(pack_dir)
-            self._scan(importer.slugify(report["biome"]))
-            self.say(f"Imported {report['biome']}. Use Re-Scatter PCG to add foliage.")
+            result = self.session.import_new(pack_dir, new_level=new_level, resolution=resolution, tier=tier)
+            self._scan(result["slug"])
+            where = f"in a new level, {result['slug']}" if new_level else "in this level"
+            self.say(f"{result['name']} is ready {where}. Add foliage with Auto-Discover & Scatter.")
+        finally:
+            self._set_generating(False)
+
+    # -- change the biome in the level --
+
+    def on_update(self) -> None:
+        change = str(self.widget("txt_change").get_text()).strip()
+        if not change:
+            self.say("Describe what to change first.")
+        elif not self._api_key():
+            self.say(f"Changing a biome with words needs an API key. Enter one or set {API_KEY_ENV}. "
+                     "New Variation works without one.")
+        else:
+            self._revise(f"Changing it: {change}", self.controller.next_recipe, change=change, api_key=self._api_key())
+
+    def on_variation(self) -> None:
+        self._revise("Making a new variation.", self.controller.next_recipe, seed=random.randrange(100000))
+
+    def on_back(self) -> None:
+        self._revise("Going back to the previous version.",
+                     lambda recipe, _spec: self.controller.previous_recipe(recipe), previous=True)
+
+    def _revise(self, message: str, update: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None],
+                *, previous: bool = False, **options: Any) -> None:
+        if self.generating or self.recipe is None or self.scan is None:
+            self.say("There is no generated biome to change in this level.")
+            return
+        recipe, slug = self.recipe, self.scan["slug"]
+        spec = recipe["spec"]
+        if previous:
+            earlier = self.controller.previous_recipe(recipe)
+            if earlier is None:
+                self.say("There is no earlier version.")
+                return
+            spec = earlier["spec"]
+        # The importer fills in the new spec; only the history matters here.
+        after = update(recipe, spec)
+        self._remember_form()
+        self._set_generating(True)
+        self.say(message)
+        try:
+            self.session.generate_pack_async(
+                spec_path=self.session.write_spec_file(slug, spec), resolution=int(recipe["resolution"]),
+                tier=str(recipe["tier"]), **options,
+                on_done=self._guard(lambda pack, error: self._generated(
+                    pack, error, lambda: self._import_revision(pack, slug, after))))
+        except Exception:
+            self._set_generating(False)
+            raise
+
+    def _import_revision(self, pack_dir: str, slug: str, recipe: dict[str, Any]) -> None:
+        try:
+            if slug not in self.session.level_biomes():
+                raise RuntimeError(f"{slug} is no longer in the open level, so nothing was changed.")
+            result = self.session.import_revision(pack_dir, slug, recipe)
+            self._scan(slug)
+            extra = " Sun and fog follow the new version." if result["relit"] else " Your lighting was kept."
+            if result.get("rescattered"):
+                self._report_scatter(slug, f"Updated {slug}.{extra}")
+            else:
+                self.say(f"Updated {slug}.{extra}")
         finally:
             self._set_generating(False)
 
@@ -863,17 +1008,26 @@ class StudioUI:
             if spin and key not in SCATTER_ONLY_KEYS:  # density is not stored in the level
                 spin.set_value(float(result["state"][key]))
                 self.synced[key] = float(spin.get_value())
+        if self.scan is None:
+            # First look at this level: start from the density its scatter was built with.
+            spin = self.widget(slider_widget_name("density_scale"))
+            if spin:
+                spin.set_value(float(result["state"]["density_scale"]))
         self.scan = result
+        self.recipe = self.session.read_recipe(result["slug"])
+        self._refresh_buttons()
         self._live_at = None
         self._set_text("txt_scan", f"{result['landscape']}: {result['total_instances']:,} instances "
                                    f"of {result['pcg_mesh_count']} meshes")
         return result
 
-    def on_scan(self) -> None:
+    def on_scan(self, quiet: bool = False) -> None:
         try:
             result = self._scan()
         except Exception as exc:
             self.scan = None
+            self.recipe = None
+            self._refresh_buttons()
             if type(exc).__name__ != "WirerError":
                 raise
             if "Several" in str(exc):
@@ -881,9 +1035,11 @@ class StudioUI:
             else:
                 note = "No biome in this level yet. Generate one, or open a level that has one."
             self._set_text("txt_scan", note)
-            self.say(note)
+            if not quiet:
+                self.say(note)
             return
-        self.say(f"Scanned {result['slug']}.")
+        if not quiet:
+            self.say(f"Scanned {result['slug']}.")
 
     def slider_values(self) -> dict[str, float]:
         return {key: float(self.widget(slider_widget_name(key)).get_value()) for key, *_ in SLIDERS}
@@ -925,7 +1081,19 @@ class StudioUI:
             return
         result = build(state)
         counts = ", ".join(f"{slot.replace('Meshes', '').lower()} {n}" for slot, n in result["slot_counts"].items())
-        self.say(f"Scatter rebuilt for {result['slug']}. Meshes used: {counts}.")
+        self._report_scatter(result["slug"], f"Scatter rebuilt for {result['slug']}. Meshes used: {counts}.")
+
+    def _report_scatter(self, slug: str, message: str) -> None:
+        """Say what was done now, and the instance count once PCG has actually placed them."""
+        self.say(f"{message} Placing them...")
+
+        def _done(count: int | None) -> None:
+            if count is None:
+                self.say(f"{message} Nothing was placed: select the {slug} PCG volume and press Generate in Details.")
+            else:
+                self.say(f"{message} {count:,} placed.")
+
+        self.session.watch_scatter(slug, _done)
 
     def on_profile(self) -> None:
         if self._profiling:

@@ -667,6 +667,38 @@ def ensure_active_instance(unreal: Any, master: Any) -> Any:
     return mi
 
 
+def biome_instance_path(slug: str) -> str:
+    return f"{CONTENT_ROOT}/{slug}/MI_{slug}_Landscape"
+
+
+def ensure_biome_instance(unreal: Any, master: Any, slug: str) -> Any:
+    """This biome's own landscape instance, so biomes in other levels keep their look.
+
+    A new one starts as a copy of the shared instance, which carries the surfaces already wired in this project.
+    """
+    eal = unreal.EditorAssetLibrary
+    path = biome_instance_path(slug)
+    if eal.does_asset_exist(path):
+        mi = eal.load_asset(path)
+    elif eal.does_asset_exist(f"{CONTENT_ROOT}/{ACTIVE_INSTANCE_NAME}"):
+        mi = eal.duplicate_asset(f"{CONTENT_ROOT}/{ACTIVE_INSTANCE_NAME}", path)
+    else:
+        folder, name = path.rsplit("/", 1)
+        mi = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+            name, folder, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())
+    if mi is None:
+        raise RuntimeError(f"Could not create {path}.")
+    if mi.get_editor_property("parent") != master:
+        unreal.MaterialEditingLibrary.set_material_instance_parent(mi, master)
+    return mi
+
+
+def landscape_instance(unreal: Any, landscape: Any) -> Any:
+    """The material instance a landscape uses right now, or None."""
+    mat = landscape.get_editor_property("landscape_material") if landscape is not None else None
+    return mat if isinstance(mat, unreal.MaterialInstanceConstant) else None
+
+
 def layer_texture_overrides(mi: Any) -> dict[str, str]:
     """Layer texture slots the user has overridden on the instance (e.g. Megascans from Fab)."""
     names = set(layer_texture_parameter_names())

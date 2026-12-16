@@ -15,7 +15,7 @@ What it does, in the currently open level:
   2. imports mask_path/shoreline/moisture.png as linear mask textures and makes sure the
      master landscape material (ue5_landscape_material.py, shipped alongside) is current,
   3. creates a Landscape with the exact size, scale, location and component layout,
-     using MI_AIBiome_Landscape_Active, and imports heightmap.png (no flip, no resample),
+     using the biome's own MI_<slug>_Landscape, and imports heightmap.png (no flip, no resample),
   4. updates only bounds, masks, BiomeSpec tints and shoreline wetness on that instance,
      leaving any Megascans/Fab textures you assigned to its layer slots untouched,
   5. adds a water plane at the exported water level (if the biome has water),
@@ -43,13 +43,15 @@ SUPPORTED_RESOLUTIONS = (505, 1009, 2017)
 QUADS_PER_SECTION = 63
 SECTIONS_PER_COMPONENT = 2
 CONTENT_ROOT = "/Game/AIBiome"
-WATER_MATERIAL_NAME = "M_AIBiome_Water"
+# Levels made before per-biome materials still use the old "M_AIBiome_Water", so that one is left alone.
+WATER_MATERIAL_NAME = "M_AIBiome_WaterSurface"
 MATERIAL_MODULE_FILE = "ue5_landscape_material.py"
 LIGHTING_MODULE_FILE = "ue5_lighting.py"
 ENGINE_PLANE_MESH = "/Engine/BasicShapes/Plane"
 ENGINE_PLANE_SIZE_CM = 100.0
 ACTOR_TAG_PREFIX = "AIBiome:"
 LOCATION_TOLERANCE_CM = 1.0
+WATER_COLOR_DEPTH = 0.18
 
 
 class PackError(RuntimeError):
@@ -87,8 +89,11 @@ def _vec3(values: Any, what: str) -> list[float]:
     return out
 
 
-def build_import_plan(layout: dict[str, Any], pack_dir: Path) -> dict[str, Any]:
-    """Turn layout.json into exact actor/landscape arguments (pure, Unreal-free)."""
+def build_import_plan(layout: dict[str, Any], pack_dir: Path, slug: str | None = None) -> dict[str, Any]:
+    """Turn layout.json into exact actor/landscape arguments (pure, Unreal-free).
+
+    ``slug`` overrides the name-based id, so two biomes called the same can live in one project.
+    """
     pack_dir = Path(pack_dir)
     land = layout.get("landscape") or {}
     res = int(land.get("resolution", 0))
@@ -113,7 +118,7 @@ def build_import_plan(layout: dict[str, Any], pack_dir: Path) -> dict[str, Any]:
     depth_cm = float(land.get("world_depth_m", 0.0)) * 100.0
 
     biome_name = str(layout.get("biome_name") or pack_dir.name)
-    slug = slugify(biome_name)
+    slug = slugify(slug or biome_name)
     prefix = f"AI_Biome_{slug}"
     folder = f"AI_Biome/{slug}"
 
@@ -241,16 +246,27 @@ def _tag_actor(unreal: Any, actor: Any, plan: dict[str, Any], label: str, folder
     actor.set_folder_path(folder or plan["folder"])
 
 
-def _remove_previous(unreal: Any, plan: dict[str, Any]) -> int:
+def _find_previous(unreal: Any, tag: str, cls: Any, label_end: str) -> Any:
+    for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
+        if isinstance(actor, cls) and unreal.Name(tag) in list(actor.tags) and actor.get_actor_label().endswith(label_end):
+            return actor
+    return None
+
+
+def _remove_previous(unreal: Any, tag_name: str, *, keep_lights: bool) -> int:
+    """Delete a biome's actors. ``keep_lights`` leaves its sun, sky, fog and exposure as they are."""
     actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     land_sub = unreal.get_editor_subsystem(unreal.LandscapeEditorSubsystem)
-    tag = unreal.Name(plan["tag"])
+    tag = unreal.Name(tag_name)
+    lights = (unreal.DirectionalLight, unreal.SkyLight, unreal.ExponentialHeightFog, unreal.PostProcessVolume)
     removed = 0
     for actor in list(actor_sub.get_all_level_actors()):
         try:
             if tag not in list(actor.tags):
                 continue
         except Exception:
+            continue
+        if keep_lights and isinstance(actor, lights):
             continue
         if isinstance(actor, unreal.Landscape):
             land_sub.delete_landscape(actor)
@@ -318,6 +334,9 @@ def _ensure_water_material(unreal: Any, *, force: bool = False) -> Any:
         mat.set_editor_property("translucency_lighting_mode", unreal.TranslucencyLightingMode.TLM_SURFACE_PER_PIXEL_LIGHTING)
     except Exception:
         pass
+    # Fog on translucency is computed per vertex by default. The water is one quad with corners kilometres
+    # away, so the whole lake would come out fully fogged (flat beige).
+    mat.set_editor_property("compute_fog_per_pixel", True)
     color = _expr(unreal, mat, unreal.MaterialExpressionVectorParameter, -400, -250,
                   parameter_name="Water Color", default_value=unreal.LinearColor(0.008, 0.026, 0.022, 1.0))
     rough = _expr(unreal, mat, unreal.MaterialExpressionScalarParameter, -400, -50,
@@ -389,6 +408,26 @@ def _ensure_water_material(unreal: Any, *, force: bool = False) -> Any:
     return mat
 
 
+def _ensure_water_instance(unreal: Any, plan: dict[str, Any]) -> Any:
+    """This biome's own water instance. Its colour comes from the spec once; later tweaks are kept."""
+    eal = unreal.EditorAssetLibrary
+    folder, name = f"{CONTENT_ROOT}/{plan['slug']}", f"MI_{plan['slug']}_Water"
+    if eal.does_asset_exist(f"{folder}/{name}"):
+        return eal.load_asset(f"{folder}/{name}")
+    mel = unreal.MaterialEditingLibrary
+    mi = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+        name, folder, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())
+    mel.set_material_instance_parent(mi, _ensure_water_material(unreal))
+    color = ((plan.get("biome_spec") or {}).get("atmosphere") or {}).get("water_color")
+    if color:
+        # The spec gives a surface colour for Blender's glass; deep water in Unreal needs a much darker base.
+        r, g, b = (float(c) * WATER_COLOR_DEPTH for c in color[:3])
+        mel.set_material_instance_vector_parameter_value(mi, "Water Color", unreal.LinearColor(r, g, b, 1.0))
+    mel.update_material_instance(mi)
+    eal.save_loaded_asset(mi, False)
+    return mi
+
+
 def _create_landscape(unreal: Any, plan: dict[str, Any], material: Any) -> Any:
     spec = plan["landscape"]
     land_sub = unreal.get_editor_subsystem(unreal.LandscapeEditorSubsystem)
@@ -417,13 +456,13 @@ def _create_landscape(unreal: Any, plan: dict[str, Any], material: Any) -> Any:
     return landscape
 
 
-def _spawn_water(unreal: Any, plan: dict[str, Any]) -> Any:
+def _spawn_water(unreal: Any, plan: dict[str, Any], material: Any) -> Any:
     spec = plan["water"]
     actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     actor = actor_sub.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(*spec["location_cm"]))
     comp = actor.static_mesh_component
     comp.set_static_mesh(unreal.EditorAssetLibrary.load_asset(ENGINE_PLANE_MESH))
-    comp.set_material(0, _ensure_water_material(unreal))
+    comp.set_material(0, material)
     comp.set_editor_property("cast_shadow", False)
     water_type = str((plan.get("layout_water") or {}).get("type") or "WATER").upper()
     sx, sy, sz = (float(v) for v in spec["scale"])
@@ -468,13 +507,15 @@ def _spawn_markers(unreal: Any, plan: dict[str, Any]) -> int:
 
 def run(pack_dir: Path | str | None = None, *, material: str | None = None, replace: bool = True,
         water: bool = True, camera: bool = True, markers: bool = True, pilot: bool = True,
-        lighting: bool = True, rebuild_material: bool = False) -> dict[str, Any]:
+        lighting: bool = True, rebuild_material: bool = False, slug: str | None = None,
+        clear_slugs: list[str] | None = None) -> dict[str, Any]:
+    """Import a pack. ``clear_slugs`` also removes other biomes from the open level."""
     import unreal
 
     pack = Path(pack_dir) if pack_dir else default_pack_dir()
-    plan = build_import_plan(load_layout(pack), pack)
+    plan = build_import_plan(load_layout(pack), pack, slug)
     spec = plan["landscape"]
-    report: dict[str, Any] = {"biome": plan["biome_name"], "pack": str(pack)}
+    report: dict[str, Any] = {"biome": plan["biome_name"], "slug": plan["slug"], "pack": str(pack)}
 
     # Assets first (outside the undo transaction): masks, master material, active instance.
     mat_mod = None
@@ -489,16 +530,28 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
         defaults = mat_mod.ensure_default_textures(unreal)
         master, rebuilt = mat_mod.build_master_material(unreal, defaults, force=rebuild_material)
         mask_textures = mat_mod.import_mask_textures(unreal, plan["masks"], plan["slug"])
-        instance = mat_mod.ensure_active_instance(unreal, master)
+        previous = _find_previous(unreal, plan["tag"], unreal.Landscape, "") if replace else None
+        instance = mat_mod.landscape_instance(unreal, previous) or \
+            mat_mod.ensure_biome_instance(unreal, master, plan["slug"])
         mat = instance
         report["material"] = {"master": master.get_path_name(), "rebuilt": rebuilt,
                               "compile_errors": list(mat_mod.LAST_COMPILE_ERRORS) if rebuilt else None,
                               "instance": instance.get_path_name(),
                               "masks": {k: v.get_path_name() for k, v in mask_textures.items()}}
 
+    water_material = None
+    if water and plan["water"]:
+        old_water = _find_previous(unreal, plan["tag"], unreal.StaticMeshActor, "_Water")
+        water_material = old_water.static_mesh_component.get_material(0) if old_water else None
+        if not isinstance(water_material, unreal.MaterialInstanceConstant):
+            water_material = _ensure_water_instance(unreal, plan)
+
     with unreal.ScopedEditorTransaction(f"Import AI Biome {plan['biome_name']}"):
         if replace:
-            report["removed_previous"] = _remove_previous(unreal, plan)
+            report["removed_previous"] = _remove_previous(unreal, plan["tag"], keep_lights=True)
+        for other in clear_slugs or ():
+            if other != plan["slug"]:
+                _remove_previous(unreal, ACTOR_TAG_PREFIX + other, keep_lights=False)
 
         landscape = _create_landscape(unreal, plan, mat)
         actual = landscape.get_actor_location()
@@ -528,7 +581,7 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
             report["material"]["shoreline_wetness"] = updates["scalars"]["ShorelineWetness"]
 
         if water and plan["water"]:
-            _spawn_water(unreal, plan)
+            _spawn_water(unreal, plan, water_material)
             report["water_z_cm"] = round(plan["water"]["location_cm"][2], 2)
         if camera and plan["camera"]:
             cam = _spawn_camera(unreal, plan)
@@ -536,9 +589,10 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
             if pilot:
                 try:
                     level_sub = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
-                    level_sub.set_level_viewport_camera_info(cam.get_actor_location(), cam.get_actor_rotation())
-                except Exception:
-                    pass
+                    level_sub.set_level_viewport_camera_info(
+                        cam.get_actor_location(), cam.get_actor_rotation(), level_sub.get_active_viewport_config_key())
+                except Exception as exc:
+                    _log(f"Could not point the viewport at the biome ({exc}).")
         if markers and plan["markers"]:
             report["markers"] = _spawn_markers(unreal, plan)
         if lighting:

@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from ..core.ai_client import generate_biome_spec
+from ..core.ai_client import generate_biome_spec, revise_biome_spec
 from ..core.presets import BUILTIN_PRESETS
 from ..core.schema import BiomeSpec
 from ..core.terrain_heightfield import generate_biome_heightfield
@@ -229,7 +229,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--res", type=int, default=UE5_DEFAULT_RESOLUTION, choices=(505, 1009, 2017))
     parser.add_argument("--tier", default="BALANCED", choices=("FAST", "BALANCED", "CINEMATIC"))
     parser.add_argument("--api-key", default=os.environ.get("AI_BIOME_API_KEY", ""))
+    parser.add_argument("--seed", type=int, help="Use this terrain seed instead of the spec's own")
+    parser.add_argument("--change", help="With --spec: ask the AI to change the biome this way first")
     args = parser.parse_args(argv)
+    if args.change and not args.spec:
+        parser.error("--change needs --spec")
 
     if args.preset:
         spec = BiomeSpec.from_dict(BUILTIN_PRESETS[args.preset])
@@ -237,6 +241,11 @@ def main(argv: list[str] | None = None) -> int:
         spec = BiomeSpec.from_dict(json.loads(Path(args.spec).read_text(encoding="utf-8")))
     else:
         spec = generate_biome_spec(args.prompt, api_key=args.api_key)
+
+    if args.change:
+        spec = revise_biome_spec(spec, args.change, api_key=args.api_key)
+    if args.seed is not None:
+        spec.terrain.seed = max(0, min(99999, args.seed))
 
     pack_dir = Path(args.out) / slugify_biome_name(spec.biome_name)
     summary = export_native_ue5_pack(spec, pack_dir, resolution=args.res, performance_tier=args.tier)

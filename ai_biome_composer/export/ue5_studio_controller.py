@@ -17,22 +17,28 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
-STUDIO_VERSION = "2"
+STUDIO_VERSION = "3"
 DEFAULT_BLENDER_PYTHON = r"C:\Program Files\Blender Foundation\Blender 5.3\5.3\python\bin\python.exe"
 DEFAULT_PRESET = "ALPINE_LAKE"
+SCATTER_SETTLE_SECONDS = 3.0
+SCATTER_RETRY_SECONDS = (2.0, 8.0, 20.0)
+SCATTER_GIVE_UP_SECONDS = 45.0
 API_KEY_ENV = "AI_BIOME_API_KEY"
 FAB_MAX_RESULTS = 24
+CONTENT_ROOT = "/Game/AIBiome"
+LEVEL_FOLDER = f"{CONTENT_ROOT}/Levels"
+RECIPE_TAG = "AIBiome.Recipe"
+MAX_HISTORY = 5
 # The package __init__ imports bpy, so plain Python needs a stand-in package before loading the pack generator.
 NATIVE_PACK_BOOTSTRAP = (
     "import sys, types; root = sys.argv.pop(1); pkg = types.ModuleType('ai_biome_composer'); "
     "pkg.__path__ = [root + '/ai_biome_composer']; sys.modules['ai_biome_composer'] = pkg; "
     "from ai_biome_composer.export.ue5_native_pack import main; raise SystemExit(main(sys.argv[1:]))"
 )
-ACTIVE_WATER_MI = "/Game/AIBiome/MI_AIBiome_Water_Active"
-ACTIVE_WATER_MASTER = "/Game/AIBiome/M_AIBiome_Water"
 
 
 def _load_sibling(file_name: str, mod_name: str) -> Any:
@@ -75,6 +81,27 @@ def default_studio_state(slug: str = "sunken_forest_relic") -> dict[str, Any]:
         "wind_noise": 0.35,
         "wind_speed": 0.25,
     }
+
+
+def unique_slug(base: str, taken: Callable[[str], bool]) -> str:
+    """``base``, or ``base_2``, ``base_3``... so a new biome never overwrites another one's assets."""
+    if not taken(base):
+        return base
+    number = 2
+    while taken(f"{base}_{number}"):
+        number += 1
+    return f"{base}_{number}"
+
+
+def next_recipe(recipe: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+    """The recipe after a change: the old spec moves into the history."""
+    history = [*(recipe.get("history") or []), recipe["spec"]][-MAX_HISTORY:]
+    return {**recipe, "spec": spec, "history": history}
+
+
+def previous_recipe(recipe: dict[str, Any]) -> dict[str, Any] | None:
+    history = list(recipe.get("history") or [])
+    return {**recipe, "spec": history[-1], "history": history[:-1]} if history else None
 
 
 def _tree_species_key(pkg: str) -> str:
@@ -243,11 +270,16 @@ def find_numpy_python(candidates: list[str] | None = None) -> str | None:
 
 def build_native_pack_command(
     py_exe: str, repo_root: str, out_root: str, *, prompt: str = "", preset: str = "",
-    resolution: int = 1009, tier: str = "BALANCED",
+    resolution: int = 1009, tier: str = "BALANCED", spec_path: str = "", change: str = "",
+    seed: int | None = None,
 ) -> list[str]:
     """Command line for ue5_native_pack in a plain (non-Blender) Python. API keys travel by environment only."""
     cmd = [py_exe, "-c", NATIVE_PACK_BOOTSTRAP, str(repo_root).replace("\\", "/"), "--out", str(out_root),
            "--res", str(int(resolution)), "--tier", str(tier)]
+    if seed is not None:
+        cmd += ["--seed", str(int(seed))]
+    if spec_path:
+        return [*cmd, "--spec", str(spec_path), *(["--change", change.strip()] if change.strip() else [])]
     if prompt.strip():
         return [*cmd, "--prompt", prompt.strip()]
     return [*cmd, "--preset", preset or DEFAULT_PRESET]
@@ -328,12 +360,12 @@ class StudioSession:
         self._bg_done: list[tuple[Callable[[str, str], None], str, str]] = []
         self._bg_lock = threading.Lock()
         self._bg_tick_handle: Any = None
+        self._watch_id = 0
 
     def scan_level(self, slug: str | None = None) -> dict[str, Any]:
         """Inspect active biome landscape, PCG counts, materials, lighting, and GlobalFoliage wind."""
         import unreal
 
-        eal = unreal.EditorAssetLibrary
         mel = unreal.MaterialEditingLibrary
         eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
         wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
@@ -377,7 +409,7 @@ class StudioSession:
                     except Exception:
                         pass
 
-        mi = eal.load_asset("/Game/AIBiome/MI_AIBiome_Landscape_Active")
+        mi, wmi = self._biome_materials(active_slug)
         if mi:
             for pname, key in (
                 ("Ground_Tiling", "ground_tiling"), ("Path_Tiling", "path_tiling"),
@@ -391,7 +423,6 @@ class StudioSession:
                 except Exception:
                     pass
 
-        wmi = eal.load_asset(ACTIVE_WATER_MI)
         if wmi:
             try:
                 wc = mel.get_material_instance_vector_parameter_value(wmi, "Water Color")
@@ -402,6 +433,8 @@ class StudioSession:
             except Exception:
                 pass
 
+        scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
+        state["density_scale"] = scatter.read_density(unreal, active_slug) or state["density_scale"]
         return {
             "slug": active_slug,
             "landscape": landscape.get_actor_label(),
@@ -409,6 +442,23 @@ class StudioSession:
             "pcg_mesh_count": len(pcg_counts),
             "state": state,
         }
+
+    @staticmethod
+    def _biome_materials(slug: str) -> tuple[Any, Any]:
+        """(landscape instance, water instance) that this biome's actors use in the open level."""
+        import unreal
+
+        tag, land_mi, water_mi = unreal.Name(f"AIBiome:{slug}"), None, None
+        for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
+            if tag not in list(actor.tags):
+                continue
+            if isinstance(actor, unreal.Landscape):
+                land_mi = actor.get_editor_property("landscape_material")
+            elif isinstance(actor, unreal.StaticMeshActor) and actor.get_actor_label().endswith("_Water"):
+                water_mi = actor.static_mesh_component.get_material(0)
+        instance = unreal.MaterialInstanceConstant
+        return (land_mi if isinstance(land_mi, instance) else None,
+                water_mi if isinstance(water_mi, instance) else None)
 
     def apply_lookdev(self, state: dict[str, Any]) -> dict[str, Any]:
         """Live-apply landscape material, water material, lighting, fog, and wind parameters (one undo step)."""
@@ -425,7 +475,7 @@ class StudioSession:
         eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
         merged = {**default_studio_state(self.slug or state.get("slug") or "sunken_forest_relic"), **state}
 
-        mi = eal.load_asset("/Game/AIBiome/MI_AIBiome_Landscape_Active")
+        mi, wmi = self._biome_materials(str(merged["slug"]))
         if mi:
             mi.modify()
             for pname, key in (
@@ -440,7 +490,6 @@ class StudioSession:
             mel.update_material_instance(mi)
             eal.save_loaded_asset(mi, False)
 
-        wmi = eal.load_asset(ACTIVE_WATER_MI)
         if wmi:
             wmi.modify()
             wc = merged.get("water_color") or [0.008, 0.026, 0.022, 1.0]
@@ -574,6 +623,163 @@ class StudioSession:
                     sub.execute_graph_instance(comp)
                 break
 
+    @staticmethod
+    def _scatter_status(slug: str) -> tuple[Any, bool, int]:
+        """The biome's PCG component, whether it has generated, and how many instances it placed."""
+        import unreal
+
+        for a in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
+            if isinstance(a, unreal.PCGVolume) and f"{slug}_PCG_Scatter" in a.get_actor_label():
+                comp = a.get_editor_property("pcg_component")
+                count = sum(c.get_instance_count() for c in a.get_components_by_class(unreal.InstancedStaticMeshComponent))
+                return comp, bool(comp.get_editor_property("generated")), count
+        return None, False, 0
+
+    def watch_scatter(self, slug: str, on_done: Callable[[int | None], None]) -> None:
+        """Report the instance count once PCG has really generated, or None if it never does.
+
+        Unreal drops a generate request made in the same frame a new volume is set up, so the first
+        scatter of a biome would silently stay empty. Ask again when nothing has appeared after a while.
+        After a terrain swap PCG first runs on flat ground and redoes itself once the heights land, so
+        the count is only reported when it has held still.
+        """
+        import unreal
+
+        self._watch_id += 1
+        watch_id, started, retries = self._watch_id, time.monotonic(), list(SCATTER_RETRY_SECONDS)
+        handle: list[Any] = []
+        steady: list[Any] = [None, started]
+
+        def _tick(_delta: float) -> None:
+            now = time.monotonic()
+            elapsed = now - started
+            result: int | None = None
+            if watch_id == self._watch_id:
+                comp, generated, count = self._scatter_status(slug)
+                if comp is not None and not generated:
+                    if retries and elapsed >= retries[0]:
+                        retries.pop(0)
+                        unreal.get_editor_subsystem(unreal.PCGEditorSubsystem).execute_graph_instance(comp)
+                    if elapsed < SCATTER_GIVE_UP_SECONDS:
+                        return
+                if generated:
+                    if steady[0] != count:
+                        steady[:] = [count, now]
+                    if now - steady[1] < SCATTER_SETTLE_SECONDS and elapsed < SCATTER_GIVE_UP_SECONDS:
+                        return
+                    result = count
+            unreal.unregister_slate_post_tick_callback(handle[0])
+            if watch_id == self._watch_id:
+                on_done(result)
+
+        handle.append(unreal.register_slate_post_tick_callback(_tick))
+
+    # -- levels and recipes --
+
+    @staticmethod
+    def level_biomes() -> list[str]:
+        """Slugs of the biomes in the open level."""
+        import unreal
+
+        found = set()
+        for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
+            if isinstance(actor, unreal.Landscape):
+                found |= {str(t).split(":", 1)[1] for t in actor.tags if str(t).startswith("AIBiome:")}
+        return sorted(found)
+
+    @staticmethod
+    def has_unsaved_level() -> bool:
+        import unreal
+
+        return bool(unreal.EditorLoadingAndSavingUtils.get_dirty_map_packages())
+
+    def read_recipe(self, slug: str) -> dict[str, Any] | None:
+        """What this biome was generated from, or None when the tab did not generate it."""
+        import unreal
+
+        path = f"{CONTENT_ROOT}/{slug}/MI_{slug}_Landscape"
+        if not unreal.EditorAssetLibrary.does_asset_exist(path):
+            return None
+        raw = str(unreal.EditorAssetLibrary.get_metadata_tag(unreal.load_asset(path), RECIPE_TAG))
+        return json.loads(raw) if raw else None
+
+    def _write_recipe(self, slug: str, recipe: dict[str, Any]) -> None:
+        import unreal
+
+        asset = unreal.load_asset(f"{CONTENT_ROOT}/{slug}/MI_{slug}_Landscape")
+        unreal.EditorAssetLibrary.set_metadata_tag(asset, RECIPE_TAG, json.dumps(recipe, separators=(",", ":")))
+        unreal.EditorAssetLibrary.save_loaded_asset(asset, False)
+
+    def write_spec_file(self, slug: str, spec: dict[str, Any]) -> str:
+        import unreal
+
+        saved = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir()))
+        target = saved / "AIBiome" / "work" / f"{slug}_spec.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(spec), encoding="utf-8")
+        return str(target)
+
+    def import_new(self, pack_dir: str, *, new_level: bool, resolution: int, tier: str) -> dict[str, Any]:
+        """Import a fresh biome into a new level, or into the open one in place of the biomes there."""
+        import unreal
+
+        importer = _load_sibling("ue5_import.py", "aibiome_studio_import")
+        eal = unreal.EditorAssetLibrary
+        layout = importer.load_layout(Path(pack_dir))
+        slug = unique_slug(importer.slugify(layout["biome_name"]), lambda s: eal.does_directory_exist(
+            f"{CONTENT_ROOT}/{s}") or eal.does_asset_exist(f"{LEVEL_FOLDER}/{s}"))
+        replaced: list[str] = []
+        if new_level:
+            if self.has_unsaved_level():
+                raise RuntimeError("The open level has unsaved changes. Save it, then generate again.")
+            self._create_level(slug)
+        else:
+            replaced = self.level_biomes()
+        report = importer.run(pack_dir, slug=slug, clear_slugs=replaced)
+        self.slug = slug
+        self._write_recipe(slug, {"spec": layout["biome_spec"], "resolution": resolution, "tier": tier, "history": []})
+        if new_level:
+            unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).save_current_level()
+        return {"slug": slug, "name": layout["biome_name"], "replaced": replaced, "new_level": new_level,
+                "report": report}
+
+    @staticmethod
+    def _create_level(slug: str) -> None:
+        """A blank level with a movable sun, live sky and clouds. The biome's lighting settings adopt these."""
+        import unreal
+
+        if not unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).new_level(f"{LEVEL_FOLDER}/{slug}", False):
+            raise RuntimeError(f"Unreal could not create {LEVEL_FOLDER}/{slug}.")
+        eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        for cls in (unreal.DirectionalLight, unreal.SkyAtmosphere, unreal.SkyLight, unreal.ExponentialHeightFog,
+                    unreal.VolumetricCloud):
+            actor = eas.spawn_actor_from_class(cls, unreal.Vector(0.0, 0.0, 500.0))
+            actor.set_folder_path("Lighting")
+            if cls in (unreal.DirectionalLight, unreal.SkyLight):
+                actor.root_component.set_mobility(unreal.ComponentMobility.MOVABLE)
+            if cls is unreal.SkyLight:
+                actor.get_editor_property("light_component").set_editor_property("real_time_capture", True)
+
+    def import_revision(self, pack_dir: str, slug: str, recipe: dict[str, Any]) -> dict[str, Any]:
+        """Swap in changed terrain for a biome, keeping its materials, scatter meshes and density.
+
+        The sun, fog and exposure are only reset when the change itself altered the atmosphere.
+        """
+        import unreal
+
+        importer = _load_sibling("ue5_import.py", "aibiome_studio_import")
+        scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
+        new_spec = importer.load_layout(Path(pack_dir))["biome_spec"]
+        old = self.read_recipe(slug) or recipe
+        relight = new_spec.get("atmosphere") != old["spec"].get("atmosphere")
+        density = scatter.read_density(unreal, slug)
+        report = importer.run(pack_dir, slug=slug, lighting=relight, pilot=False)
+        self.slug = slug
+        self._write_recipe(slug, {**recipe, "spec": new_spec})
+        if density:
+            self.rescatter({"slug": slug, "density_scale": density})
+        return {"slug": slug, "relit": relight, "rescattered": bool(density), "report": report}
+
     def search_fab(self, query: str, mode: str, on_done: Callable[[list[dict[str, Any]], str], None]) -> None:
         ts, tool, payload = build_fab_search_request(query, mode=mode)
         self.runner.run(ts, tool, payload, lambda val, err: on_done([] if err else parse_fab_search_response(val), err))
@@ -616,6 +822,9 @@ class StudioSession:
         resolution: int = 1009,
         tier: str = "BALANCED",
         api_key: str = "",
+        spec_path: str = "",
+        change: str = "",
+        seed: int | None = None,
         on_done: Callable[[str, str], None] | None = None,
     ) -> None:
         """Build a UE5 Landscape Pack in a background Python: the editor's own with NumPy, else Blender's."""
@@ -631,7 +840,8 @@ class StudioSession:
         saved = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())
         target_root = out_root or str(Path(saved) / "AIBiome" / "packs")
         cmd = build_native_pack_command(py_exe, repo_root, target_root, prompt=prompt, preset=preset,
-                                        resolution=resolution, tier=tier)
+                                        resolution=resolution, tier=tier, spec_path=spec_path, change=change,
+                                        seed=seed)
         env = native_pack_environment(api_key, python_path=numpy_path)
 
         def _worker() -> None:

@@ -536,6 +536,43 @@ def generate_biome_spec(
     return spec
 
 
+def revise_biome_spec(
+    spec: BiomeSpec,
+    change: str,
+    api_key: str,
+    model: str = DEFAULT_VERCEL_MODEL,
+    base_url: str = DEFAULT_VERCEL_BASE_URL,
+    timeout_sec: float = 120.0,
+) -> BiomeSpec:
+    """Apply a plain-language change to an existing biome, keeping its name and terrain seed."""
+    if not change or not change.strip():
+        raise AIClientError("Please describe what to change first.")
+    parsed = _call_structured_json(
+        prompt=(
+            "Here is an existing biome specification as JSON:\n"
+            f"{json.dumps(spec.to_dict())}\n\n"
+            f"Change it like this: {change.strip()}\n"
+            "Return the complete specification. Alter only the values this change needs and copy every other value "
+            "exactly, so the terrain and mood the user already likes stay recognizable."
+        ),
+        system_instruction=BIOME_SYSTEM_PROMPT,
+        response_schema=get_biome_response_schema(),
+        schema_name="blender_biome_spec",
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+        temperature=0.3,
+        timeout_sec=timeout_sec,
+    )
+    revised = BiomeSpec.from_dict(parsed)
+    revised.biome_name = spec.biome_name
+    revised.style_mode = spec.style_mode
+    revised.terrain.seed = spec.terrain.seed
+    _sanitize_selected_asset_ids(revised, None)
+    validate_and_repair_spec(revised)
+    return revised
+
+
 def critique_and_refine_render(
     render_image_path: str,
     current_spec: BiomeSpec,
