@@ -27,7 +27,7 @@ import hashlib
 import json
 from typing import Any
 
-SCATTER_BUILD_VERSION = "1"
+SCATTER_BUILD_VERSION = "2"
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 CONTENT_ROOT = "/Game/AIBiome"
 ACTOR_TAG_PREFIX = "AIBiome:"
@@ -164,6 +164,17 @@ def _enum(unreal: Any, enum_name: str, *candidates: str) -> Any:
     raise AttributeError(f"{enum_name} has none of {candidates}")
 
 
+def _set_first_property(obj: Any, candidates: tuple[str, ...], value: Any) -> str:
+    last_exc: Exception | None = None
+    for name in candidates:
+        try:
+            obj.set_editor_property(name, value)
+            return name
+        except Exception as exc:
+            last_exc = exc
+    raise RuntimeError(f"{type(obj).__name__} has none of properties {candidates}: {last_exc}")
+
+
 class _PCG:
     """Thin helper over UPCGGraph: add nodes in columns, connect pins by label with clear errors."""
 
@@ -256,7 +267,7 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         point.set_editor_property("steepness", 1.0)
         point.set_editor_property("density", 1.0)
         water_box, ws = g.node("PCGCreatePointsSettings", 0, 3)
-        ws.set_editor_property("points", [point])
+        _set_first_property(ws, ("points_to_create", "points"), [point])
         try:
             ws.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
             ws.set_editor_property("cull_points_outside_volume", False)
@@ -300,10 +311,15 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
                           uniform_scale=not br["proxy"])
         g.edge(slope, xform, "In")
         prune, ps = g.node("PCGSelfPruningSettings", 7, r)
-        params = ps.get_editor_property("parameters")
-        params.set_editor_property("pruning_type", _enum(unreal, "PCGSelfPruningType", "LARGE_TO_SMALL"))
-        params.set_editor_property("randomized_pruning", True)
-        ps.set_editor_property("parameters", params)
+        prune_type = _enum(unreal, "PCGSelfPruningType", "LARGE_TO_SMALL")
+        try:
+            params = ps.get_editor_property("parameters")
+            params.set_editor_property("pruning_type", prune_type)
+            params.set_editor_property("randomized_pruning", True)
+            ps.set_editor_property("parameters", params)
+        except Exception:
+            ps.set_editor_property("pruning_type", prune_type)
+            ps.set_editor_property("randomized_pruning", True)
         g.edge(xform, prune, "In")
         spawner, sps = g.node("PCGStaticMeshSpawnerSettings", 8, r)
         selector = sps.get_editor_property("mesh_selector_parameters")

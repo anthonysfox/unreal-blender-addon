@@ -3102,7 +3102,8 @@ class TestUE5CatalogWirer(unittest.TestCase):
             self.assertFalse(any(isinstance(n, ast.ImportFrom) and n.level for n in ast.walk(tree)), rel)
         src = _read_modules("export/ue5_catalog_wirer.py")
         for needle in ("AssetImportTask", "nanite_settings", "set_material_instance_static_switch_parameter_value",
-                       "delete_directory(m[\"folder\"])", "engine cone proxy", "/Engine/BasicShapes/Cone"):
+                       "delete_directory(m[\"folder\"])", "engine cone proxy", "/Engine/BasicShapes/Cone",
+                       "points_to_create"):
             self.assertIn(needle, src + _read_modules("export/ue5_pcg_scatter.py"))
         # Read-only on the NAS: nothing in the wirer writes, renames or deletes files on disk.
         for forbidden in ("write_text(", "write_bytes(", "os.remove", "unlink(", "rename(", "shutil", "open("):
