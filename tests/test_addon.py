@@ -2926,8 +2926,10 @@ class TestUE5CatalogWirer(unittest.TestCase):
 
     def test_material_v4_height_and_layer_switches(self):
         m = ue5_material
-        self.assertEqual(m.MATERIAL_BUILD_VERSION, "4")
+        self.assertEqual(m.MATERIAL_BUILD_VERSION, "5")
         params = {p["name"]: p for p in m.landscape_material_parameters()}
+        self.assertIn("DryRoughnessMin", params)
+        self.assertIn("DrySpecular", params)
         for layer in m.LAYERS:
             self.assertEqual((params[f"{layer}_Height"]["kind"], params[f"{layer}_Height"]["slot"]), ("texture", "height"))
             self.assertEqual((params[f"{layer}_HeightFromORM"]["kind"], params[f"{layer}_HeightFromORM"]["default"]), ("switch", True))
@@ -2940,10 +2942,11 @@ class TestUE5CatalogWirer(unittest.TestCase):
         self.assertTrue(m.default_texture_is_stale("height", ""))
         self.assertFalse(m.default_texture_is_stale("height", "128,128,128"))
         # Never downgrade: an old pack's importer must not rebuild a newer master.
+        self.assertTrue(m.needs_rebuild("4"))
         self.assertTrue(m.needs_rebuild("3"))
         self.assertTrue(m.needs_rebuild(""))
-        self.assertFalse(m.needs_rebuild("4"))
         self.assertFalse(m.needs_rebuild("5"))
+        self.assertFalse(m.needs_rebuild("6"))
 
         tex = {"base_color": "/Game/B", "normal": "/Game/N", "orm": "/Game/ORM", "height": "/Game/H"}
         w = m.layer_wiring_updates("Ground", tex, 0.0025, "height_map")
@@ -2966,6 +2969,7 @@ class TestUE5CatalogWirer(unittest.TestCase):
         self.assertFalse(written & (set(m.layer_texture_parameter_names()) | set(m.layer_switch_parameter_names())))
         mat_src = _read_modules("export/ue5_landscape_material.py")
         self.assertIn('h_tex = g.switch(h_orm, h_map, 6, name=f"{layer}_{HEIGHT_SWITCH_SUFFIX}")', mat_src)
+        self.assertIn('"MP_SPECULAR"', mat_src)
         self.assertIn('"height_switches_preserved"', mat_src)
         self.assertIn('"height_switches_preserved"', _read_modules("export/ue5_import.py"))
 
@@ -3074,8 +3078,10 @@ class TestUE5CatalogWirer(unittest.TestCase):
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", "GrassMeshes"])   # empty slots dropped
         tree, grass = plan["branches"]
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "4")
         self.assertEqual((tree["proxy"], tree["scale"], tree["upright"]), (True, sc.TREE_PROXY_SCALE, True))
-        self.assertEqual(grass["scale"], ((0.8, 0.8, 0.8), (1.25, 1.25, 1.25)))
+        self.assertEqual(grass["scale"], ((1.0, 1.0, 1.0), (1.85, 1.85, 1.85)))
+        self.assertTrue(grass["clearing_gaps"])
         self.assertAlmostEqual(grass["density"], sc.SLOT_RULES["GrassMeshes"]["density"] * 0.5)
         self.assertTrue(grass["avoid_path"] and grass["avoid_water"])
         self.assertEqual((plan["tag"], plan["graph"]), ("AIBiome:alpine", "/Game/AIBiome/alpine/PCG_alpine_Scatter"))
@@ -3108,6 +3114,50 @@ class TestUE5CatalogWirer(unittest.TestCase):
         # Read-only on the NAS: nothing in the wirer writes, renames or deletes files on disk.
         for forbidden in ("write_text(", "write_bytes(", "os.remove", "unlink(", "rename(", "shutil", "open("):
             self.assertNotIn(forbidden, src)
+
+    def test_wirer_patch_filter_and_dry_ground_preference(self):
+        patch_named = {**self._model("debris_rocky_dirt_patch", "debris", "debris"),
+                       "tags": ["rocky", "dirt", "patch"],
+                       "dimensions_m": {"width": 3.45, "depth": 2.06, "height": 0.36},
+                       "bounds_m": {"min": [-1.7, -0.01, -1.0], "max": [1.7, 0.35, 1.0]}}
+        flat_disc = {**self._model("debris_mossy_pebble_mound", "debris", "debris"),
+                     "tags": ["mossy", "pebble", "mound"],
+                     "dimensions_m": {"width": 1.58, "depth": 1.35, "height": 0.17},
+                     "bounds_m": {"min": [-0.79, -0.002, -0.68], "max": [0.79, 0.17, 0.68]}}
+        cluster_3d = {**self._model("debris_mossy_rock_cluster", "debris", "debris"),
+                      "tags": ["mossy", "rock", "cluster"],
+                      "dimensions_m": {"width": 3.03, "depth": 1.60, "height": 0.28},
+                      "bounds_m": {"min": [-1.51, -0.0485, -0.76], "max": [1.52, 0.23, 0.85]}}
+        leaves = {**self._model("debris_scattered_fallen_leaves", "debris", "debris"),
+                  "tags": ["scattered", "fallen", "leaves"],
+                  "orm_layout": "ao_roughness_translucency",
+                  "dimensions_m": {"width": 1.69, "depth": 1.69, "height": 0.085},
+                  "bounds_m": {"min": [-0.83, -0.04, -0.84], "max": [0.86, 0.04, 0.85]}}
+        self.assertTrue(ue5_wirer.is_flat_ground_patch(patch_named))
+        self.assertTrue(ue5_wirer.is_flat_ground_patch(flat_disc))
+        self.assertFalse(ue5_wirer.is_flat_ground_patch(cluster_3d))
+        self.assertFalse(ue5_wirer.is_flat_ground_patch(leaves))
+
+        cat = self._catalog()
+        cat["assets"] = [a for a in cat["assets"] if a["name"] not in {"debris_leaves", "ground_b_soil"}] + [
+            patch_named, flat_disc, cluster_3d, leaves,
+            self._surface("ground_a_damp_soil", "Ground"),
+            self._surface("ground_b_dry_moss", "Ground"),
+            self._surface("shoreline_a_wet_mud", "Shoreline"),
+        ]
+        plan = ue5_wirer.build_plan(cat, "woodland")
+        self.assertEqual(plan["layers"]["Ground"]["name"], "ground_b_dry_moss")
+        self.assertEqual(plan["layers"]["Shoreline"]["name"], "shoreline_a_wet_mud")
+        debris_names = {m["name"] for m in plan["models"] if m["slot"] == "DebrisMeshes"}
+        self.assertEqual(debris_names, {"debris_mossy_rock_cluster", "debris_scattered_fallen_leaves"})
+        self.assertTrue(any("Skipped flat ground-patch cutout" in w for w in plan["warnings"]))
+
+        # Explicit manifest still allows placing any ground patch directly.
+        explicit = ue5_wirer.build_plan(cat, "woodland", {
+            "layers": {"Ground": "nature/woodland/surfaces/ground_a_damp_soil"},
+            "scatter": {"debris": [patch_named["asset_id"]]},
+        })
+        self.assertEqual([m["name"] for m in explicit["models"]], ["debris_rocky_dirt_patch"])
 
 
 class TestNasAssetIndexer(unittest.TestCase):

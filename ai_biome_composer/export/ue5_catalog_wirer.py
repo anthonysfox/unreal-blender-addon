@@ -112,22 +112,65 @@ def trees_folder(domain: str, biome: str) -> str:
     return f"{LIBRARY_ROOT}/{ue_name(domain)}/{ue_name(biome)}/Trees"
 
 
-def _surface_rank(asset: dict[str, Any]) -> tuple:
+def _asset_tokens(asset: dict[str, Any]) -> set[str]:
+    tokens = set(re.findall(r"[a-z0-9]+", str(asset.get("name") or "").lower()))
+    for tag in asset.get("tags") or ():
+        tokens.update(re.findall(r"[a-z0-9]+", str(tag).lower()))
+    return tokens
+
+
+def is_flat_ground_patch(asset: dict[str, Any]) -> bool:
+    """True for wide, thin, flat-bottomed ground-patch cutouts that hover like discs on sloped terrain."""
+    tokens = _asset_tokens(asset)
+    if asset.get("orm_layout") == "ao_roughness_translucency" or (tokens & {"leaves", "leaf", "foliage"}):
+        return False
+    if "patch" in tokens:
+        return True
+    dims = asset.get("dimensions_m") or {}
+    try:
+        width = float(dims.get("width") or 0.0)
+        depth = float(dims.get("depth") or 0.0)
+        height = float(dims.get("height") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    span = max(width, depth)
+    if span >= 1.4 and height > 0.0 and (height / span) <= 0.14:
+        bounds_min = (asset.get("bounds_m") or {}).get("min")
+        if not bounds_min or len(bounds_min) < 2:
+            return True
+        try:
+            # glTF scans are Y-up: bounds_min[1] >= -0.02 means no embed skirt beneath the ground plane.
+            return float(bounds_min[1]) > -0.02
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
+def _surface_rank(asset: dict[str, Any], layer: str = "") -> tuple:
+    is_wet_ground = layer == "Ground" and bool(_asset_tokens(asset) & {"damp", "wet", "mud", "puddle"})
     return (asset.get("displacement_source") != "height_map", -RESOLUTION_RANK.get(asset.get("resolution") or "", 0),
-            asset["asset_id"].lower())
+            is_wet_ground, asset["asset_id"].lower())
 
 
 def auto_select(candidates: list[dict[str, Any]]) -> dict[str, Any]:
-    """One surface per layer (height map first, then resolution, then name) + all scatter models."""
+    """One surface per layer (height map first, then resolution, then dry Ground, then name) + scatter models."""
     layers: dict[str, dict[str, Any] | None] = {}
     for layer in LAYERS:
         options = sorted((a for a in candidates if a.get("asset_type") == "surface" and a.get("landscape_layer") == layer),
-                         key=_surface_rank)
+                         key=lambda a: _surface_rank(a, layer))
         layers[layer] = options[0] if options else None
-    scatter = {hint: sorted((a for a in candidates if a.get("asset_type") == "model" and a.get("placement_hint") == hint),
-                            key=lambda a: a["asset_id"].lower())
-               for hint in SCATTER_HINT_SLOTS}
-    return {"layers": layers, "scatter": scatter}
+    scatter: dict[str, list[dict[str, Any]]] = {}
+    skipped_patches: list[str] = []
+    for hint in SCATTER_HINT_SLOTS:
+        opts = sorted((a for a in candidates if a.get("asset_type") == "model" and a.get("placement_hint") == hint),
+                      key=lambda a: a["asset_id"].lower())
+        if hint == "debris":
+            non_patch = [a for a in opts if not is_flat_ground_patch(a)]
+            if non_patch:
+                skipped_patches.extend(a["name"] for a in opts if is_flat_ground_patch(a))
+                opts = non_patch
+        scatter[hint] = opts
+    return {"layers": layers, "scatter": scatter, "skipped_patches": skipped_patches}
 
 
 def manifest_select(candidates: list[dict[str, Any]], manifest: dict[str, Any]) -> dict[str, Any]:
@@ -224,6 +267,8 @@ def build_plan(catalog: dict[str, Any], biome: str, manifest: dict[str, Any] | N
         for asset in assets:
             models.append({"asset_id": asset["asset_id"], "name": asset["name"], "slot": SCATTER_HINT_SLOTS[hint],
                            **model_import_plan(asset, root)})
+    for patch_name in selection.get("skipped_patches") or ():
+        warnings.append(f"Skipped flat ground-patch cutout {patch_name!r} from DebrisMeshes to avoid sloped-ground floating discs.")
     return {"biome": biome, "domain": domain, "root_path": root, "catalog_hash": catalog.get("content_hash"),
             "layers": layers, "models": models, "trees_folder": trees_folder(domain, biome), "warnings": warnings}
 

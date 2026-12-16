@@ -27,7 +27,7 @@ import hashlib
 import json
 from typing import Any
 
-SCATTER_BUILD_VERSION = "3"
+SCATTER_BUILD_VERSION = "4"
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 CONTENT_ROOT = "/Game/AIBiome"
 ACTOR_TAG_PREFIX = "AIBiome:"
@@ -40,16 +40,21 @@ PATH_KEEP_THRESHOLD = 0.5            # density after subtracting the path mask
 # the landscape normal's Z (1 = flat); extent = half-size of a point for self-pruning (cm);
 # sink = Z offset along the point's up axis (cm); upright = ignore the landscape tilt.
 SLOT_RULES: dict[str, dict[str, Any]] = {
-    "TreeMeshes": {"density": 0.004, "normal_z": (0.86, 1.0), "extent": 300.0, "scale": (0.8, 1.25),
-                   "sink": (-15.0, -5.0), "upright": True, "avoid_path": True, "avoid_water": True, "seed": 1101},
-    "CliffMeshes": {"density": 0.0015, "normal_z": (0.0, 0.74), "extent": 450.0, "scale": (0.45, 0.9),
-                    "sink": (-180.0, -80.0), "upright": False, "avoid_path": True, "avoid_water": False, "seed": 2203},
-    "BoulderMeshes": {"density": 0.006, "normal_z": (0.70, 1.0), "extent": 110.0, "scale": (0.6, 1.3),
-                      "sink": (-25.0, -10.0), "upright": False, "avoid_path": True, "avoid_water": False, "seed": 3307},
-    "DebrisMeshes": {"density": 0.03, "normal_z": (0.80, 1.0), "extent": 60.0, "scale": (0.7, 1.2),
-                     "sink": (-4.0, -1.0), "upright": False, "avoid_path": True, "avoid_water": True, "seed": 4409},
-    "GrassMeshes": {"density": 0.35, "normal_z": (0.82, 1.0), "extent": 22.0, "scale": (0.8, 1.25),
-                    "sink": (-2.0, 0.0), "upright": False, "avoid_path": True, "avoid_water": True, "seed": 5501},
+    "TreeMeshes": {"density": 0.012, "normal_z": (0.86, 1.0), "extent": 240.0, "scale": (0.65, 1.45),
+                   "sink": (-25.0, -8.0), "looseness": 1.4, "upright": True, "avoid_path": True, "avoid_water": True,
+                   "seed": 1101},
+    "CliffMeshes": {"density": 0.0022, "normal_z": (0.0, 0.74), "extent": 420.0, "scale": (0.5, 1.0),
+                    "sink": (-180.0, -80.0), "looseness": 1.2, "upright": False, "avoid_path": True, "avoid_water": False,
+                    "seed": 2203},
+    "BoulderMeshes": {"density": 0.014, "normal_z": (0.68, 1.0), "extent": 105.0, "scale": (0.65, 1.7),
+                      "sink": (-40.0, -15.0), "looseness": 1.5, "upright": False, "avoid_path": True,
+                      "avoid_water": False, "seed": 3307},
+    "DebrisMeshes": {"density": 0.045, "normal_z": (0.88, 1.0), "extent": 95.0, "scale": (0.75, 1.25),
+                     "sink": (-6.0, -2.0), "looseness": 1.6, "upright": False, "avoid_path": True, "avoid_water": True,
+                     "seed": 4409},
+    "GrassMeshes": {"density": 4.5, "normal_z": (0.76, 1.0), "extent": 16.0, "scale": (1.0, 1.85),
+                    "sink": (-4.0, -1.0), "looseness": 1.8, "clearing_gaps": True, "upright": False,
+                    "avoid_path": True, "avoid_water": True, "seed": 5501},
 }
 # Engine proxy for an empty Trees folder: the 100 cm cone stretched to a ~3.5 m x 10 m conifer.
 TREE_PROXY_MESH = "/Engine/BasicShapes/Cone"
@@ -315,11 +320,26 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         r = row * 2
         sampler, ss = g.node("PCGSurfaceSamplerSettings", 1, r, points_per_squared_meter=float(br["density"]),
                              point_extents=_vec(unreal, (br["extent"], br["extent"], br["extent"])),
-                             looseness=1.0, unbounded=True)
+                             looseness=float(br.get("looseness", 1.0)), unbounded=True)
         ss.set_editor_property("seed", int(br["seed"]))
         g.edge(landscape, sampler, "Surface")
         current = sampler
         diffs = [n for n, use in ((path_tex, br["avoid_path"]), (water_box, br["avoid_water"])) if n is not None and use]
+        if br.get("clearing_gaps"):
+            # Carve organic 3-7 m bare-earth/leaf-litter pockets so dense grass forms drifts instead of a solid carpet.
+            gap_sampler, gss = g.node("PCGSurfaceSamplerSettings", 1, r + 1, points_per_squared_meter=0.012,
+                                      point_extents=_vec(unreal, (220.0, 220.0, 500.0)),
+                                      looseness=2.4, unbounded=True)
+            gss.set_editor_property("seed", int(br["seed"]) + 777)
+            g.edge(landscape, gap_sampler, "Surface")
+            gap_xform, _ = g.node("PCGTransformPointsSettings", 2, r + 1,
+                                  rotation_min=unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0),
+                                  rotation_max=unreal.Rotator(roll=0.0, pitch=0.0, yaw=360.0),
+                                  scale_min=unreal.Vector(0.65, 0.65, 1.0),
+                                  scale_max=unreal.Vector(1.55, 1.55, 1.0),
+                                  uniform_scale=False)
+            g.edge(gap_sampler, gap_xform, "In")
+            diffs.append(gap_xform)
         if diffs:
             diff, ds = g.node("PCGDifferenceSettings", 2, r)
             try:

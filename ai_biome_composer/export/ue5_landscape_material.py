@@ -42,7 +42,7 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-MATERIAL_BUILD_VERSION = "4"   # 3: Nanite displacement from ORM.B; 4: per-layer Height slot + HeightFromORM
+MATERIAL_BUILD_VERSION = "5"   # 5: DryRoughnessMin floor, matte DrySpecular -> MP_SPECULAR, dual-scale ORM roughness/AO
 VERSION_TAG = "AIBiome.MaterialVersion"
 CONTENT_ROOT = "/Game/AIBiome"
 DEFAULTS_FOLDER = f"{CONTENT_ROOT}/Defaults"
@@ -74,6 +74,8 @@ BLEND_SCALARS = (
     ("MoistureRoughnessMult", 0.85),   # roughness multiplier in fully damp pockets
     ("TextureTintStrength", 0.35),     # hue-only tint strength on textured layers
     ("DisplacementStrength", 1.0),     # 0 = flat (0.5 everywhere), 1 = full blended ORM.B height
+    ("DryRoughnessMin", 0.72),         # matte floor for dry soil/rock before shoreline wetness
+    ("DrySpecular", 0.22),             # lower F0 on dry earth (~1.8%), lerping to 0.5 in wet shore
 )
 ROUGHNESS_CLAMP = (0.06, 0.98)
 MACRO_NOISE_SCALE = 0.00035            # ~30 m features (world units are cm)
@@ -545,7 +547,8 @@ def _build_graph(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
         tint_factor = g.lerp(1.0, tint_hue, tint_strength, 8)
         bc_tex = g.mul(g.lerp((bc_near, "RGB"), (bc_far, "RGB"), macro_alpha, 5), tint_factor, 9)
         n_tex = g.lerp((n_near, "RGB"), (n_far, "RGB"), macro_alpha, 5)
-        r_tex = g.mul((orm, "G"), rough_mult, 5)
+        r_tex = g.mul(g.lerp((orm, "G"), (orm_far, "G"), macro_alpha, 5), rough_mult, 6)
+        ao_tex = g.lerp((orm, "R"), (orm_far, "R"), macro_alpha, 5)
         # Height, same macro blend as BaseColor: ORDp B channel, or the layer's own _H map (R). The
         # static switch compiles out the unused branch, so each layer pays for one source only.
         h_orm = g.lerp((orm, "B"), (orm_far, "B"), macro_alpha, 5)
@@ -561,7 +564,7 @@ def _build_graph(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
         # Textured only when both the global UseTextures and this layer's <Layer>_UseTextures are on.
         textured = f"{layer}_{LAYER_TEXTURED_SUFFIX}"
         pairs = {"bc": (bc_tex, bc_flat), "n": (n_tex, flat_normal), "r": (r_tex, r_flat),
-                 "ao": ((orm, "R"), 1.0), "h": (h_tex, NEUTRAL_HEIGHT)}
+                 "ao": (ao_tex, 1.0), "h": (h_tex, NEUTRAL_HEIGHT)}
         layer_out[layer] = {key: g.switch(g.switch(tex, flat, 9, name=textured), flat, 10)
                             for key, (tex, flat) in pairs.items()}
 
@@ -578,12 +581,15 @@ def _build_graph(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
     moist_darken = g.lerp(1.0, g.param("MoistureDarken"), m_moist, 13)
     base_color = g.mul(g.mul(blended["bc"], wet_darken, 14), moist_darken, 15)
     damp_rough = g.mul(blended["r"], g.lerp(1.0, g.param("MoistureRoughnessMult"), m_moist, 13), 14)
-    roughness = g.clamp(g.lerp(damp_rough, g.param("WetRoughness"), wet, 15), *ROUGHNESS_CLAMP, 16)
+    dry_rough = g.max(damp_rough, g.param("DryRoughnessMin"), 14)
+    roughness = g.clamp(g.lerp(dry_rough, g.param("WetRoughness"), wet, 15), *ROUGHNESS_CLAMP, 16)
+    specular = g.lerp(g.param("DrySpecular"), 0.5, wet, 15)
     displacement = g.lerp(NEUTRAL_HEIGHT, blended["h"], g.param("DisplacementStrength"), 14)
 
     g.output(base_color, "MP_BASE_COLOR")
     g.output(blended["n"], "MP_NORMAL")
     g.output(roughness, "MP_ROUGHNESS")
+    g.output(specular, "MP_SPECULAR")
     g.output(blended["ao"], "MP_AMBIENT_OCCLUSION")
     g.output(displacement, "MP_DISPLACEMENT")
     return unreal.MaterialEditingLibrary.get_num_material_expressions(material)
