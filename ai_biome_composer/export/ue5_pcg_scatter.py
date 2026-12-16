@@ -27,7 +27,7 @@ import hashlib
 import json
 from typing import Any
 
-SCATTER_BUILD_VERSION = "2"
+SCATTER_BUILD_VERSION = "3"
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 CONTENT_ROOT = "/Game/AIBiome"
 ACTOR_TAG_PREFIX = "AIBiome:"
@@ -201,8 +201,39 @@ class _PCG:
         src_pin = src_pin or outs[0]
         if dst_pin not in self.labels(dst.get_editor_property("input_pins")):
             raise RuntimeError(f"{dst.get_name()} has no input pin {dst_pin!r}")
-        if self.graph.add_edge(src, src_pin, dst, dst_pin) is None:
-            raise RuntimeError(f"Could not connect {src.get_name()}.{src_pin} -> {dst.get_name()}.{dst_pin}")
+        if self.graph.add_edge(src, src_pin, dst, dst_pin) is not None:
+            return
+        # Some UE5 PCG nodes (e.g. Difference in Spatial/Inferred mode) need an explicit ToPoint bridge for Point-only filters
+        for conv_cls_name in ("PCGCollapseSettings", "PCGConvertToPointDataSettings"):
+            conv_cls = getattr(self.u, conv_cls_name, None)
+            if conv_cls is None:
+                continue
+            conv, _ = self.graph.add_node_of_type(conv_cls)
+            conv_in = self.labels(conv.get_editor_property("input_pins"))
+            conv_out = self.labels(conv.get_editor_property("output_pins"))
+            if conv_in and conv_out:
+                e1 = self.graph.add_edge(src, src_pin, conv, conv_in[0])
+                e2 = self.graph.add_edge(conv, conv_out[0], dst, dst_pin)
+                if e1 is not None and e2 is not None:
+                    return
+            if hasattr(self.graph, "remove_node"):
+                self.graph.remove_node(conv)
+        detail = ""
+        try:
+            src_t = next(
+                p.get_editor_property("properties").get_editor_property("allowed_types")
+                for p in src.get_editor_property("output_pins")
+                if str(p.get_editor_property("properties").get_editor_property("label")) == src_pin
+            )
+            dst_t = next(
+                p.get_editor_property("properties").get_editor_property("allowed_types")
+                for p in dst.get_editor_property("input_pins")
+                if str(p.get_editor_property("properties").get_editor_property("label")) == dst_pin
+            )
+            detail = f" (src_types={src_t}, dst_types={dst_t})"
+        except Exception:
+            pass
+        raise RuntimeError(f"Could not connect {src.get_name()}.{src_pin} -> {dst.get_name()}.{dst_pin}{detail}")
 
 
 def _clear_graph(graph: Any) -> None:
@@ -291,6 +322,14 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         diffs = [n for n, use in ((path_tex, br["avoid_path"]), (water_box, br["avoid_water"])) if n is not None and use]
         if diffs:
             diff, ds = g.node("PCGDifferenceSettings", 2, r)
+            try:
+                ds.set_editor_property("mode", _enum(unreal, "PCGDifferenceMode", "DISCRETE"))
+            except Exception:
+                pass
+            try:
+                ds.set_editor_property("keep_zero_density_points", False)
+            except Exception:
+                pass
             ds.set_editor_property("density_function",
                                    _enum(unreal, "PCGDifferenceDensityFunction", "CLAMPED_SUBSTRACTION",
                                          "CLAMPED_SUBTRACTION"))
