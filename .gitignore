@@ -9,3 +9,11 @@ dist/
 
 # Generated NAS asset catalog (index_nas_assets.py)
 catalog/
+
+# Unreal Engine build/cache directories & Visual Studio
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+.vs/
+

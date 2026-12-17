@@ -1,0 +1,576 @@
+{
+  "mcpServer": "unreal-engine",
+  "toolset": {
+    "name": "FabToolset.FabToolset",
+    "version": "1.0",
+    "description": "Searches Fab, reads listing details, and installs assets and code plugins that the user has a license to or that are free."
+  },
+  "tools": [
+    {
+      "name": "FabToolset.FabToolset.SearchFabSellers",
+      "accessMode": "read",
+      "requiresSignIn": false,
+      "description": "Finds Fab sellers by name, as JSON: { query, results: [...], nextCursor }. Use this to turn a seller's name into the sellerId that the Sellers and ExcludedSellers filters of search_fab_listings and search_fab_my_library take.",
+      "inputParameters": [
+        {
+          "name": "sellerName",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "minLength": 3,
+            "maxLength": 250
+          },
+          "description": "The seller's name or part of it, 3 to 250 characters (e.g. \"Quixel\" or \"Quixel Megascans\"). Pass the name without words such as \"by\" or \"seller\"."
+        },
+        {
+          "name": "count",
+          "type": "integer",
+          "required": false,
+          "default": 12,
+          "constraints": {
+            "minimum": 1,
+            "maximum": 24
+          },
+          "description": "How many results to return, 1-24."
+        },
+        {
+          "name": "cursor",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Opaque 'nextCursor' from a previous SearchFabSellers result to fetch the next page."
+        }
+      ],
+      "outputSchema": {
+        "wrapper": "{ \"returnValue\": \"<JSON string>\" }",
+        "parsedShape": "{ query, results: [{ sellerId, sellerName, traderStatus, profileUrl }], nextCursor }",
+        "traderStatusValues": [
+          "trader",
+          "non-trader",
+          "undeclared"
+        ]
+      }
+    },
+    {
+      "name": "FabToolset.FabToolset.SearchFabMyLibrary",
+      "accessMode": "read",
+      "requiresSignIn": true,
+      "description": "Lists or searches the user's Fab library - everything they have a license to on Fab, across every asset format - as JSON: { query, results: [...], nextCursor }. Omit keywords to list the library rather than search it.",
+      "inputParameters": [
+        {
+          "name": "keywords",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Terms to search the user's library for (nouns and adjectives). Omit to list everything."
+        },
+        {
+          "name": "assetFormats",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "allowedValues": [
+            "uefn",
+            "uefn-source",
+            "unreal-engine",
+            "unity",
+            "metahuman",
+            "fbx",
+            "glb",
+            "gltf",
+            "obj",
+            "usd",
+            "usdz",
+            "3ds-max",
+            "blender",
+            "cinema-4d",
+            "maya",
+            "z-brush",
+            "texture-set",
+            "converted-files",
+            "additional-files"
+          ],
+          "description": "Comma-separated asset formats. Omit to search every format the user owns. \"glb\" and \"gltf\" also match \"converted-files\" listings."
+        },
+        {
+          "name": "sortBy",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "allowedValues": [
+            "newest",
+            "oldest",
+            "title",
+            "title-desc",
+            "last-updated",
+            "relevance"
+          ],
+          "description": "How to order results. Omit for keyword-based ranking (or unfixed order when keywords is omitted)."
+        },
+        {
+          "name": "count",
+          "type": "integer",
+          "required": false,
+          "default": 12,
+          "constraints": {
+            "minimum": 1,
+            "maximum": 24
+          },
+          "description": "How many results to return, 1-24."
+        },
+        {
+          "name": "cursor",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Opaque 'nextCursor' from a previous SearchFabMyLibrary result to fetch the next page."
+        },
+        {
+          "name": "listingTypes",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "allowedValues": [
+            "3d-model",
+            "material",
+            "animation",
+            "sprites-and-flipbooks",
+            "decal",
+            "brush",
+            "ui",
+            "audio",
+            "vfx",
+            "hdri",
+            "game-system",
+            "game-template",
+            "tool-and-plugin",
+            "tutorials-examples"
+          ],
+          "description": "Comma-separated listing types. Omit to include every type."
+        },
+        {
+          "name": "categories",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Comma-separated Fab category slugs (e.g. \"environments\"). Omit to include every category. Unknown category fails with an error."
+        },
+        {
+          "name": "sellers",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Comma-separated 'sellerId' values (from SearchFabSellers or a listing result, never seller name). E.g. Quixel Megascans sellerId."
+        },
+        {
+          "name": "excludedSellers",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Comma-separated 'sellerId' values to exclude (never seller name)."
+        },
+        {
+          "name": "licenses",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "allowedValues": [
+            "personal",
+            "professional",
+            "cc-0",
+            "cc-by",
+            "uefn-reference-only",
+            "legacy-uem"
+          ],
+          "description": "Comma-separated license slugs. Omit to include every license."
+        },
+        {
+          "name": "tags",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Comma-separated lowercase Fab tags (e.g. \"stylized\", \"lowpoly\"). Result must carry every specified tag."
+        },
+        {
+          "name": "addedSince",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Only items added to the user's library on or after this date (YYYY-MM-DD, e.g. \"2026-01-15\")."
+        },
+        {
+          "name": "minAverageRating",
+          "type": "integer",
+          "required": false,
+          "default": 0,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 5
+          },
+          "description": "Whole number 1-5 for minimum average rating; 0 or omitted for no rating filter."
+        }
+      ],
+      "outputSchema": {
+        "wrapper": "{ \"returnValue\": \"<JSON string>\" }",
+        "parsedShape": "{ query, results: [...], nextCursor }"
+      }
+    },
+    {
+      "name": "FabToolset.FabToolset.SearchFabListings",
+      "accessMode": "read",
+      "requiresSignIn": false,
+      "description": "Searches the whole Fab marketplace, as JSON: { query, results: [...], nextCursor }.",
+      "inputParameters": [
+        {
+          "name": "keywords",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "What to search for (nouns and adjectives, e.g. \"medieval village\", \"sci-fi weapons\"). Omit to browse by sort order alone."
+        },
+        {
+          "name": "sortBy",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "allowedValues": [
+            "relevance",
+            "newest",
+            "oldest",
+            "rating",
+            "title",
+            "title-desc",
+            "last-updated"
+          ],
+          "description": "How to order results. Defaults to \"relevance\". Note: Fab cannot sort by price."
+        },
+        {
+          "name": "bFreeOnly",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "True returns only listings with at least one license that costs nothing (or with licenses filter, where each of those licenses costs nothing)."
+        },
+        {
+          "name": "assetFormats",
+          "type": "string",
+          "required": false,
+          "default": "unreal-engine,glb,gltf,fbx,converted-files,metahuman",
+          "allowedValues": [
+            "unreal-engine",
+            "glb",
+            "gltf",
+            "fbx",
+            "converted-files",
+            "metahuman",
+            "uefn",
+            "uefn-source",
+            "unity",
+            "obj",
+            "usd",
+            "usdz",
+            "3ds-max",
+            "blender",
+            "cinema-4d",
+            "maya",
+            "z-brush",
+            "texture-set",
+            "additional-files"
+          ],
+          "description": "Comma-separated asset formats. Defaults to installable formats: \"unreal-engine,glb,gltf,fbx,converted-files,metahuman\". \"glb\" and \"gltf\" also match \"converted-files\"."
+        },
+        {
+          "name": "count",
+          "type": "integer",
+          "required": false,
+          "default": 12,
+          "constraints": {
+            "minimum": 1,
+            "maximum": 24
+          },
+          "description": "How many results to return, 1-24."
+        },
+        {
+          "name": "cursor",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Opaque 'nextCursor' from a previous SearchFabListings result to fetch the next page."
+        },
+        {
+          "name": "listingTypes",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "allowedValues": [
+            "3d-model",
+            "material",
+            "animation",
+            "sprites-and-flipbooks",
+            "decal",
+            "brush",
+            "ui",
+            "audio",
+            "vfx",
+            "hdri",
+            "game-system",
+            "game-template",
+            "tool-and-plugin",
+            "tutorials-examples"
+          ],
+          "description": "Comma-separated listing types. Omit to include every type."
+        },
+        {
+          "name": "categories",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Comma-separated Fab category slugs (e.g. \"environments\"). Omit to include every category. Unknown category fails with an error."
+        },
+        {
+          "name": "sellers",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Comma-separated 'sellerId' values (from SearchFabSellers or a listing result, never seller name)."
+        },
+        {
+          "name": "excludedSellers",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Comma-separated 'sellerId' values to exclude (never seller name)."
+        },
+        {
+          "name": "licenses",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "allowedValues": [
+            "personal",
+            "professional",
+            "cc-0",
+            "cc-by",
+            "uefn-reference-only",
+            "legacy-uem"
+          ],
+          "description": "Comma-separated license slugs. Omit to include every license."
+        },
+        {
+          "name": "minAverageRating",
+          "type": "integer",
+          "required": false,
+          "default": 0,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 5
+          },
+          "description": "Whole number 1-5 for minimum average rating; 0 or omitted for no rating filter."
+        },
+        {
+          "name": "tags",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "Comma-separated lowercase Fab tags (e.g. \"stylized\", \"lowpoly\"). Listing must carry every specified tag."
+        }
+      ],
+      "outputSchema": {
+        "wrapper": "{ \"returnValue\": \"<JSON string>\" }",
+        "parsedShape": "{ query, results: [...], nextCursor }"
+      }
+    },
+    {
+      "name": "FabToolset.FabToolset.InstallFabListing",
+      "accessMode": "write",
+      "requiresSignIn": true,
+      "description": "Installs a Fab asset into the running editor (owned or free). Fire-and-forget: returns download/handoff status rather than waiting for import completion.",
+      "inputParameters": [
+        {
+          "name": "listingId",
+          "type": "string",
+          "required": true,
+          "description": "The 'listingId' from a SearchFabMyLibrary result or a SearchFabListings result with free=true."
+        },
+        {
+          "name": "assetFormat",
+          "type": "string",
+          "required": true,
+          "allowedValues": [
+            "unreal-engine",
+            "glb",
+            "gltf",
+            "fbx",
+            "converted-files",
+            "metahuman"
+          ],
+          "description": "The 'assetFormat' from one of the result's installOptions."
+        },
+        {
+          "name": "engineVersion",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "The 'engineVersion' from the chosen installOption (e.g. \"UE_5.6\"). Required when the option has one (always for unreal-engine, usually for metahuman)."
+        },
+        {
+          "name": "distributionMethod",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "allowedValues": [
+            "asset_pack",
+            "code_plugin"
+          ],
+          "description": "The 'distributionMethod' from the chosen installOption. Required for unreal-engine; omit for other formats."
+        },
+        {
+          "name": "title",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "The 'title' from the result. Shown in download notification and used to name the import folder for glb, gltf, fbx, and converted-files."
+        },
+        {
+          "name": "fileId",
+          "type": "string",
+          "required": false,
+          "default": "",
+          "description": "The 'fileId' from a previous \"choose-file\" result. Omit on first call and always for unreal-engine."
+        }
+      ],
+      "outputSchema": {
+        "wrapper": "{ \"returnValue\": \"<JSON string>\" }",
+        "parsedShape": "{ listingId, assetFormat, title, status, message, kind?, engineVersion?, files?: [{ fileId, fileName }] }",
+        "statusValues": [
+          "handed-to-editor",
+          "already-in-progress",
+          "choose-file"
+        ],
+        "kindValues": [
+          "content",
+          "plugin"
+        ]
+      }
+    },
+    {
+      "name": "FabToolset.FabToolset.GetFabListingDetails",
+      "accessMode": "read",
+      "requiresSignIn": true,
+      "description": "Reads the full details of one Fab listing: description, tags, licenses and their prices, rating.",
+      "inputParameters": [
+        {
+          "name": "listingId",
+          "type": "string",
+          "required": true,
+          "description": "The 'listingId' from a SearchFabListings or SearchFabMyLibrary result, passed through unchanged."
+        }
+      ],
+      "outputSchema": {
+        "wrapper": "{ \"returnValue\": \"<JSON string>\" }",
+        "parsedShape": "Single listing detail JSON object (see listingResultFields.getFabListingDetails)."
+      }
+    },
+    {
+      "name": "FabToolset.FabToolset.FabSignIn",
+      "accessMode": "write",
+      "requiresSignIn": false,
+      "description": "Starts Fab sign-in by opening the Epic account portal in the user's system browser. Returns immediately with status \"browser-opened\".",
+      "inputParameters": [],
+      "outputSchema": {
+        "wrapper": "{ \"returnValue\": \"<JSON string>\" }",
+        "parsedShape": "{ status: \"browser-opened\" }"
+      }
+    }
+  ],
+  "listingResultFields": {
+    "keyFieldsSummary": {
+      "listingUrl": "fabUrl (string, e.g. \"https://www.fab.com/listings/<listingId>\")",
+      "title": "title (string)",
+      "seller": {
+        "sellerName": "seller (string, e.g. \"Quixel Megascans\")",
+        "sellerId": "sellerId (string, e.g. \"o-cbf5bbfdb340d6a839b5520cb31328\"; present in SearchFabListings and SearchFabMyLibrary)"
+      },
+      "tags": "tags (array of strings, returned only by GetFabListingDetails; not returned by SearchFabListings or SearchFabMyLibrary)",
+      "priceAndLicense": {
+        "free": "free (boolean, top-level: true if at least one license costs nothing; present in SearchFabListings and GetFabListingDetails)",
+        "licenses": "licenses (array of objects: { name, licenseId } in SearchFabListings/SearchFabMyLibrary; { name, licenseId, free, price?, priceCurrency?, discountedPrice?, discountPercentage?, effectiveDiscountPercentage?, lowestPriorPrice?, discountEndDate? } in GetFabListingDetails)",
+        "discounted": "discounted (boolean, optional in SearchFabListings)",
+        "limitedTimeFree": "limitedTimeFree (boolean, optional in GetFabListingDetails)",
+        "freeUntil": "freeUntil (string UTC timestamp, present when limitedTimeFree is true)"
+      }
+    },
+    "searchFabListingsItem": {
+      "fields": [
+        { "name": "listingId", "type": "string", "notes": "UUID of the listing" },
+        { "name": "title", "type": "string", "notes": "Listing title" },
+        { "name": "seller", "type": "string", "notes": "Seller display name (e.g. \"Quixel Megascans\")" },
+        { "name": "sellerId", "type": "string", "notes": "Seller ID for use with sellers/excludedSellers filters" },
+        { "name": "listingType", "type": "string", "notes": "Listing type slug (e.g. \"3d-model\")" },
+        { "name": "category", "type": "string", "notes": "Observed in live response: category display name (e.g. \"Rocks & Stones\")" },
+        { "name": "fabUrl", "type": "string", "notes": "Full Fab listing URL" },
+        { "name": "free", "type": "boolean", "notes": "True if at least one license is free" },
+        { "name": "discounted", "type": "boolean", "notes": "Optional; true when discounted" },
+        { "name": "rating", "type": "number", "notes": "Average rating (absent when unrated)" },
+        { "name": "ratingCount", "type": "integer", "notes": "Observed in live response: number of ratings (absent when unrated)" },
+        { "name": "licenses", "type": "array<{ name: string, licenseId: string }>", "notes": "Available licenses (prices are not included here; use GetFabListingDetails)" },
+        { "name": "assetFormats", "type": "array<string>", "notes": "All asset formats on the listing" },
+        { "name": "thumbnailUrl", "type": "string", "notes": "Observed in live response: preview image URL" },
+        { "name": "installOptions", "type": "array<{ assetFormat: string, engineVersion?: string, distributionMethod?: string }>", "notes": "Formats this editor can install via InstallFabListing" },
+        { "name": "engineVersions", "type": "array<string>", "notes": "Optional; supported Unreal Engine versions" },
+        { "name": "targetPlatforms", "type": "array<string>", "notes": "Optional; target platforms for unreal-engine format" },
+        { "name": "distributionMethod", "type": "string", "notes": "Optional; e.g. \"asset_pack\", \"code_plugin\", \"complete_project\"" },
+        { "name": "mature", "type": "boolean", "notes": "Optional; present when 18+ content" }
+      ]
+    },
+    "searchFabMyLibraryItem": {
+      "fields": [
+        { "name": "listingId", "type": "string", "notes": "UUID of the listing" },
+        { "name": "title", "type": "string", "notes": "Listing title" },
+        { "name": "seller", "type": "string", "notes": "Seller display name" },
+        { "name": "sellerId", "type": "string", "notes": "Seller ID" },
+        { "name": "listingType", "type": "string", "notes": "Listing type slug" },
+        { "name": "fabUrl", "type": "string", "notes": "Full Fab listing URL (may be absent)" },
+        { "name": "licenses", "type": "array", "notes": "Owned license(s)" },
+        { "name": "assetFormats", "type": "array<string>", "notes": "All asset formats on the listing" },
+        { "name": "engineVersions", "type": "array<string>", "notes": "Supported Unreal Engine versions" },
+        { "name": "targetPlatforms", "type": "array<string>", "notes": "Target platforms" },
+        { "name": "distributionMethod", "type": "string", "notes": "e.g. \"asset_pack\", \"code_plugin\", \"complete_project\"" },
+        { "name": "installable", "type": "boolean", "notes": "Whether InstallFabListing can install it" },
+        { "name": "notInstallableReason", "type": "string", "notes": "Present when installable is false" },
+        { "name": "installOptions", "type": "array<{ assetFormat: string, engineVersion?: string, distributionMethod?: string }>", "notes": "Present when installable is true" }
+      ]
+    },
+    "getFabListingDetails": {
+      "fields": [
+        { "name": "listingId", "type": "string", "notes": "UUID of the listing" },
+        { "name": "title", "type": "string", "notes": "Listing title" },
+        { "name": "seller", "type": "string", "notes": "Seller display name" },
+        { "name": "listingType", "type": "string", "notes": "Listing type slug" },
+        { "name": "category", "type": "string", "notes": "Observed in live response: category display name" },
+        { "name": "description", "type": "string", "notes": "HTML description (may be shortened)" },
+        { "name": "descriptionTruncated", "type": "boolean", "notes": "Optional; true if description was shortened" },
+        { "name": "tags", "type": "array<string>", "notes": "Listing tags (e.g. [\"Dry\", \"Rock\", \"Rough\", \"Sandstone\", \"Sandy\"])" },
+        {
+          "name": "licenses",
+          "type": "array<object>",
+          "notes": "Each item has: name, licenseId, free, and when priced: price, priceCurrency, and during sales: discountedPrice, discountPercentage, effectiveDiscountPercentage, lowestPriorPrice, discountEndDate"
+        },
+        { "name": "assetFormats", "type": "array<string>", "notes": "All asset formats on the listing" },
+        { "name": "free", "type": "boolean", "notes": "True if at least one license costs nothing" },
+        { "name": "limitedTimeFree", "type": "boolean", "notes": "Optional; true when a license has discountedPrice=0 until freeUntil" },
+        { "name": "freeUntil", "type": "string", "notes": "Optional; UTC timestamp when limitedTimeFree ends" },
+        { "name": "rating", "type": "number", "notes": "Average rating (absent when unrated)" },
+        { "name": "ratingCount", "type": "integer", "notes": "Observed in live response: number of ratings (absent when unrated)" },
+        { "name": "publishedAt", "type": "string", "notes": "ISO-8601 UTC publish timestamp" },
+        { "name": "fabUrl", "type": "string", "notes": "Full Fab listing URL" },
+        { "name": "aiTrainingForbidden", "type": "boolean", "notes": "Whether seller forbids AI model training" },
+        { "name": "aiGenerated", "type": "boolean", "notes": "Whether Fab marks the listing as AI-generated" },
+        { "name": "mature", "type": "boolean", "notes": "Optional; present when 18+ content" },
+        { "name": "engineVersions", "type": "array<string>", "notes": "Optional; reported when Fab provides it for unreal-engine format" },
+        { "name": "targetPlatforms", "type": "array<string>", "notes": "Optional; reported when Fab provides it for unreal-engine format" },
+        { "name": "distributionMethod", "type": "string", "notes": "Optional; reported when Fab provides it for unreal-engine format" }
+      ]
+    }
+  }
+}
