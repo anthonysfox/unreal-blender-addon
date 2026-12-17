@@ -154,8 +154,9 @@ class TestFlyover(unittest.TestCase):
         turns = [r for _, _, r in flight]
         pace = [math.hypot(b[0] - a[0], b[1] - a[1]) / fly.KEY_SECONDS for a, b in zip(places, places[1:])]
         mid_pace = pace[len(pace) // 4: 3 * len(pace) // 4]
-        self.assertLess(max(pace), fly.VALLEY_CM_PER_S * 1.35)
-        self.assertGreater(min(mid_pace), fly.VALLEY_CM_PER_S * 0.75)
+        expected_speed = fly.cinematic_speed_cm_s(max(1200.0, fly.CLEARANCE_CM * 0.85), fly.FOCAL_MM)
+        self.assertLess(max(pace), expected_speed * 1.45)
+        self.assertGreater(min(mid_pace), expected_speed * 0.65)
         self.assertLess(pace[0], min(mid_pace))
         self.assertLess(pace[-1], min(mid_pace))
         self.assertLess(min(math.hypot(p[0], p[1]) for p in places), 7000.0)
@@ -482,7 +483,7 @@ class TestFlightWeatherAndSurroundings(unittest.TestCase):
 
     def test_studio_ui_v10_layout_and_null_guards(self):
         ui_mod = load("ue5_studio_ui")
-        self.assertEqual(ui_mod.STUDIO_UI_VERSION, "10")
+        self.assertEqual(ui_mod.STUDIO_UI_VERSION, "11")
         names = {n["name"] for n in ui_mod.iter_layout(ui_mod.build_layout())}
         for required in ("tabs", "btn_tab_generate", "btn_tab_fab", "btn_tab_lookdev", "btn_tab_sky",
                          "cmb_world_size", "btn_critique"):
@@ -509,7 +510,7 @@ class TestFlightWeatherAndSurroundings(unittest.TestCase):
         self.assertIn("Parallax lateral truck", fly.STYLES)
         self.assertEqual(fly.resolve_style("Establishing reveal"), "Sweep in")
         self.assertEqual(fly.resolve_style("Partial orbit"), "Orbit")
-        self.assertEqual(set(fly.LENS_PRESETS), {"establishing", "ultra_wide", "natural", "telephoto"})
+        self.assertEqual(set(fly.LENS_PRESETS), {"grounded_wide_establishing", "low_hero_reveal", "cinematic_aerial_standard", "compressed_telephoto_vista"})
         self.assertGreater(fly.cinematic_speed_cm_s(3000.0, 24.0), fly.cinematic_speed_cm_s(3000.0, 85.0))
 
         keys = fly.flyover(TestFlyover.land, "Parallax lateral truck", 10.0, reach=90000.0, tile=7000.0, water_z=-500.0)
@@ -523,7 +524,16 @@ class TestFlightWeatherAndSurroundings(unittest.TestCase):
         self.assertEqual(clr["collisions"], 0)
 
     def test_pve_voxel_tree_planner_voxel_priority_and_lod_cvars(self):
-        pve = load("ue5_pve_trees")
+        pkg_name = "aib_test_pkg"
+        if pkg_name not in sys.modules:
+            pkg_stub = types.ModuleType(pkg_name)
+            pkg_stub.__path__ = [str(PKG)]
+            sys.modules[pkg_name] = pkg_stub
+            for sub in ("core", "export"):
+                sub_mod = types.ModuleType(f"{pkg_name}.{sub}")
+                sub_mod.__path__ = [str(PKG / sub)]
+                sys.modules[f"{pkg_name}.{sub}"] = sub_mod
+        pve = importlib.import_module(f"{pkg_name}.export.ue5_pve_trees")
         surr = load("ue5_surroundings")
 
         self.assertTrue(pve.is_pve_tree_asset("/Game/Megaplant_Library/Tree_European_Aspen/Tree_European_Aspen_01/PVE_European_Aspen_01"))

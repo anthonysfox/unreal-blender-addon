@@ -159,7 +159,7 @@ Grounded strictly in `docs/research/cinematography_and_flyovers.md`:
 - [x] **Create `ai_biome_composer/export/ue5_season_engine.py`:** Pure `build_season_plan()` mapper + Unreal runtime applier for `MPC_AIBiome_SeasonSnow`, `GlobalFoliageActor`, and landscape MI sync.
 - [x] **Modify `ai_biome_composer/export/ue5_landscape_material.py`:** Bumped `GROUND_BUILD_VERSION` to `"3"`, wired `MPC_AIBiome_SeasonSnow` (`SnowAmount`, `Wetness`, `DustAmount`) into `weathered()`.
 - [x] **Modify `ai_biome_composer/export/ue5_import.py`:** Wired `ue5_season_engine.apply_season()` during pack import.
-- [ ] **Create `tests/test_season_engine.py`:** Deferred to dedicated mocked-test pass.
+- [x] **Create `tests/test_season_engine.py`:** Added pure-Python unit tests covering all 10 biomes x 4 seasons, MPC/GlobalFoliage payloads, and single-source-of-truth matrix check (5/5 passing).
 
 ### Stage 2: Unified Asset Catalog & Megaplants / PVE Parametric Tree Factory
 - [x] **Create `ai_biome_composer/export/ue5_asset_catalog.py`:** Schema v2 `asset_catalog.json` manager (load/save, `AssetRegistry` scan into 7 BOM slots, PVE registration, legacy `project_asset_index.json` migration/fallback).
@@ -173,7 +173,7 @@ Grounded strictly in `docs/research/cinematography_and_flyovers.md`:
   - `unreal/AIBiomeComposer/Source/AIBiomeComposerBridge/Private/PVEParameterBridge.cpp`
   - Minimal `UBlueprintFunctionLibrary` exposing `SetGraphScalarParam`, `SetGraphIntParam`, `SetGraphBoolParam`, `SetGraphSoftObjectParam` (generic `FSoftObjectPath` / `UObject*` for `BarkMaterial` & `FoliagePalette`) to Python via `UPCGGraph::GetUserParametersStruct()`.
 - [x] **Modify `unreal/AIBiomeComposer/AIBiomeComposer.uplugin`:** Added optional plugin dependencies (`ProceduralVegetationEditor`, `CineCameraRigs`); intentionally omitted `"Modules"` by default so uncompiled installs do not block UE5 launch (opt-in JSON snippet in Section 4).
-- [ ] **Create `tests/test_asset_catalog_and_pve.py`:** Deferred to dedicated mocked-test pass.
+- [x] **Create `tests/test_asset_catalog_and_pve.py`:** Added unit tests covering `asset_catalog.json` v2 save/load, legacy migration, PVE parametric planning, `Failed`/`Skipped` fallback, and async Slate-tick completion/timeout (7/7 passing).
 
 ### Stage 3: Fab MCP Asset Gap Checker & Download/Resume Pipeline
 - [x] **Create `ai_biome_composer/export/ue5_fab_pipeline.py`:**
@@ -185,7 +185,7 @@ Grounded strictly in `docs/research/cinematography_and_flyovers.md`:
 - [x] **Modify `ai_biome_composer/export/ue5_studio_ui.py`:**
   - Bumped `STUDIO_UI_VERSION` to `"11"`.
   - Added **Season** selector (`cmb_season` + `btn_season_apply`) on Generate tab, **Re-index & Resume** button (`btn_reindex_resume`) + pending clickable `fabUrl` summary (`txt_pending`) on Fab Assets tab.
-- [ ] **Create `tests/test_fab_pipeline.py`:** Deferred to dedicated mocked-test pass.
+- [x] **Create `tests/test_fab_pipeline.py`:** Added unit tests covering `SearchFabSellers` `sellerId` resolution, Megascans-first -> third-party fallback, install statuses, paid/search-only `pending_build_state.json` pause, and `reindex_and_evaluate_pending()` (7/7 passing).
 
 ### Stage 4: Cinematic Flyover & Lighting Upgrade + Packaging Sync
 - [x] **Modify `ai_biome_composer/export/ue5_flyover.py`:**
@@ -195,7 +195,7 @@ Grounded strictly in `docs/research/cinematography_and_flyovers.md`:
 - [x] **Modify `ai_biome_composer/export/ue5_pcg_scatter.py`:** Added `_camera_corridor_exclusion_node()` (`PCG_CameraCorridor_Exclusion` spline) wired into `_build_graph()` for trees, shrubs, scrub, and deadwood.
 - [x] **Modify `ai_biome_composer/export/ue5_studio_controller.py` & `ai_biome_composer/export/ue5_studio_ui.py`:** Added lens preset & lighting preset selectors (`cmb_fly_lens`, `cmb_light_preset`, `btn_light_preset`) on Sky & Camera tab; wired `validate_flight_clearance()` and `compute_cross_light_yaw()` into `StudioSession.make_flyover()`.
 - [x] **Verify `build_unreal_plugin.py`:** Confirmed existing packager already copies all of `ai_biome_composer/core`, `ai_biome_composer/export`, and `unreal/AIBiomeComposer/` (including `Source/AIBiomeComposerBridge/`).
-- [ ] **Update/Create Tests (`tests/test_ue5_flyover.py`, `tests/test_ue5_lighting.py`):** Deferred to dedicated mocked-test pass.
+- [x] **Update/Create Tests (`tests/test_ue5_flyover.py`, `tests/test_ue5_lighting.py`):** Added unit tests covering 4 flyover archetypes, 4 altitude speed bands + telephoto damping, 4 canonical lens presets, 500 cm focus clamp, 3-layer clearance, 5 PBL presets, and 60°-120° cross-light yaw (9/9 passing).
 
 ---
 
