@@ -4,6 +4,13 @@ from __future__ import annotations
 
 import math
 
+from .biome_rules import (
+    biome_layer_map,
+    get_biome_rule,
+    is_archetype_forbidden,
+    list_biome_ids,
+    match_biome_id,
+)
 from .schema import BiomeSpec, ZoneSpec
 
 
@@ -197,5 +204,63 @@ def validate_and_repair_spec(spec: BiomeSpec) -> list[str]:
             clamped_story = True
     if clamped_story:
         notes.append("Normalized surface_story wind_direction_deg and clamped surface_story ratios to 0..1.")
+
+    # 7. Matrix ecology alignment: resolve canonical biome_id, drop forbidden archetypes, clamp slopes & clearance
+    valid_ids = set(list_biome_ids())
+    resolved_id = match_biome_id(spec)
+    if (spec.biome_id or "").strip().lower() not in valid_ids:
+        spec.biome_id = resolved_id
+        notes.append(f"Resolved canonical biome_id={resolved_id!r} from biome_rules_matrix.json.")
+    else:
+        spec.biome_id = spec.biome_id.strip().lower()
+
+    rule = get_biome_rule(spec.biome_id)
+    cutoffs = (rule.get("terrain_and_blending") or {}).get("dominant_slope_cutoffs_deg") or {}
+    layers_map = biome_layer_map(spec.biome_id)
+    canopy_max = float(cutoffs["canopy_max"]) if cutoffs.get("canopy_max") is not None else 28.0
+    shrub_max = float(cutoffs["shrub_max"]) if cutoffs.get("shrub_max") is not None else 35.0
+    canopy_layer = layers_map.get("canopy_trees") or {}
+    min_tree_water_m = max(
+        0.0,
+        (float(canopy_layer["water_clearance_cm"]) if canopy_layer.get("water_clearance_cm") is not None else 150.0) / 100.0,
+    )
+
+    kept_props = []
+    removed_forbidden = 0
+    clamped_props = False
+    for lyr in spec.props:
+        is_hero = (lyr.placement_rule or "").strip().upper() == "SINGLE_HERO"
+        is_geo = (lyr.archetype or "").strip().upper() in {"BOULDER", "ROCK_SPIRE", "RUIN_PILLAR", "ICE_CRYSTAL"}
+        label_text = f"{lyr.name} {lyr.archetype.replace('_', ' ')}"
+        if not is_hero and not is_geo and is_archetype_forbidden(label_text, spec.biome_id):
+            removed_forbidden += 1
+            continue
+        arch = (lyr.archetype or "").strip().upper()
+        if arch in {"BROADLEAF_TREE", "CONIFER_TREE", "DEAD_TREE"}:
+            if canopy_max <= 0.0 and not is_hero:
+                removed_forbidden += 1
+                continue
+            if float(lyr.max_slope_deg) > canopy_max > 0.0:
+                lyr.max_slope_deg = canopy_max
+                clamped_props = True
+            if w_type == "WATER" and float(lyr.min_water_clearance) < min_tree_water_m:
+                lyr.min_water_clearance = min_tree_water_m
+                clamped_props = True
+        elif arch == "SHRUB" and shrub_max > 0.0 and float(lyr.max_slope_deg) > shrub_max:
+            lyr.max_slope_deg = shrub_max
+            clamped_props = True
+        kept_props.append(lyr)
+
+    if removed_forbidden:
+        spec.props = kept_props
+        notes.append(f"Removed {removed_forbidden} forbidden prop layer(s) violating {spec.biome_id} rules.")
+    if clamped_props:
+        notes.append(f"Clamped vegetation slope/water clearance to {spec.biome_id} ecological cutoffs.")
+
+    compatible_water = (rule.get("element_manifest") or {}).get("compatible_water") or []
+    water_hint_text = f"{spec.biome_name} {spec.mood_summary}".lower()
+    explicit_water_request = any(w in water_hint_text for w in ("lake", "river", "pond", "oasis", "creek", "stream", "coast", "ocean", "sea", "waterfall"))
+    if w_type != "NONE" and not compatible_water and not explicit_water_request and spec.biome_id == "arid_desert":
+        notes.append(f"Note: {spec.biome_id} has no compatible_water in biome_rules_matrix.json; verify water_type={w_type} is intentional.")
 
     return notes

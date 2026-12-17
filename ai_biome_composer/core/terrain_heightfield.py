@@ -269,8 +269,16 @@ def generate_biome_heightfield(
     dz_dy, dz_dx = np.gradient(z, cell, cell)
     slope_deg = np.degrees(np.arctan(np.hypot(dz_dx, dz_dy)))
     slope_mask = np.clip(slope_deg / 90.0, 0.0, 1.0)
+    # Discrete Laplacian profile curvature: <0.5 concave gullies/basins, 0.5 flat, >0.5 convex ridges
+    d2z_dx2 = np.gradient(dz_dx, cell, axis=1)
+    d2z_dy2 = np.gradient(dz_dy, cell, axis=0)
+    laplacian = d2z_dx2 + d2z_dy2
+    curvature_mask = np.clip(0.5 + 0.5 * np.tanh(laplacian * 12.0), 0.0, 1.0)
+    flow_arr = np.clip(erosion.flow_mask.astype(np.float64), 0.0, 1.0)
+    talus_arr = np.clip(erosion.talus_mask.astype(np.float64), 0.0, 1.0)
+    wear_arr = np.clip(erosion.wear_mask.astype(np.float64), 0.0, 1.0)
     moisture_mask = np.clip(
-        0.55 * erosion.flow_mask.astype(np.float64)
+        0.55 * flow_arr
         + 0.25 * (1.0 - z_norm)
         + 0.45 * water_prox,
         0.0,
@@ -294,6 +302,10 @@ def generate_biome_heightfield(
             "clearing": np.clip(clearing_mask, 0.0, 1.0),
             "slope": slope_mask,
             "moisture": moisture_mask,
+            "flow": flow_arr,
+            "talus": talus_arr,
+            "wear": wear_arr,
+            "curvature": curvature_mask,
         },
         "erosion_flow": erosion.flow_mask,
         "erosion_talus": erosion.talus_mask,

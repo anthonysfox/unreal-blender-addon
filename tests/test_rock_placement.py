@@ -18,7 +18,7 @@ def load(name):
     return mod
 
 
-rp, rm, sc, cw = (load(n) for n in ("ue5_rock_placement", "ue5_rock_material", "ue5_pcg_scatter", "ue5_catalog_wirer"))
+rp, rm, sc, cw = (load(n) for n in ("ue5_rock_placement", "ue5_rock_material", "ue5_pcg_scatter", "ue5_fab_wirer"))
 
 
 def dome(radius=100.0, rings=10, around=24, closed=False):

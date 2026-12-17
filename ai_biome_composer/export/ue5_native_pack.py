@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from ..core.ai_client import generate_biome_spec, revise_biome_spec
+from ..core.biome_rules import match_biome_id
 from ..core.presets import BUILTIN_PRESETS, get_builtin_preset
 from ..core.schema import BiomeSpec
 from ..core.surroundings import build_surroundings, encode_surroundings, tree_spots
@@ -178,7 +179,7 @@ def export_native_ue5_pack(
     cell_x = (x_max - x_min) / (res - 1)
     cell_y = (y_max - y_min) / (res - 1)
     masks_meta: dict[str, Any] = {}
-    for stem in ("path", "shoreline", "clearing", "slope", "moisture"):
+    for stem in ("path", "shoreline", "clearing", "slope", "moisture", "flow", "talus", "wear", "curvature"):
         if stem == "slope":
             mask = np.clip(slope_degrees_from_heightfield(z_grid, cell_x, cell_y) / SLOPE_MASK_MAX_DEG, 0.0, 1.0)
         else:
@@ -203,6 +204,7 @@ def export_native_ue5_pack(
         "format": PACK_FORMAT,
         "version": PACK_VERSION,
         "biome_name": spec.biome_name,
+        "biome_id": spec.biome_id or match_biome_id(spec),
         "generator": "ue5_native_pack",
         "landscape": settings,
         "heightmap": {"file": heightmap_path.name, "bit_depth": 16, "color_type": "grayscale"},

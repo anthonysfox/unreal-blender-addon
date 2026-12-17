@@ -504,6 +504,83 @@ class TestFlightWeatherAndSurroundings(unittest.TestCase):
             else:
                 sys.modules.pop("unreal", None)
 
+    def test_cinematic_flyover_presets_locked_roll_rail_and_clearance(self):
+        self.assertEqual(fly.FPS, 24)
+        self.assertIn("Parallax lateral truck", fly.STYLES)
+        self.assertEqual(fly.resolve_style("Establishing reveal"), "Sweep in")
+        self.assertEqual(fly.resolve_style("Partial orbit"), "Orbit")
+        self.assertEqual(set(fly.LENS_PRESETS), {"establishing", "ultra_wide", "natural", "telephoto"})
+        self.assertGreater(fly.cinematic_speed_cm_s(3000.0, 24.0), fly.cinematic_speed_cm_s(3000.0, 85.0))
+
+        keys = fly.flyover(TestFlyover.land, "Parallax lateral truck", 10.0, reach=90000.0, tile=7000.0, water_z=-500.0)
+        self.assertEqual((keys[0][0], keys[-1][0]), (0.0, 10.0))
+        self.assertTrue(all(r[0] == 0.0 for _, _, r in keys))
+        rig = fly.build_rail_rig_data(keys)
+        self.assertEqual(len(rig["rail_points_cm"]), len(keys))
+        self.assertEqual(len(rig["look_at_points_cm"]), len(keys))
+        clr = fly.validate_flight_clearance(keys, TestFlyover.land, water_z=-500.0, reach=90000.0)
+        self.assertTrue(clr["ok"])
+        self.assertEqual(clr["collisions"], 0)
+
+    def test_pve_voxel_tree_planner_voxel_priority_and_lod_cvars(self):
+        pve = load("ue5_pve_trees")
+        surr = load("ue5_surroundings")
+
+        self.assertTrue(pve.is_pve_tree_asset("/Game/Megaplant_Library/Tree_European_Aspen/Tree_European_Aspen_01/PVE_European_Aspen_01"))
+        self.assertFalse(pve.is_pve_tree_asset("/Game/Megaplant_Library/Tree_European_Aspen/Tree_European_Aspen_01/PVE_Preset_European_Aspen_01"))
+        self.assertFalse(pve.is_pve_tree_asset("/Game/Megaplant_Library/Plant_Bracken_Fern/Plant_Bracken_Fern_01/PVE_Bracken_Fern_01"))
+        self.assertEqual(
+            pve.baked_tree_mesh_name("/Game/Megaplant_Library/Tree_European_Aspen/Tree_European_Aspen_01/PVE_European_Aspen_01"),
+            "SM_European_Aspen_01",
+        )
+        self.assertEqual(
+            pve.baked_tree_mesh_name("/ProceduralVegetationEditor/SampleAssets/StarterContent/ConiferTree_01/PVE_Sample_Conifer_Tree_01"),
+            "SM_Conifer_Tree_01",
+        )
+        cfg = pve.pve_export_config("SM_Norway_Spruce_01")
+        self.assertTrue(cfg["create_nanite_foliage"])
+        self.assertEqual(cfg["nanite_shape_preservation"], "VOXELIZE")
+        self.assertEqual(cfg["export_mesh_type"], "STATIC_MESH")
+
+        plan = pve.plan_pve_tree_bakes(
+            [
+                "/ProceduralVegetationEditor/SampleAssets/StarterContent/DeciduousTree_01/PVE_Sample_Deciduous_Tree_01",
+                "/Game/Megaplant_Library/Tree_European_Aspen/Tree_European_Aspen_01/PVE_European_Aspen_01",
+                "/Game/Megaplant_Library/Tree_Norway_Maple/Tree_Norway_Maple_Forest_01/PVE_Norway_Maple_Forest_01",
+            ],
+            ["/Game/AIBiome/BakedTrees/SM_European_Aspen_01_A"],
+            wants_conifer=False,
+        )
+        names = [item["mesh_name"] for item in plan]
+        self.assertNotIn("SM_European_Aspen_01", names)  # already baked as _A variant
+        self.assertEqual(names[0], "SM_Norway_Maple_Forest_01")  # Megaplants sorted before engine sample
+
+        sup = pve.describe_export_support(types.SimpleNamespace(
+            nanite_supported=True, nanite_foliage_supported=True, nanite_voxels_supported=False
+        ))
+        self.assertIn("Nanite Voxels", sup["warning"])
+
+        cands = [
+            ("/Game/PN_interactiveSpruceForest/Spruce_01", 1900.0, 900.0, 18000),
+            ("/Game/PN_interactiveSpruceForest/Spruce_02", 1800.0, 850.0, 17000),
+            ("/Game/AIBiome/BakedTrees/SM_Conifer_Tree_01", 1850.0, 800.0, 220000),
+            ("/Game/AIBiome/BakedTrees/SM_Norway_Spruce_01", 1950.0, 880.0, 240000),
+        ]
+        picked = surr.pick_trees(
+            cands,
+            nanite_flags={c[0]: True for c in cands},
+            voxel_flags={c[0]: "/BakedTrees/" in c[0] for c in cands},
+            limit=4,
+        )
+        self.assertEqual(set(picked), {
+            "/Game/AIBiome/BakedTrees/SM_Conifer_Tree_01",
+            "/Game/AIBiome/BakedTrees/SM_Norway_Spruce_01",
+        })
+
+        cvars = fly.render_cvar_map()
+        self.assertLessEqual(cvars["r.StaticMeshLODDistanceScale"], 0.2)
+        self.assertGreaterEqual(cvars["foliage.LODDistanceScale"], 8.0)
+
 
 if __name__ == "__main__":
     unittest.main()

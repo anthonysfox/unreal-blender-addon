@@ -11,6 +11,7 @@ import urllib.request
 from typing import Any
 
 from .biome_reference import format_biome_reference_context, match_biome_references
+from .biome_rules import biome_prompt_constraints, list_biome_ids, match_biome_id
 from .spec_validator import validate_and_repair_spec
 from .schema import (
     AtmosphereSpec,
@@ -33,8 +34,12 @@ RECOMMENDED_MODELS = (
     ("anthropic/claude-sonnet-4", "Anthropic Claude Sonnet 4", "Strong structured art direction via Vercel AI Gateway"),
 )
 
-BIOME_SYSTEM_PROMPT = """You are an expert 3D environment artist, geologist, and lighting director designing photorealistic Blender 5.0+ Cycles environments across ANY biome (deserts, canyons, alpine peaks, volcanic calderas, coastal cliffs, polar glaciers, rolling plains, wetlands, or forests).
-Before finalizing numeric values, fill `art_direction_notes` with a brief sanity check verifying geological plausibility, real-world scale, biome-accurate palette & groundcover, prop visibility, surface/water balance (only if requested), and atmospheric lighting contrast.
+BIOME_SYSTEM_PROMPT = """You are an expert 3D environment artist, geologist, ecologist, and lighting director designing photorealistic environments for Unreal Engine 5.9 (PCG / Fab) and Blender 5.x across ANY biome (temperate deciduous/conifer forests, boreal taiga, tropical rainforests, alpine tundra, arid deserts/canyons, savanna grasslands, mediterranean chaparral, coastal cliffs, or volcanic highlands).
+Before finalizing numeric values, set `biome_id` to the exact canonical ID from `biome_rules_matrix.json` and fill `art_direction_notes` with a brief sanity check verifying geological plausibility, real-world scale, biome-accurate palette & groundcover, prop visibility, surface/water balance (only if requested), and atmospheric lighting contrast.
+
+CANONICAL `biome_id` VALUES:
+temperate_deciduous_forest, temperate_conifer_forest, boreal_taiga, tropical_rainforest, alpine_tundra, arid_desert, temperate_grassland_savanna, mediterranean_chaparral, coastal_cliffs, volcanic_highlands.
+Always strictly obey the provided ECOLOGICAL RULES (`allowed_trees`, `allowed_shrubs_and_flora`, `forbidden_archetypes`, slope cutoffs, and `compatible_water`).
 
 1. GEOLOGICAL PLAUSIBILITY & SCALE:
 - Match `landform_type` strictly to the prompt's geology:
@@ -76,7 +81,8 @@ Before finalizing numeric values, fill `art_direction_notes` with a brief sanity
 - Fill `surface_story` to tell the micro-environment story: `wind_direction_deg` (0..360 azimuth the wind blows toward), `wind_strength` (0.0-0.15 sheltered glades, 0.25-0.4 gentle inland breeze, 0.6-0.9 windswept coasts, ridges & alpine passes), `patch_dryness` (0.4-0.7 dry woods, summer meadows, scrub; 0.1-0.25 lush wet forests), `decay_ratio` and `moisture_bias` (0.55-0.85 in old-growth/humid forests; 0.1-0.3 in arid, volcanic, or polar biomes).
 
 4. CINEMATIC LIGHTING & ATMOSPHERE:
-- Match sun elevation, azimuth, sky tint, dust/aerosol density, and volumetric fog/haze faithfully to the requested time of day and weather (crisp directional sunlight for clear/golden-hour scenes, starry/moonlit low exposure for night, heavier dust/fog for storms/sandstorms/volcanic ash, soft diffused sky only when overcast/storm is requested).
+- Match sun elevation (cross-lighting pitch 8..28 deg during clear/golden hours; 60..120 deg cross azimuth across sightlines via `lighting_relation`), azimuth, sky tint, dust/aerosol density, and volumetric fog/haze faithfully to the requested time of day and weather (crisp directional sunlight for clear/golden-hour scenes, starry/moonlit low exposure for night, heavier dust/fog for storms/sandstorms/volcanic ash, soft diffused sky only when overcast/storm is requested).
+- Set `cinematography_preset` from `"establishing"` (24mm f/8), `"ultra_wide"` (21mm f/11), `"natural"` (35mm f/5.6), or `"telephoto"` (85mm f/4.5).
 - When selecting `assets.hdri_id` from the shortlist, match the prompt's time of day and weather cleanly (prefer directional sunlit/golden/twilight skies unless overcast/storm/night is requested).
 - Return ONLY valid JSON matching the required schema."""
 
@@ -507,6 +513,11 @@ def generate_biome_spec(
             f"\nSynthesize the {len(refs)} attached reference images coherently ({desc}) "
             "while staying faithful to the text prompt."
         )
+    try:
+        hint_biome_id = match_biome_id(prompt)
+        user_prompt += "\n" + biome_prompt_constraints(hint_biome_id)
+    except (OSError, ValueError):
+        hint_biome_id = ""
     if use_biome_reference:
         try:
             ref_matches = match_biome_references(prompt, limit=2)
@@ -530,6 +541,8 @@ def generate_biome_spec(
         timeout_sec=timeout_sec,
     )
     spec = BiomeSpec.from_dict(parsed)
+    if not spec.biome_id and hint_biome_id in set(list_biome_ids()):
+        spec.biome_id = hint_biome_id
     spec.terrain.noise_version = 2
     spec.style_mode = clean_style if clean_style in {"PHOTOREAL", "STYLIZED"} else "PHOTOREAL"
     _sanitize_selected_asset_ids(spec, polyhaven_candidates)

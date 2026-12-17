@@ -7,15 +7,80 @@ without Unreal).
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 DEFAULT_SUN_ELEVATION_DEG = 20.0
 DEFAULT_SUN_ROTATION_DEG = -38.0
-DEFAULT_SUN_LUX = 8.5
-DEFAULT_SUN_COLOR = (1.0, 0.91, 0.78)
-DEFAULT_FOG_DENSITY = 0.015
+DEFAULT_SUN_LUX = 75000.0
+DEFAULT_SUN_TEMPERATURE_K = 5600.0
+DEFAULT_SUN_SOURCE_ANGLE_DEG = 0.55
+DEFAULT_SUN_COLOR = (1.0, 0.94, 0.86)
+DEFAULT_FOG_DENSITY = 0.012
 DEFAULT_FOG_FALLOFF = 0.25
-DEFAULT_EXPOSURE_BIAS = 0.35
+DEFAULT_EXPOSURE_BIAS = 0.0
+
+PBL_PRESETS: dict[str, dict[str, float]] = {
+    "bright_sunlight": {
+        "sun_lux": 100000.0,
+        "temperature_k": 5800.0,
+        "source_angle_deg": 0.53,
+        "fog_density": 0.008,
+        "fog_scattering": 0.42,
+    },
+    "golden_hour": {
+        "sun_lux": 28000.0,
+        "temperature_k": 3700.0,
+        "source_angle_deg": 0.85,
+        "fog_density": 0.014,
+        "fog_scattering": 0.58,
+    },
+    "overcast": {
+        "sun_lux": 15000.0,
+        "temperature_k": 6500.0,
+        "source_angle_deg": 2.2,
+        "fog_density": 0.018,
+        "fog_scattering": 0.35,
+    },
+    "heavy_overcast": {
+        "sun_lux": 4500.0,
+        "temperature_k": 7200.0,
+        "source_angle_deg": 3.5,
+        "fog_density": 0.025,
+        "fog_scattering": 0.30,
+    },
+    "twilight": {
+        "sun_lux": 1500.0,
+        "temperature_k": 7500.0,
+        "source_angle_deg": 1.4,
+        "fog_density": 0.020,
+        "fog_scattering": 0.45,
+    },
+}
+
+
+def ev100_from_lux(lux: float) -> float:
+    """Compute physical camera exposure EV100 = log2(Lux / pi), clamped cleanly to [4.5, 15.5]."""
+    raw = math.log2(max(float(lux), 1.0) / math.pi)
+    return round(max(4.5, min(15.5, raw)), 2)
+
+
+def select_pbl_preset(biome_spec: dict[str, Any] | None = None) -> str:
+    """Choose a cinematography_and_flyovers.md PBL lighting preset from atmosphere & mood hints."""
+    spec = biome_spec or {}
+    atmosphere = spec.get("atmosphere") or {}
+    text = f"{spec.get('biome_name', '')} {spec.get('mood_summary', '')}".lower()
+    elev = _float(atmosphere.get("sun_elevation_deg"), DEFAULT_SUN_ELEVATION_DEG)
+    fog = _float(atmosphere.get("fog_density"), 0.003)
+    if any(w in text for w in ("twilight", "dusk", "blue hour", "night", "moon")):
+        return "twilight"
+    if any(w in text for w in ("storm", "blizzard", "downpour", "heavy fog", "gloomy")):
+        return "heavy_overcast"
+    if any(w in text for w in ("overcast", "misty", "cloudy", "foggy")) or fog >= 0.015:
+        return "overcast"
+    if any(w in text for w in ("golden hour", "sunset", "sunrise", "dawn")) or elev <= 16.0:
+        return "golden_hour"
+    return "bright_sunlight"
 
 
 def _float(value: Any, default: float) -> float:
@@ -33,42 +98,59 @@ def _rgb(value: Any, default: tuple[float, float, float]) -> tuple[float, float,
         return default
 
 
-def lighting_plan(biome_spec: dict[str, Any] | None = None, *, biome_name: str = "") -> dict[str, Any]:
-    """Derive balanced raking sunlight, atmospheric fog, and exposure settings (pure Python)."""
+def lighting_plan(biome_spec: dict[str, Any] | None = None, *, biome_name: str = "", preset: str | None = None) -> dict[str, Any]:
+    """Derive PBL calibrated raking sunlight (Lux/Kelvin/EV100), volumetric fog, and exposure."""
     atmosphere = (biome_spec or {}).get("atmosphere") or {}
-    elev = max(12.0, min(38.0, _float(atmosphere.get("sun_elevation_deg"), DEFAULT_SUN_ELEVATION_DEG)))
+    chosen_preset = preset if preset in PBL_PRESETS else select_pbl_preset(biome_spec)
+    pbl = PBL_PRESETS[chosen_preset]
+
+    elev = max(8.0, min(38.0, _float(atmosphere.get("sun_elevation_deg"), DEFAULT_SUN_ELEVATION_DEG)))
     yaw = _float(atmosphere.get("sun_rotation_deg"), DEFAULT_SUN_ROTATION_DEG) % 360.0
-    if "sun_energy" in atmosphere:
-        raw_lux = _float(atmosphere.get("sun_energy"), DEFAULT_SUN_LUX)
+    if "sun_lux" in atmosphere:
+        raw_lux = _float(atmosphere.get("sun_lux"), pbl["sun_lux"])
+    elif "sun_energy" in atmosphere:
+        se = _float(atmosphere.get("sun_energy"), 1.0)
+        raw_lux = se if se >= 200.0 else pbl["sun_lux"] * max(0.35, min(1.5, se / 8.5))
     elif "sun_intensity" in atmosphere:
-        raw_lux = _float(atmosphere.get("sun_intensity"), 1.0) * DEFAULT_SUN_LUX
+        raw_lux = pbl["sun_lux"] * max(0.35, min(1.5, _float(atmosphere.get("sun_intensity"), 1.0)))
     else:
-        raw_lux = DEFAULT_SUN_LUX
-    lux = round(max(4.0, min(11.0, raw_lux)), 2)
+        raw_lux = pbl["sun_lux"]
+    lux = round(max(1200.0, min(110000.0, raw_lux)), 1)
+
+    ev_center = ev100_from_lux(lux)
+    ev_min = round(max(4.5, ev_center - 1.5), 2)
+    ev_max = round(min(15.5, max(ev_min + 0.5, ev_center + 1.5)), 2)
 
     fog_src = atmosphere.get("fog_density")
     if fog_src is None:
-        fog_density = DEFAULT_FOG_DENSITY
+        fog_density = pbl["fog_density"]
     else:
         fog_density = round(max(0.004, min(0.035, _float(fog_src, 0.003) * 5.0)), 4)
 
     fog_falloff = round(max(0.15, min(0.85, _float(atmosphere.get("fog_height_falloff"), DEFAULT_FOG_FALLOFF))), 3)
 
     if "exposure" in atmosphere:
-        raw_exp = _float(atmosphere.get("exposure"), DEFAULT_EXPOSURE_BIAS) + 0.55
+        raw_exp = _float(atmosphere.get("exposure"), DEFAULT_EXPOSURE_BIAS) * 0.5
     else:
         raw_exp = DEFAULT_EXPOSURE_BIAS
-    exposure_bias = round(max(-0.8, min(0.8, raw_exp)), 2)
+    exposure_bias = round(max(-1.0, min(1.0, raw_exp)), 2)
     return {
         "biome_name": str(biome_name or (biome_spec or {}).get("biome_name") or ""),
+        "pbl_preset": chosen_preset,
         "sun_pitch_deg": round(-elev, 2),
         "sun_yaw_deg": round(yaw, 2),
         "sun_intensity_lux": lux,
+        "sun_temperature_k": round(max(3500.0, min(7500.0, _float(atmosphere.get("sun_temperature_k"), pbl["temperature_k"]))), 1),
+        "sun_source_angle_deg": round(float(pbl["source_angle_deg"]), 2),
         "sun_color": _rgb(atmosphere.get("sun_color"), DEFAULT_SUN_COLOR),
+        "sky_light_real_time_capture": True,
+        "support_sky_atmosphere_affecting_height_fog": True,
+        "volumetric_fog": True,
+        "volumetric_fog_scattering_distribution": round(float(pbl["fog_scattering"]), 3),
         "fog_density": fog_density,
         "fog_height_falloff": fog_falloff,
-        "exposure_min_ev100": 0.0,
-        "exposure_max_ev100": 2.0,
+        "exposure_min_ev100": ev_min,
+        "exposure_max_ev100": ev_max,
         "exposure_bias": exposure_bias,
     }
 
@@ -132,18 +214,29 @@ def apply_scene_lighting(unreal: Any, plan: dict[str, Any], *, tag: str, folder:
             sun_comp.set_editor_property("light_color", unreal.LinearColor(r, g, b, 1.0))
         except Exception:
             pass
-    try:
-        sun_comp.set_editor_property("atmosphere_sun_light", True)
-    except Exception:
-        pass
+    for prop, val in (
+        ("atmosphere_sun_light", True),
+        ("use_temperature", True),
+        ("temperature", float(plan.get("sun_temperature_k", DEFAULT_SUN_TEMPERATURE_K))),
+        ("light_source_angle", float(plan.get("sun_source_angle_deg", DEFAULT_SUN_SOURCE_ANGLE_DEG))),
+    ):
+        try:
+            sun_comp.set_editor_property(prop, val)
+        except Exception:
+            pass
 
     sky = _find_or_spawn(unreal, unreal.SkyLight, tag=tag, folder=folder,
                          label=f"{label_prefix}_SkyLight", prefer_existing_any=True)
     sky_comp = sky.get_editor_property("light_component")
+    movable = getattr(getattr(unreal, "ComponentMobility", None), "MOVABLE", None)
     for prop, val in (
-        ("intensity", 2.4),
+        ("mobility", movable),
+        ("real_time_capture", bool(plan.get("sky_light_real_time_capture", True))),
+        ("intensity", 1.0),
         ("lower_hemisphere_color", unreal.LinearColor(0.06, 0.07, 0.05, 1.0)),
     ):
+        if val is None:
+            continue
         try:
             sky_comp.set_editor_property(prop, val)
         except Exception:
@@ -154,7 +247,9 @@ def apply_scene_lighting(unreal: Any, plan: dict[str, Any], *, tag: str, folder:
     fog_comp = fog.get_editor_property("component")
     for prop, val in (("fog_density", float(plan["fog_density"])),
                       ("fog_height_falloff", float(plan["fog_height_falloff"])),
-                      ("start_distance", 1200.0)):
+                      ("start_distance", 1200.0),
+                      ("enable_volumetric_fog", bool(plan.get("volumetric_fog", True))),
+                      ("volumetric_fog_scattering_distribution", float(plan.get("volumetric_fog_scattering_distribution", 0.45)))):
         try:
             fog_comp.set_editor_property(prop, val)
         except Exception:

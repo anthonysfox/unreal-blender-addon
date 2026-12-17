@@ -398,7 +398,10 @@ def match_ground(unreal: Any, mat_mod: Any, mi: Any, landscape_mi: Any, *,
 
 def _tree_species(path: str) -> str:
     low = str(path).lower().replace("_", "")
-    for sp in ("europeanbeech", "blackalder", "norwaymaple", "aspen", "hornbeam", "spruce", "pine", "birch", "englishoak"):
+    for sp in (
+        "europeanbeech", "blackalder", "norwaymaple", "aspen", "hornbeam",
+        "spruce", "pine", "fir", "cedar", "larch", "hazel", "birch", "englishoak",
+    ):
         if sp in low:
             return "english_oak" if sp == "englishoak" else sp
     parts = [p for p in str(path).split("/") if p]
@@ -421,12 +424,13 @@ def _set_foliage_collision(unreal: Any, kind: Any, solid: bool) -> None:
 
 
 def pick_trees(candidates: list[tuple[str, float, float, int]], *,
-               nanite_flags: dict[str, bool] | None = None, limit: int | None = None) -> list[str]:
+               nanite_flags: dict[str, bool] | None = None,
+               voxel_flags: dict[str, bool] | None = None,
+               limit: int | None = None) -> list[str]:
     """Choose tall valley trees.
 
-    Prefers full-canopy Nanite Megascans/Megaplants trees diversified across species so distant hills do not
-    fall back to sparse low-poly trunks. When called without ``nanite_flags`` on generic non-Megascans paths,
-    keeps the legacy cover-per-vertex ordering.
+    Prefers PVE / Nanite Voxel and full-canopy Nanite Megascans/Megaplants trees diversified across species
+    so distant hills do not suffer LOD pop-in or fall back to sparse low-poly trunks.
     """
     tall = [c for c in candidates if c[1] >= TREE_MIN_HEIGHT_CM]
     if not tall:
@@ -436,30 +440,50 @@ def pick_trees(candidates: list[tuple[str, float, float, int]], *,
         any(k in c[0].lower() for k in (
             "europeanbeech", "blackalder", "norwaymaple", "norway_maple",
             "european_aspen", "aspen", "hornbeam", "megaplants", "megascans",
+            "/bakedtrees/", "pve_",
         ))
         for c in tall
     )
-    if nanite_flags is None and not rich_paths:
+    if nanite_flags is None and voxel_flags is None and not rich_paths:
         return [c[0] for c in sorted(tall, key=lambda c: (c[3] / max(c[1] * c[2], 1.0), c[0]))[:max_kinds]]
     if nanite_flags is not None:
         nanite_tall = [c for c in tall if nanite_flags.get(c[0], False)]
         if len(nanite_tall) >= 3:
             tall = nanite_tall
+    if voxel_flags is not None:
+        voxel_tall = [c for c in tall if voxel_flags.get(c[0], False)]
+        if len(voxel_tall) >= 2:
+            tall = voxel_tall
 
     def _is_conifer_path(path: str) -> bool:
         return any(k in path.lower() for k in ("spruce", "pine", "fir", "conifer", "cedar"))
+
+    def _is_voxel_path(path: str) -> bool:
+        low_p = path.lower()
+        return bool((voxel_flags or {}).get(path, False)) or any(
+            k in low_p for k in ("/bakedtrees/", "megaplants", "megaplant_library", "pve_")
+        )
 
     def score(item: tuple[str, float, float, int]) -> tuple[Any, ...]:
         path, h, w, verts = item
         low = path.lower()
         is_nanite = bool((nanite_flags or {}).get(path, True))
+        is_voxel = _is_voxel_path(path)
         is_rich = verts >= 8000 or any(k in low for k in (
             "europeanbeech", "blackalder", "norwaymaple", "norway_maple",
-            "norway_spruce", "european_aspen", "megaplants",
+            "norway_spruce", "european_aspen", "megaplants", "/bakedtrees/",
         ))
         sweet_budget = 0 if verts <= 600000 else 1  # Nanite streams clusters, but moderate counts keep VRAM lean
         crown_ratio = w / max(h, 1.0)
-        return (0 if is_nanite else 1, 0 if is_rich else 1, sweet_budget, -round(crown_ratio * 100.0 + h / 120.0, 2), verts, path)
+        return (
+            0 if is_nanite else 1,
+            0 if is_voxel else 1,
+            0 if is_rich else 1,
+            sweet_budget,
+            -round(crown_ratio * 100.0 + h / 120.0, 2),
+            verts,
+            path,
+        )
 
     buckets: dict[str, list[tuple[str, float, float, int]]] = {}
     for item in sorted(tall, key=score):
@@ -518,17 +542,36 @@ def plant_trees(unreal: Any, slug: str, spots: list[tuple[float, ...]], tree_pat
     eal = unreal.EditorAssetLibrary
     candidates = []
     nanite_flags: dict[str, bool] = {}
+    voxel_flags: dict[str, bool] = {}
+    vox_enum = getattr(getattr(unreal, "NaniteShapePreservation", None), "VOXELIZE", None)
     stats = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
     for path in tree_paths:
         mesh = eal.load_asset(path)
         if isinstance(mesh, unreal.StaticMesh):
             size = mesh.get_bounds().box_extent
             candidates.append((path, size.z * 2.0, size.x + size.y, stats.get_number_verts(mesh, 0)))
+            is_nanite = False
+            is_vox = "/bakedtrees/" in path.lower()
             try:
-                nanite_flags[path] = bool(stats.get_nanite_settings(mesh).get_editor_property("enabled"))
+                ns = stats.get_nanite_settings(mesh)
+                is_nanite = bool(ns.get_editor_property("enabled"))
+                if not is_vox and is_nanite:
+                    if vox_enum is not None:
+                        try:
+                            is_vox = ns.get_editor_property("shape_preservation") == vox_enum
+                        except Exception:
+                            pass
+                    if not is_vox:
+                        try:
+                            asm = ns.get_editor_property("nanite_assembly_data")
+                            is_vox = asm is not None and len(asm.get_editor_property("parts")) > 0
+                        except Exception:
+                            pass
             except Exception:
-                nanite_flags[path] = False
-    kinds = pick_trees(candidates, nanite_flags=nanite_flags)
+                is_nanite = False
+            nanite_flags[path] = is_nanite
+            voxel_flags[path] = is_vox
+    kinds = pick_trees(candidates, nanite_flags=nanite_flags, voxel_flags=voxel_flags)
     if not kinds or not spots:
         return 0
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()

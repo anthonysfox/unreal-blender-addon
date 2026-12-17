@@ -44,7 +44,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--prompt", help="Natural-language biome prompt (calls the LLM).")
     source.add_argument("--spec", help="Path to a BiomeSpec JSON (e.g. biome_spec.json from an earlier pack); no LLM call.")
-    source.add_argument("--preset", help="Built-in preset id (BASALT_CANYON, ALPINE_LAKE, DESERT_RUINS, VOLCANIC_CALDERA).")
+    source.add_argument("--preset", help="Built-in preset id (see schema.BUILTIN_PRESETS, e.g. BASALT_CANYON, ALPINE_LAKE, AUTUMN_RIVER_VALLEY).")
     parser.add_argument("--out", required=True, help="Output folder for heightmap.png, mask_*.png and layout.json.")
     parser.add_argument("--res", type=int, default=1009, choices=(505, 1009, 2017), help="UE5 Landscape resolution.")
     parser.add_argument("--style", choices=("PHOTOREAL", "STYLIZED"), default=None, help="Override the spec's style mode.")

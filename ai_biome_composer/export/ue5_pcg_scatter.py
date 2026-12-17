@@ -27,12 +27,15 @@ Everything above the "Unreal side" banner is plain Python (unit-tested without U
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import math
 import random
+import sys
+from pathlib import Path
 from typing import Any
 
-SCATTER_BUILD_VERSION = "19"
+SCATTER_BUILD_VERSION = "20"
 SOLID_SLOTS = {"TreeMeshes", "CliffMeshes", "BoulderMeshes", "DeadwoodMeshes"}
 VALLEY_DETAIL_SLOTS = (
     "ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes", "LitterMeshes", "DebrisMeshes",
@@ -130,6 +133,101 @@ SLOT_RULES.update({
 TREE_PROXY_MESH = "/Engine/BasicShapes/Cone"
 TREE_PROXY_SCALE = ((3.0, 3.0, 8.0), (4.0, 4.0, 12.0))
 
+_SLOT_TO_BUCKET = {
+    "TreeMeshes": "canopy_trees",
+    "ShrubMeshes": "shrubs",
+    "ScrubMeshes": "shrubs",
+    "BoulderMeshes": "boulders_and_outcrops",
+    "CliffMeshes": "boulders_and_outcrops",
+    "GrassMeshes": "ground_cover",
+    "FernMeshes": "ground_cover",
+    "PlantMeshes": "ground_cover",
+    "ReedMeshes": "ground_cover",
+    "DebrisMeshes": "ground_debris",
+    "DeadwoodMeshes": "ground_debris",
+    "LitterMeshes": "ground_debris",
+    "LeafMeshes": "ground_debris",
+    "PebbleMeshes": "ground_debris",
+}
+
+
+def _load_biome_rules() -> Any | None:
+    name = "aibiome_core_biome_rules"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parents[1] / "core" / "biome_rules.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def biome_slot_rules(biome_id: str | None, base_rules: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
+    """Derive per-slot PCG scatter rules from docs/research/biome_rules_matrix.json for `biome_id`."""
+    out = {slot: dict(rule) for slot, rule in (base_rules or SLOT_RULES).items()}
+    if not biome_id:
+        return out
+    br = _load_biome_rules()
+    if br is None:
+        return out
+    layer_map = br.biome_layer_map(biome_id)
+    for slot, rule in out.items():
+        rule.setdefault("bounds_multiplier", 1.0)
+        rule.setdefault("align_to_normal", 0.1 if rule.get("upright") else 0.7)
+        rule.setdefault("canopy_suppress", slot == "GrassMeshes")
+        bucket = _SLOT_TO_BUCKET.get(slot)
+        mat_layer = layer_map.get(bucket) if bucket else None
+        if not mat_layer:
+            continue
+        dens_100 = float(mat_layer.get("density_per_100m2") or 0.0)
+        raw_per_m2 = br.density_per_100m2_to_per_m2(dens_100)
+        if slot == "TreeMeshes":
+            rule["density"] = round(max(0.002, min(0.08, raw_per_m2 * 3.5)), 6) if raw_per_m2 > 0 else 0.0
+        elif slot in ("ShrubMeshes", "ScrubMeshes"):
+            rule["density"] = round(max(0.004, min(0.18, raw_per_m2 * 1.4)), 6) if raw_per_m2 > 0 else 0.0
+        elif slot == "BoulderMeshes":
+            rule["density"] = round(max(0.005, min(0.12, raw_per_m2 * 2.5)), 6)
+        elif slot == "CliffMeshes":
+            rule["density"] = round(max(0.004, min(0.04, raw_per_m2)), 6)
+        elif slot == "GrassMeshes":
+            # Keep grass visually rich while bounded for 12 GB GPUs (~1.5..8.5 pts/m2)
+            rule["density"] = round(max(0.15, min(8.5, raw_per_m2 * 18.0)), 6)
+        elif slot in ("FernMeshes", "PlantMeshes"):
+            rule["density"] = round(max(0.08, min(2.2, raw_per_m2 * 3.0)), 6)
+        elif slot in ("DebrisMeshes", "LitterMeshes", "PebbleMeshes"):
+            rule["density"] = round(max(0.04, min(1.8, raw_per_m2 * 1.6)), 6)
+
+        slope_rng = mat_layer.get("slope_range_deg")
+        if isinstance(slope_rng, (list, tuple)) and len(slope_rng) >= 2 and slot != "CliffMeshes":
+            rule["normal_z"] = br.slope_deg_to_normal_z_range(slope_rng)
+
+        if "water_clearance_cm" in mat_layer and slot not in ("ReedMeshes", "BoulderMeshes", "PebbleMeshes"):
+            wc = max(0.0, float(mat_layer["water_clearance_cm"]))
+            if wc > 0.0:
+                rule["water_margin_cm"] = wc
+
+        bm = float(mat_layer.get("bounds_multiplier") or 1.0)
+        rule["bounds_multiplier"] = max(0.25, min(2.5, bm))
+        align = max(0.0, min(1.0, float(mat_layer.get("align_to_normal") or (0.1 if rule.get("upright") else 0.7))))
+        rule["align_to_normal"] = align
+        rule["upright"] = align <= 0.25
+        if align <= 0.25 and slot in ("TreeMeshes", "ShrubMeshes", "ScrubMeshes"):
+            rule["tilt_deg"] = max(float(rule.get("tilt_deg") or 0.0), round(align * 16.0, 2))
+        cluster_note = str(mat_layer.get("clustering") or "").lower()
+        rule["canopy_suppress"] = slot == "GrassMeshes"
+        if slot == "TreeMeshes" and "sapling" in cluster_note:
+            rule["sapling_halo_cm"] = (300.0, 1200.0)
+        if slot in ("BoulderMeshes", "PebbleMeshes"):
+            rule["talus_boost"] = "talus" in cluster_note or "cliff" in cluster_note
+        if slot in ("ReedMeshes", "FernMeshes"):
+            rule["flow_boost"] = "drain" in cluster_note or "stream" in cluster_note or "canopy" in cluster_note
+    return out
+
 
 def graph_name(slug: str) -> str:
     return f"PCG_{slug}_Scatter"
@@ -202,18 +300,22 @@ def ragged_border(x0: float, y0: float, x1: float, y1: float, seed: int = 5) -> 
 def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: float | None,
                  path_mask: str | None, projection: dict[str, tuple[float, float]] | None,
                  z_range_cm: tuple[float, float], density_scale: float = 1.0,
-                 area: tuple[float, float, float, float] | None = None) -> dict[str, Any]:
+                 area: tuple[float, float, float, float] | None = None,
+                 biome_id: str | None = None,
+                 flow_mask: str | None = None,
+                 talus_mask: str | None = None) -> dict[str, Any]:
     """Everything the graph builder needs, as plain data (also hashed into the signature).
 
     ``slots`` maps slot name -> {"entries": [(mesh, weight)], "proxy": bool}. Empty slots are dropped.
     """
+    active_rules = biome_slot_rules(biome_id) if biome_id else SLOT_RULES
     branches = []
     for slot in SLOT_ORDER:
         info = slots.get(slot) or {}
         entries = [(str(m), int(w)) for m, w in info.get("entries", []) if m]
         if not entries:
             continue
-        rule = dict(SLOT_RULES[slot])
+        rule = dict(active_rules[slot])
         share = max(0.0, float(info.get("density", 1.0)))
         rule["density"] = round(rule["density"] * share * max(0.0, float(density_scale)), 6)
         proxy = bool(info.get("proxy"))
@@ -233,12 +335,15 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
     plan = {
         "version": SCATTER_BUILD_VERSION,
         "slug": slug,
+        "biome_id": biome_id,
         "tag": f"{ACTOR_TAG_PREFIX}{slug}",
         "graph": f"{graph_folder(slug)}/{graph_name(slug)}",
         "water_z_cm": None if water_z_cm is None else round(float(water_z_cm), 3),
         "path_mask": path_mask,
+        "flow_mask": flow_mask,
+        "talus_mask": talus_mask,
         "border": ragged_border(*area) if area else [],
-        "mask_transform": mask_texture_transform(projection) if (projection and path_mask) else None,
+        "mask_transform": mask_texture_transform(projection) if (projection and (path_mask or flow_mask or talus_mask)) else None,
         "z_range_cm": (round(float(z_range_cm[0]), 3), round(float(z_range_cm[1]), 3)),
         "density_scale": float(density_scale),
         "branches": branches,
@@ -526,6 +631,18 @@ def _wire_branch_pipeline(
     )
     g.edge(slope, xform, "In")
     spawner_src = xform
+    bm = float(br.get("bounds_multiplier") or 1.0)
+    bm_cls = getattr(unreal, "PCGBoundsModifierSettings", None)
+    if abs(bm - 1.0) > 0.02 and bm_cls is not None and br.get("self_prune", True):
+        try:
+            bmod, bms = g.node("PCGBoundsModifierSettings", 6.5, row)
+            bms.set_editor_property("bounds_min", unreal.Vector(bm, bm, 1.0))
+            bms.set_editor_property("bounds_max", unreal.Vector(bm, bm, 1.0))
+            bms.set_editor_property("mode", _enum(unreal, "PCGBoundsModifierMode", "SCALE"))
+            g.edge(spawner_src, bmod, "In")
+            spawner_src = bmod
+        except Exception:
+            pass
     if br.get("self_prune", True):
         prune, ps = g.node("PCGSelfPruningSettings", 7, row)
         prune_type = _enum(unreal, "PCGSelfPruningType", "LARGE_TO_SMALL")
@@ -537,9 +654,10 @@ def _wire_branch_pipeline(
         except Exception:
             ps.set_editor_property("pruning_type", prune_type)
             ps.set_editor_property("randomized_pruning", True)
-        g.edge(xform, prune, "In")
+        g.edge(spawner_src, prune, "In")
         spawner_src = prune
     _spawner(unreal, g, br, br["entries"], materials, spawner_src, row)
+    return spawner_src
 
 
 def _make_z_box(unreal: Any, g: _PCG, z_lo: float, z_hi: float, row: float, seed: int = 0) -> Any:
@@ -591,7 +709,7 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         _log(f"PCG: could not restrict Get Landscape Data to {plan['tag']} ({exc}); using every landscape.")
 
     path_tex = None
-    if plan["mask_transform"]:
+    if plan["mask_transform"] and plan.get("path_mask"):
         tex = unreal.EditorAssetLibrary.load_asset(plan["path_mask"])
         mt = plan["mask_transform"]
         path_tex, ts = g.node("PCGTextureSamplerSettings", 0, 2)
@@ -627,6 +745,7 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         bs.set_editor_property("cull_points_outside_volume", False)
 
     spawned = 0
+    canopy_node = None
     for row, br in enumerate(plan["branches"]):
         r = row * 2
         materials = {**plan["materials"], **br.get("looks", {})}
@@ -636,9 +755,25 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
                     _seated_branch(unreal, g, br, mesh, places, materials.get(mesh), path_tex, r + k * 0.5)
             spawned += 1
             continue
-        extra = tuple(n for n, use in ((path_tex, br["avoid_path"]), (border, br["slot"] in THINNED_SLOTS))
-                      if n is not None and use)
-        _wire_branch_pipeline(unreal, g, landscape, None, water_box, extra, br, materials, r, unbounded=True)
+        extra_list = [n for n, use in ((path_tex, br["avoid_path"]), (border, br["slot"] in THINNED_SLOTS))
+                      if n is not None and use]
+        if canopy_node is not None and br.get("canopy_suppress"):
+            extra_list.append(canopy_node)
+        pts_out = _wire_branch_pipeline(unreal, g, landscape, None, water_box, tuple(extra_list), br, materials, r, unbounded=True)
+        if br["slot"] == "TreeMeshes" and pts_out is not None and canopy_node is None:
+            bm_cls = getattr(unreal, "PCGBoundsModifierSettings", None)
+            if bm_cls is not None:
+                try:
+                    cmod, cms = g.node("PCGBoundsModifierSettings", 7.5, r + 0.5)
+                    cms.set_editor_property("bounds_min", unreal.Vector(1.8, 1.8, 1.0))
+                    cms.set_editor_property("bounds_max", unreal.Vector(1.8, 1.8, 1.0))
+                    cms.set_editor_property("mode", _enum(unreal, "PCGBoundsModifierMode", "SCALE"))
+                    g.edge(pts_out, cmod, "In")
+                    canopy_node = cmod
+                except Exception:
+                    canopy_node = pts_out
+            else:
+                canopy_node = pts_out
         spawned += 1
     return spawned
 

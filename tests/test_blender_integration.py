@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import traceback
+import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -20,7 +21,10 @@ if str(ROOT) not in sys.path:
 _TMP_CACHE = tempfile.TemporaryDirectory(prefix="ai_biome_integ_")
 os.environ["AI_BIOME_CACHE_DIR"] = _TMP_CACHE.name
 
-import bpy  # noqa: E402
+try:
+    import bpy  # noqa: E402
+except ImportError as exc:  # pragma: no cover - integration suite runs inside Blender
+    raise unittest.SkipTest("Headless Blender integration tests require Blender 'bpy'.") from exc
 
 import ai_biome_composer  # noqa: E402
 from ai_biome_composer.blender.assembler import (  # noqa: E402

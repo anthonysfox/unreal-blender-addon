@@ -47,9 +47,9 @@ Every generated biome is 100% native, editable Blender data organized inside an 
   - Generates 100% watertight 360° procedural rock boulders, spires, and cliff ledges across 5 geological profiles (`SEDIMENTARY_LAYERED`, `VOLCANIC_BASALT`, `GRANITE_ROUNDED`, `SHARP_SLATE`, `LIMESTONE_KARST`) with real PBR maps (Poly Haven + ambientCG) and up to 3 mood/style reference images (or fetched Wikimedia Commons references).
 - **Spatial Composition & Micro-Environment `surface_story`**:
   - Supports live `PATH` / `RIVER` / `RIDGE` splines, `HERO_CLEARING` zones with `SINGLE_HERO` landmark placement, pure-Python hydraulic & thermal terrain erosion, sapling/mature/veteran tree age classes, shared directional wind lean, patchy dry groundcover breaks, decay pockets, and directional shaded moss.
-- **Unreal Engine 5 Bridge & NAS Asset Pipeline**:
-  - Exports true 16-bit grayscale `heightmap.png`, 8-bit linear `mask_*.png` maps (`path`, `shoreline`, `clearing`, `slope`, `moisture`), exact UE5 landscape scale/location transforms in `layout.json`, `biome_spec.json`, and self-contained UE5 Python importers (`import_to_unreal.py` + `ue5_landscape_material.py`) via the N-Panel or headless `ue5_bridge_worker.py`.
-  - Includes a read-only Fab/Megascans NAS indexer (`core/index_nas_assets.py`) and UE5 catalog/PCG scatter wirer (`export/ue5_catalog_wirer.py`).
+- **Unreal Engine 5 Bridge & Fab Asset Pipeline**:
+  - Exports true 16-bit grayscale `heightmap.png`, 8-bit linear `mask_*.png` maps (`path`, `shoreline`, `clearing`, `slope`, `moisture`, `flow`, `talus`, `wear`, `curvature`), exact UE5 landscape scale/location transforms in `layout.json`, `biome_spec.json`, and self-contained UE5 Python importers (`import_to_unreal.py` + `ue5_landscape_material.py`) via the N-Panel or headless `ue5_bridge_worker.py`.
+  - Runs 100% inside UE5 via the Unreal Asset Registry + Fab MCP (`export/ue5_fab_wirer.py` & `export/ue5_biome_assets.py`) with zero external NAS dependencies.
 
 ---
 
@@ -110,17 +110,8 @@ Every generated biome is 100% native, editable Blender data organized inside an 
    - Ensure the **Python Editor Script Plugin** is enabled in your UE5 project.
    - Run **Tools → Execute Python Script...** and select `<pack>/import_to_unreal.py` (or run `py "C:/path/to/pack/import_to_unreal.py"` in the UE5 Output Log `Cmd` box).
    - This creates the exact-scale Landscape (`MI_AIBiome_Landscape_Active` wired to your exported masks), water plane, CineCamera, and spline/clearing `TargetPoint` markers.
-3. **Optional — Auto-Wire a NAS Fab/Megascans Library & PCG Scatter:**
-   - Scan your read-only NAS library once to generate `catalog/asset_catalog.json`:
-     ```powershell
-     python ai_biome_composer/core/index_nas_assets.py --root Z:\Megascans
-     ```
-   - In the UE5 Output Log (`Cmd`), preview with `--dry-run` or wire surfaces & PCG scatter directly:
-     ```text
-     py "C:/path/to/blender-addon/ai_biome_composer/export/ue5_catalog_wirer.py" --biome woodland --dry-run
-     py "C:/path/to/blender-addon/ai_biome_composer/export/ue5_catalog_wirer.py" --biome woodland
-     ```
-   - Drop baked tree Static Meshes into `/Game/BiomeLibrary/<domain>/<biome>/Trees/` and re-run `ue5_catalog_wirer.py` to swap them in for placeholder cones.
+3. **Auto-Discover Project & Free Fab Assets (`Find Missing Assets`):**
+   - The Studio tab scans Unreal's Content Browser (`/Game/Fab/`, `/Game/Megaplant_Library/`, `/Game/AIBiome/`) against the 10-biome ecological matrix (`core/biome_rules_matrix.json`), builds an 8-group Bill of Materials, and queries **free** Quixel Megascans (Priority 1) or free high-rated UE packs (Priority 2) directly through UE 5.9 Fab MCP before wiring materials and PCG scatter (`export/ue5_fab_wirer.py`).
 
 4. **AI Biome Composer Studio (dockable Unreal Editor tab):**
    - Open it once from the Output Log (`Cmd`). This builds `/Game/AIBiome/UI/EUW_AIBiomeComposer` and adds **Tools → AI Biome Composer Studio**:

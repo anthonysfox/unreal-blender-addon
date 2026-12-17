@@ -497,7 +497,7 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
             projection = mat_mod.mask_projection_params(actual_xyz, spec["scale_cm"], spec["resolution"])
             updates = mat_mod.active_instance_updates(plan["biome_spec"], plan["layout_water"], projection,
                                                       {k: v.get_path_name() for k, v in mask_textures.items()})
-            textures = {mat_mod.MASK_PARAMS[k]: v for k, v in mask_textures.items()}
+            textures = {mat_mod.MASK_PARAMS[k]: v for k, v in mask_textures.items() if k in mat_mod.MASK_PARAMS}
             # Layer textures (BaseColor/Normal/ORM/Height) and <Layer>_HeightFromORM switches belong to the
             # user / ue5_catalog_wirer: a re-import writes only bounds, masks, tints and wetness.
             report["material"].update(mat_mod.apply_instance_updates(unreal, instance, updates, textures))

@@ -61,7 +61,20 @@ PROFILE_WARMUP = 6
 
 TABS = (("generate", "Generate"), ("fab", "Fab Assets"), ("lookdev", "Scatter & Lookdev"),
         ("sky", "Sky & Camera"))
-PRESETS = ("ALPINE_LAKE", "BASALT_CANYON", "DESERT_RUINS", "VOLCANIC_CALDERA")
+PRESETS = (
+    "BASALT_CANYON",
+    "ALPINE_LAKE",
+    "DESERT_RUINS",
+    "VOLCANIC_CALDERA",
+    "AUTUMN_RIVER_VALLEY",
+    "BLACK_SAND_COAST",
+    "WINTER_TAIGA_RIDGE",
+    "PNW_OLD_GROWTH",
+    "RED_ROCK_CANYON",
+    "GOLDEN_SAVANNA",
+    "MEDITERRANEAN_COAST",
+    "TROPICAL_JUNGLE_GORGE",
+)
 RESOLUTIONS = ("505", "1009", "2017")
 TIERS = ("FAST", "BALANCED", "CINEMATIC")
 NEW_LEVEL, THIS_LEVEL = "A new level", "This level (replaces its biome)"
@@ -1488,7 +1501,7 @@ class StudioUI:
         if self.scan is None:
             self.say("Scan the level first. Scattering needs an AI Biome landscape.")
             return
-        self.say("Preparing plant materials. The first time takes a few minutes while Unreal compiles them.")
+        self.say("Baking procedural voxel trees & preparing plant materials. The first time takes a few minutes while Unreal compiles them.")
         self._after_preparing(lambda: self._start_scatter("Scattering every matching project asset.",
                                                           self.session.auto_discover_and_scatter))
 

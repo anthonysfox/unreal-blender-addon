@@ -2,9 +2,9 @@
 
 Wires textures and Static Meshes that already live inside the Unreal project (e.g. installed
 directly via Unreal Engine 5.9 Fab MCP under ``/Game/Fab/...``, ``/Game/Megaplant_Library/...``,
-or ``/Game/BiomeLibrary/...``) onto ``MI_AIBiome_Landscape_Active``, configures optimized
-``v8`` PCG scatter (disabling Nanite on alpha-masked grass/fern cards), and applies scene
-lighting/exposure via ``ue5_lighting.py``.
+or ``/Game/BiomeLibrary/...``) onto ``MI_<slug>_Landscape``, configures optimized
+PCG scatter (disabling Nanite on alpha-masked grass/fern cards), seats rocks, and applies
+scene lighting/exposure via ``ue5_lighting.py``.
 
 Everything above the "Unreal side" banner is plain Python (unit-tested without Unreal).
 """
@@ -15,6 +15,10 @@ import importlib.util
 import re
 from pathlib import Path
 from typing import Any
+
+class WirerError(RuntimeError):
+    """A problem with the target level, landscape, or scatter assets."""
+
 
 LAYERS = ("Ground", "Cliff", "Path", "Shoreline")
 LOD_OR_HELPER_RE = re.compile(
@@ -105,9 +109,190 @@ def build_fab_wire_plan(
     }
 
 
+def rock_piles_to_boulders(slots: dict[str, dict[str, Any]], size_cm: Any) -> dict[str, dict[str, Any]]:
+    """Move metre-wide rocks out of the loose-stone slot: they need seating like any boulder."""
+    debris = slots.get("DebrisMeshes")
+    if not debris or debris.get("proxy"):
+        return slots
+    big = [e for e in debris["entries"] if re.search(r"rock|boulder|stone", e[0].rsplit("/", 1)[-1], re.I)
+           and size_cm(e[0])[0] > 150.0 and size_cm(e[0])[1] > 15.0]
+    if not big:
+        return slots
+    boulders = slots.get("BoulderMeshes") or {"entries": [], "proxy": False}
+    have = [] if boulders.get("proxy") else list(boulders["entries"])
+    weight = max(1, round(sum(w for _, w in have) / len(have))) if have else big[0][1]
+    out = {**slots, "BoulderMeshes": {**boulders, "proxy": False, "entries":
+                                      have + [(m, weight) for m, _ in big if m not in {h[0] for h in have}]}}
+    rest = [e for e in debris["entries"] if e not in big]
+    if rest:
+        out["DebrisMeshes"] = {**debris, "entries": rest}
+    else:
+        out.pop("DebrisMeshes")
+    return out
+
+
 # ----------------------------------------------------------------------------
 # Unreal side
 # ----------------------------------------------------------------------------
+
+
+def find_landscape(unreal: Any, slug: str | None) -> tuple[Any, str]:
+    actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    found: dict[str, Any] = {}
+    for actor in actor_sub.get_all_level_actors():
+        if not isinstance(actor, unreal.Landscape):
+            continue
+        for tag in actor.tags:
+            tag = str(tag)
+            if tag.startswith("AIBiome:"):
+                found[tag.split(":", 1)[1]] = actor
+    if slug:
+        if slug not in found:
+            raise WirerError(f"No landscape tagged AIBiome:{slug} in this level (found: {sorted(found) or 'none'}).")
+        return found[slug], slug
+    if len(found) != 1:
+        raise WirerError("Run import_to_unreal.py first." if not found else
+                         f"Several AI Biome landscapes in this level: {sorted(found)}; pass --landscape SLUG.")
+    slug = next(iter(found))
+    return found[slug], slug
+
+
+def _water_z(unreal: Any, scatter: Any, tag: str) -> float | None:
+    for actor in scatter.find_tagged(unreal, tag, unreal.StaticMeshActor):
+        if actor.get_actor_label().endswith("_Water"):
+            return float(actor.get_actor_location().z)
+    return None
+
+
+def _landscape_world_bounds(unreal: Any, landscape: Any) -> tuple[Any, Any]:
+    """Return (origin, half_extent) covering loaded World Partition LandscapeStreamingProxy actors."""
+    origin, half = landscape.get_actor_bounds(False)
+    if half.x > 1.0 and half.y > 1.0:
+        return origin, half
+
+    actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    proxies = [a for a in actor_sub.get_all_level_actors() if isinstance(a, unreal.LandscapeStreamingProxy)]
+    matched = [
+        p for p in proxies
+        if callable(getattr(p, "get_landscape_actor", None)) and p.get_landscape_actor() == landscape
+    ]
+    candidates = matched or proxies
+    aabbs: list[tuple[Any, Any]] = []
+    for p in candidates:
+        po, pe = p.get_actor_bounds(False)
+        if pe.x > 1.0 and pe.y > 1.0:
+            aabbs.append((po, pe))
+    if not aabbs:
+        return origin, half
+
+    min_x = min(po.x - pe.x for po, pe in aabbs)
+    min_y = min(po.y - pe.y for po, pe in aabbs)
+    min_z = min(po.z - pe.z for po, pe in aabbs)
+    max_x = max(po.x + pe.x for po, pe in aabbs)
+    max_y = max(po.y + pe.y for po, pe in aabbs)
+    max_z = max(po.z + pe.z for po, pe in aabbs)
+    return (
+        unreal.Vector((min_x + max_x) * 0.5, (min_y + max_y) * 0.5, (min_z + max_z) * 0.5),
+        unreal.Vector((max_x - min_x) * 0.5, (max_y - min_y) * 0.5, (max_z - min_z) * 0.5),
+    )
+
+
+def _has_land_around(unreal: Any, slug: str) -> bool:
+    label = f"AI_Biome_{slug}_Surroundings"
+    return any(a.get_actor_label() == label for a in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors())
+
+
+def _mesh_size(unreal: Any, path: str) -> tuple[float, float]:
+    mesh = unreal.EditorAssetLibrary.load_asset(path)
+    if not isinstance(mesh, unreal.StaticMesh):
+        return 0.0, 0.0
+    box = mesh.get_bounding_box()
+    return max(box.max.x - box.min.x, box.max.y - box.min.y), box.max.z - box.min.z
+
+
+def _seat_rocks(unreal: Any, scatter: Any, mat_mod: Any, landscape: Any, slug: str, plan: dict[str, Any]) -> None:
+    """Fit the plan's boulders and cliffs to the terrain and blend their bases into it."""
+    placement = _load_sibling("ue5_rock_placement.py", "aibiome_rock_placement")
+    if not any(b["slot"] in placement.RULES for b in plan["branches"]):
+        return
+    heights = placement.read_heights(unreal, landscape)
+    seated, shapes = placement.bake(unreal, heights, plan["branches"], plan["water_z_cm"])
+    rock_mat = _load_sibling("ue5_rock_material.py", "aibiome_rock_material")
+    saved = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir()))
+    ground = mat_mod.landscape_instance(unreal, landscape)
+    planted = any(b["slot"] in ("GrassMeshes", "FernMeshes") for b in plan["branches"])
+    plan["seated"] = seated
+    tall = {m: s["tall"] for m, s in shapes.items()}
+    for branch in plan["branches"]:
+        for path, _ in branch["entries"] if branch["slot"] in ("DebrisMeshes", "LitterMeshes") else ():
+            tall[path] = _mesh_size(unreal, path)[1]
+    plan["materials"] = rock_mat.ground_rocks(unreal, mat_mod, slug, heights, tall, ground, saved / "AIBiome" / "work",
+                                              dust=0.08 if planted else 0.3, match=0.2 if planted else 0.6)
+    small = [b for b in plan["branches"] if b["slot"] == "PebbleMeshes"]
+    if small:
+        sizes = {path: 0.2 * _mesh_size(unreal, path)[1] for path, _ in small[0]["entries"]}
+        looks = rock_mat.ground_rocks(unreal, mat_mod, slug, heights, sizes, ground, saved / "AIBiome" / "work",
+                                      dust=0.0, match=0.3 if planted else 0.6, suffix="_Pebble")
+        for branch in small:
+            branch["looks"] = looks
+    plan["signature"] = scatter.plan_signature(plan)
+
+
+def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str, list[list[str]]],
+                 tree_meshes: list[str], slug_hint: str | None, density_scale: float,
+                 fern_meshes: list[str] | None = None,
+                 slots_override: dict[str, dict[str, Any]] | None = None, tree_proxy: bool = True,
+                 slot_options: dict[str, dict[str, Any]] | None = None,
+                 biome_id: str | None = None) -> dict[str, Any]:
+    """Build and generate the PCG scatter. ``slots_override`` replaces the mesh arguments."""
+    landscape, slug = find_landscape(unreal, slug_hint)
+    tag = f"AIBiome:{slug}"
+    origin, half = _landscape_world_bounds(unreal, landscape)
+    loc, scale = landscape.get_actor_location(), landscape.get_actor_scale3d()
+    min_xy = (loc.x, loc.y)
+    max_xy = (origin.x + half.x, origin.y + half.y)
+    projection = scatter.projection_from_bounds(min_xy, max_xy, (scale.x, scale.y))
+    eal = unreal.EditorAssetLibrary
+    mask_path = f"{mat_mod.CONTENT_ROOT}/{slug}/{mat_mod.mask_asset_name(slug, 'path')}"
+    if not eal.does_asset_exist(mask_path):
+        mask_path = None
+    flow_mask = f"{mat_mod.CONTENT_ROOT}/{slug}/{mat_mod.mask_asset_name(slug, 'flow')}"
+    if not eal.does_asset_exist(flow_mask):
+        flow_mask = None
+    talus_mask = f"{mat_mod.CONTENT_ROOT}/{slug}/{mat_mod.mask_asset_name(slug, 'talus')}"
+    if not eal.does_asset_exist(talus_mask):
+        talus_mask = None
+    slots: dict[str, Any] = {s: {"entries": scatter.weighted_entries(g)} for s, g in slot_groups.items()}
+    proxy = not tree_meshes and tree_proxy
+    slots["TreeMeshes"] = {"entries": [] if not tree_meshes and not tree_proxy else scatter.weighted_entries([[m] for m in tree_meshes] if tree_meshes
+                                                               else [[scatter.TREE_PROXY_MESH]]), "proxy": proxy}
+    if fern_meshes:
+        slots["FernMeshes"] = {"entries": scatter.weighted_entries([[m] for m in fern_meshes])}
+    if slots_override is not None:
+        slots = dict(slots_override)
+        proxy = bool(slots.get("TreeMeshes", {}).get("proxy"))
+    for slot, options in (slot_options or {}).items():
+        if slots.get(slot):
+            slots[slot] = {**slots[slot], **options}
+    slots = rock_piles_to_boulders(slots, lambda path: _mesh_size(unreal, path))
+    plan_kwargs: dict[str, Any] = {}
+    if biome_id:
+        plan_kwargs["biome_id"] = biome_id
+    if flow_mask:
+        plan_kwargs["flow_mask"] = flow_mask
+    if talus_mask:
+        plan_kwargs["talus_mask"] = talus_mask
+    plan = scatter.scatter_plan(slug, slots, water_z_cm=_water_z(unreal, scatter, tag), path_mask=mask_path,
+                                projection=projection, z_range_cm=(origin.z - half.z, origin.z + half.z),
+                                density_scale=density_scale, area=(*min_xy, *max_xy) if _has_land_around(unreal, slug) else None,
+                                **plan_kwargs)
+    _seat_rocks(unreal, scatter, mat_mod, landscape, slug, plan)
+    graph, rebuilt = scatter.ensure_scatter_graph(unreal, plan)
+    volume = scatter.ensure_volume(unreal, plan, graph, ((origin.x, origin.y, origin.z), (half.x, half.y, half.z)))
+    result = scatter.generate(unreal, volume)
+    return {"landscape": slug, "graph": plan["graph"], "graph_rebuilt": rebuilt, "volume": volume.get_actor_label(),
+            "water_z_cm": plan["water_z_cm"], "path_mask": mask_path, "tree_proxy": proxy,
+            "slots": {b["slot"]: len(b["entries"]) for b in plan["branches"]}, **result}
 
 def _load_sibling(file_name: str, mod_name: str) -> Any:
     path = Path(__file__).resolve().parent / file_name
@@ -155,12 +340,11 @@ def apply_fab_scene(
     """Wire project/Fab surfaces, disable masked foliage Nanite, rebuild PCG scatter, and tune lighting."""
     mat_mod = _load_sibling("ue5_landscape_material.py", "aibiome_mat_fab")
     scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_fab")
-    wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_fab")
     eal = unreal.EditorAssetLibrary
 
     defaults = mat_mod.ensure_default_textures(unreal)
     master, rebuilt = mat_mod.build_master_material(unreal, defaults)
-    landscape, slug = wirer.find_landscape(unreal, landscape_slug or plan["slug"])
+    landscape, slug = find_landscape(unreal, landscape_slug or plan["slug"])
     mi = mat_mod.landscape_instance(unreal, landscape)
     if mi is None or mi.get_path_name().split(".", 1)[0] == mat_mod.biome_instance_path(slug):
         mi = mat_mod.ensure_biome_instance(unreal, master, slug)  # also moves older biomes to the current material
@@ -194,10 +378,12 @@ def apply_fab_scene(
     }
     tree_meshes = list(plan["slots"].get("TreeMeshes") or [])
     fern_meshes = list(plan["slots"].get("FernMeshes") or [])
-    pcg_res = wirer.wire_scatter(
+    biome_id = str((biome_spec or {}).get("biome_id") or "").strip() or None
+    pcg_res = wire_scatter(
         unreal, scatter, mat_mod, slots_payload, tree_meshes,
         landscape_slug or plan["slug"], plan["density_scale"], fern_meshes=fern_meshes,
         tree_proxy=plan.get("tree_proxy", True), slot_options=plan.get("slot_options"),
+        biome_id=biome_id,
     )
 
     light_res = None

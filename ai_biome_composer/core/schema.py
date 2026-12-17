@@ -644,10 +644,12 @@ class SurfaceStorySpec:
 @dataclass
 class BiomeSpec:
     biome_name: str = "Procedural Biome"
+    biome_id: str = ""
     mood_summary: str = "Atmospheric procedural environment."
     art_direction_notes: str = ""
     style_mode: str = "PHOTOREAL"
     groundcover_style: str = "FOREST_MOSS_FERNS"
+    cinematography_preset: str = ""
     terrain: TerrainSpec = field(default_factory=TerrainSpec)
     material: TerrainMaterialSpec = field(default_factory=TerrainMaterialSpec)
     props: list[PropLayerSpec] = field(default_factory=list)
@@ -682,14 +684,18 @@ class BiomeSpec:
                 if isinstance(item, dict):
                     zones_list.append(ZoneSpec.from_dict(item))
         biome_name = str(d.get("biome_name") or "AI Biome").strip()[:48]
+        biome_id = str(d.get("biome_id") or "").strip()[:64]
         mood_summary = str(d.get("mood_summary") or "").strip()[:240]
         art_notes = str(d.get("art_direction_notes") or "").strip()[:420]
+        cine_preset = str(d.get("cinematography_preset") or "").strip()[:48]
         return cls(
             biome_name=biome_name or "AI Biome",
+            biome_id=biome_id,
             mood_summary=mood_summary,
             art_direction_notes=art_notes,
             style_mode=_choose(d.get("style_mode"), STYLE_MODES, "PHOTOREAL"),
             groundcover_style=_choose(d.get("groundcover_style"), GROUNDCOVER_STYLES, "FOREST_MOSS_FERNS"),
+            cinematography_preset=cine_preset,
             terrain=TerrainSpec.from_dict(d.get("terrain")),
             material=TerrainMaterialSpec.from_dict(d.get("material")),
             props=props_list,
@@ -723,6 +729,14 @@ def get_biome_response_schema() -> dict[str, Any]:
             "biome_name": {
                 "type": "STRING",
                 "description": "Short 2-4 word evocative title for this environment.",
+            },
+            "biome_id": {
+                "type": "STRING",
+                "description": "Canonical ecological biome ID from biome_rules_matrix.json (e.g. temperate_deciduous_forest, temperate_conifer_forest, boreal_taiga, tropical_rainforest, alpine_tundra, arid_desert, temperate_grassland_savanna, mediterranean_chaparral, coastal_cliffs, volcanic_highlands).",
+            },
+            "cinematography_preset": {
+                "type": "STRING",
+                "description": "Optional camera/lighting preset hint (e.g. establishing, ultra_wide, natural, telephoto).",
             },
             "mood_summary": {
                 "type": "STRING",

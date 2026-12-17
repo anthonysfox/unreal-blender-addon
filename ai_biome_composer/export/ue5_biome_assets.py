@@ -7,7 +7,10 @@ otherwise stay empty, and the caller is told so.
 
 from __future__ import annotations
 
+import importlib.util
 import re
+import sys
+from pathlib import Path
 from typing import Any
 
 # Order matters: the first climate whose words appear wins, so "Red Desert Sand" is desert, not beach.
@@ -63,6 +66,24 @@ def is_conifer(path: str) -> bool:
     return bool(set(words(path)) & set(CONIFER_WORDS)) or "spruce" in low or "conifer" in low
 
 
+def is_procedural_tree(path_or_title: str) -> bool:
+    """True when an asset path or Fab listing title is a PVE / Megaplants Nanite voxel tree."""
+    low = str(path_or_title or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "/bakedtrees/",
+            "/megaplant_library/",
+            "megaplants",
+            "megaplant",
+            "procedural vegetation",
+            "nanite foliage",
+            "pve_",
+            "voxel",
+        )
+    )
+
+
 def biome_climate(spec: dict[str, Any] | None) -> str:
     return GROUNDCOVER_CLIMATE.get(str((spec or {}).get("groundcover_style") or ""), "temperate")
 
@@ -89,6 +110,9 @@ def pick_meshes(slots: dict[str, list[str]], spec: dict[str, Any] | None) -> tup
             wants_broadleaf = "BROADLEAF_TREE" in archetypes or not wants_conifer
             if wants_conifer != wants_broadleaf:
                 choice = [p for p in choice if is_conifer(p) == wants_conifer] or choice
+            pve_choice = [p for p in choice if is_procedural_tree(p)]
+            if pve_choice:
+                choice = pve_choice
         if paths and not choice:
             unsuited.append(slot)
             choice = [] if slot == "DebrisMeshes" or slot in EXTRA_SLOTS else list(paths)
@@ -192,7 +216,7 @@ GROUND_SEARCH = {"desert": ("bright desert sand", "desert sand"), "volcanic": ("
 # Longest side in metres, as the listing states it.
 SIZE_LIMITS = {"BoulderMeshes": (0.5, 5.0), "CliffMeshes": (4.0, 40.0), "DebrisMeshes": (0.15, 0.4)}
 UNWANTED_WORDS = {"campfire", "concrete", "military", "trenches", "hewn", "wall", "stylized", "lowpoly", "poly", "mobile",
-                  "imposter", "voxel", "megaplants", "christmas", "terrain", "landscape", "fallen", "cone", "cones",
+                  "imposter", "christmas", "terrain", "landscape", "fallen", "cone", "cones",
                   "cooked", "cube", "cubes", "cream", "bushes", "saplings"}
 
 
@@ -222,7 +246,10 @@ def gap_searches(slot: str, spec: dict[str, Any] | None) -> list[tuple[str, str]
     if slot == "Ground":
         return [(q, "surfaces") for q in GROUND_SEARCH[climate]]
     if slot == "TreeMeshes":
-        return [(q, "free_packs") for q in (("spruce", "conifer") if wants_conifers(spec) else ("beech", "alder"))]
+        queries = ("megaplants spruce", "megaplants pine", "spruce", "conifer") if wants_conifers(spec) else (
+            "megaplants beech", "megaplants oak", "megaplants maple", "beech", "alder"
+        )
+        return [(q, "free_packs") for q in queries]
     if slot == "GrassMeshes":
         return [("grass clumps", "megascans_gltf")]
     if slot == "FernMeshes":
@@ -266,7 +293,12 @@ def rank_listings(slot: str, listings: list[dict[str, Any]], spec: dict[str, Any
         elif slot in ("BoulderMeshes", "DebrisMeshes") and ("cliff" in found or not found & {"rock", "rocks", "boulder", "stone", "stones"}):
             continue
         seen.add(str(item.get("listingId")))
-        ranked.append((order - 4.0 * float(item.get("rating") or 0.0) / 5.0, order, item))
+        tree_bonus = 0.0
+        if slot == "TreeMeshes":
+            is_quixel = "quixel" in str(item.get("seller") or "").lower()
+            is_pve = is_procedural_tree(title)
+            tree_bonus = 20.0 if (is_quixel and is_pve) else (12.0 if (is_quixel or is_pve) else 0.0)
+        ranked.append((order - tree_bonus - 4.0 * float(item.get("rating") or 0.0) / 5.0, order, item))
     return [item for _, _, item in sorted(ranked, key=lambda r: r[:2])]
 
 
@@ -304,3 +336,371 @@ def arrived(title: str, asset_format: str, new_paths: list[str]) -> bool:
         return any(not p.startswith(("/Game/Fab/", "/Game/AIBiome/", "/Game/__")) for p in new_paths)
     key = _key(title)
     return any(_key(part).startswith(key) for p in new_paths for part in p.split("/")[:-1])
+
+
+# --- 8-group Matrix BOM & Free-Only Fab Sourcing (Phase 5) --------------------
+
+BOM_GROUPS: tuple[str, ...] = (
+    "TreeMeshes",
+    "ShrubMeshes",
+    "GroundCover",
+    "DebrisDecals",
+    "RocksCliffs",
+    "TerrainMaterials",
+    "WaterShoreline",
+    "HeroLandmark",
+)
+
+
+def _load_biome_rules() -> Any | None:
+    name = "aibiome_core_biome_rules"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parents[1] / "core" / "biome_rules.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def extract_hero_landmarks(spec: dict[str, Any] | None) -> list[str]:
+    """Return descriptive nouns for any SINGLE_HERO landmark prop layers in `spec`."""
+    out: list[str] = []
+    for prop in (spec or {}).get("props") or ():
+        if not isinstance(prop, dict):
+            continue
+        if str(prop.get("placement_rule") or "").strip().upper() != "SINGLE_HERO":
+            continue
+        raw = str(prop.get("name") or prop.get("archetype") or "").strip()
+        clean = re.sub(r"[_\-]+", " ", raw).strip()
+        if clean and clean.lower() not in {x.lower() for x in out}:
+            out.append(clean)
+    return out
+
+
+def _clean_manifest_keywords(items: list[str], limit: int = 3) -> list[str]:
+    out: list[str] = []
+    for raw in items[: max(1, limit * 2)]:
+        phrase = re.sub(r"[_]+", " ", str(raw)).strip()
+        for stop in ("ecotone only", "ground pbr", "pbr"):
+            phrase = phrase.replace(stop, "").strip()
+        if phrase and phrase not in out:
+            out.append(phrase)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _matching_assets(paths: list[str], biome_id: str, br: Any | None) -> list[str]:
+    if not br:
+        return list(paths)
+    return [p for p in paths if not br.is_archetype_forbidden(p, biome_id)]
+
+
+def build_biome_bom(
+    spec_or_biome_id: dict[str, Any] | str | None,
+    project_slots: dict[str, list[str]] | None = None,
+    project_surfaces: dict[str, dict[str, str]] | None = None,
+    *,
+    free_only: bool = True,
+) -> dict[str, Any]:
+    """Audit live UE project slots/surfaces against biome_rules_matrix.json across 8 dynamic BOM groups."""
+    br = _load_biome_rules()
+    if isinstance(spec_or_biome_id, str):
+        spec = None
+        biome_id = spec_or_biome_id
+    else:
+        spec = spec_or_biome_id
+        biome_id = br.match_biome_id(spec) if br else "temperate_deciduous_forest"
+
+    rule = br.get_biome_rule(biome_id) if br else {}
+    manifest = dict(rule.get("element_manifest") or {})
+    layers_map = br.biome_layer_map(biome_id) if br else {}
+    slots = project_slots or {}
+    surfaces = project_surfaces or {}
+    items: list[dict[str, Any]] = []
+
+    def _add_mesh_slot(slot: str, role: str, keywords: list[str], want: int) -> None:
+        raw_have = list(slots.get(slot) or [])
+        valid_have = _matching_assets(raw_have, biome_id, br)
+        have_n = len(valid_have)
+        cov = "LOCAL_OK" if have_n >= want else ("LOCAL_PARTIAL" if have_n > 0 else "MISSING")
+        items.append({
+            "slot": slot,
+            "matrix_role": role,
+            "biome_tag": biome_id,
+            "archetype_keywords": keywords,
+            "listing_type": "3d-model",
+            "coverage": cov,
+            "have_count": have_n,
+            "want_count": want,
+            "source_tier": "LOCAL_UE" if cov == "LOCAL_OK" else None,
+            "local_assets": valid_have,
+            "candidate": None,
+            "alternates": [],
+        })
+
+    # 1. Trees / Canopy
+    allowed_trees = list(manifest.get("allowed_trees") or [])
+    tree_layer = layers_map.get("canopy_trees") or {}
+    if allowed_trees and float(tree_layer.get("density_per_100m2") or 1.0) > 0.0:
+        _add_mesh_slot("TreeMeshes", str(tree_layer.get("role") or "canopy_trees"), _clean_manifest_keywords(allowed_trees), 3)
+
+    # 2. Shrubs / Succulents
+    flora = list(manifest.get("allowed_shrubs_and_flora") or [])
+    shrub_layer = layers_map.get("shrubs") or {}
+    if flora and float(shrub_layer.get("density_per_100m2") or 0.5) > 0.0:
+        shrub_kw = [k for k in _clean_manifest_keywords(flora, 4) if any(t in k for t in ("shrub", "bush", "cactus", "cacti", "heather", "willow", "sage", "rosemary", "fern", "palm", "yucca", "scrub"))]
+        if not shrub_kw:
+            shrub_kw = _clean_manifest_keywords(flora, 2)
+        _add_mesh_slot("ShrubMeshes", str(shrub_layer.get("role") or "shrubs"), shrub_kw[:3], 2)
+
+    # 3. Ground Cover
+    gc_layer = layers_map.get("ground_cover") or {}
+    if flora and float(gc_layer.get("density_per_100m2") or 1.0) > 0.0:
+        gc_kw = [k for k in _clean_manifest_keywords(flora, 5) if any(t in k for t in ("grass", "moss", "fern", "sedge", "flower", "tussock", "clover"))]
+        if not gc_kw:
+            gc_kw = _clean_manifest_keywords(flora, 3)
+        _add_mesh_slot("GrassMeshes", str(gc_layer.get("role") or "ground_cover"), gc_kw[:3], 3)
+
+    # 4. Debris & Decals
+    debris = list(manifest.get("allowed_debris") or [])
+    deb_layer = layers_map.get("ground_debris") or {}
+    if debris:
+        _add_mesh_slot("DebrisMeshes", str(deb_layer.get("role") or "ground_debris"), _clean_manifest_keywords(debris, 3), 2)
+
+    # 5. Rocks & Cliffs
+    rocks_mats = list(manifest.get("allowed_rocks_and_materials") or [])
+    rock_layer = layers_map.get("boulders_and_outcrops") or {}
+    rock_kw = [k for k in _clean_manifest_keywords(rocks_mats, 4) if any(t in k for t in ("rock", "granite", "basalt", "sandstone", "limestone", "slate", "boulder", "cliff"))] or [biome_id.replace("_", " ")]
+    _add_mesh_slot("BoulderMeshes", str(rock_layer.get("role") or "boulders_and_outcrops"), rock_kw[:3], 3)
+    _add_mesh_slot("CliffMeshes", str(rock_layer.get("role") or "boulders_and_outcrops"), [f"{k} cliff" if "cliff" not in k else k for k in rock_kw[:2]], 2)
+
+    # 6. PBR Terrain Materials (Ground, Cliff, plus optional Water Shoreline surface)
+    has_water = bool(spec and (spec.get("atmosphere") or {}).get("water_type", "NONE").upper() != "NONE") or bool(manifest.get("compatible_water"))
+    picked_surf, surf_suits = pick_surfaces(surfaces, spec, {})
+    for layer in (("Ground", "Cliff", "Shoreline") if has_water else ("Ground", "Cliff")):
+        has_layer = layer in picked_surf and bool(surfaces.get(picked_surf[layer], {}).get("base_color")) and (surf_suits or layer != "Ground")
+        cov = "LOCAL_OK" if has_layer else "MISSING"
+        layer_kw = [k for k in _clean_manifest_keywords(rocks_mats, 4)]
+        items.append({
+            "slot": f"Surface_{layer}",
+            "matrix_role": "terrain_material",
+            "biome_tag": biome_id,
+            "archetype_keywords": layer_kw[:3] or [f"{biome_id.replace('_', ' ')} {layer.lower()}"],
+            "listing_type": "material",
+            "coverage": cov,
+            "have_count": 1 if has_layer else 0,
+            "want_count": 1,
+            "source_tier": "LOCAL_UE" if has_layer else None,
+            "local_assets": [picked_surf[layer]] if has_layer else [],
+            "candidate": None,
+            "alternates": [],
+        })
+
+    # 7. Water / Shoreline Flora
+    comp_water = list(manifest.get("compatible_water") or [])
+    if has_water and comp_water:
+        shore_kw: list[str] = []
+        for cw in comp_water[:2]:
+            shore_kw.extend(cw.get("shoreline_elements") or [])
+        flora_shore = [k for k in _clean_manifest_keywords(shore_kw, 4) if any(t in k for t in ("reed", "sedge", "fern", "grass", "bamboo"))]
+        if flora_shore:
+            _add_mesh_slot("ReedMeshes", "water_shoreline", flora_shore[:2], 1)
+
+    # 8. Dynamic Hero Landmark (SINGLE_HERO prompt nouns)
+    for idx, landmark in enumerate(extract_hero_landmarks(spec)):
+        slot_name = "HeroLandmark" if idx == 0 else f"HeroLandmark_{idx + 1}"
+        _add_mesh_slot(slot_name, "story_prop", [landmark], 1)
+
+    summary = {
+        "total_slots": len(items),
+        "local_ok": sum(1 for i in items if i["coverage"] == "LOCAL_OK"),
+        "local_partial": sum(1 for i in items if i["coverage"] == "LOCAL_PARTIAL"),
+        "owned_fab": 0,
+        "megascans_p1": 0,
+        "fallback_p2": 0,
+        "missing": sum(1 for i in items if i["coverage"] != "LOCAL_OK"),
+    }
+    return {
+        "schema_version": 2,
+        "biome_id": biome_id,
+        "free_only": bool(free_only),
+        "summary": summary,
+        "items": items,
+    }
+
+
+def build_bom_fab_queries(
+    bom_report: dict[str, Any],
+    *,
+    quixel_seller_ids: tuple[str, ...] | list[str] = (),
+    free_only: bool = True,
+) -> list[dict[str, Any]]:
+    """Build ordered (OWNED_FAB -> P1_MEGASCANS -> P2_FALLBACK) Fab MCP search specs for missing BOM slots."""
+    seller_csv = ",".join(str(s).strip() for s in quixel_seller_ids if str(s).strip())
+    queries: list[dict[str, Any]] = []
+    for item in bom_report.get("items") or ():
+        if item.get("coverage") == "LOCAL_OK":
+            continue
+        slot = str(item.get("slot") or "")
+        ltype = str(item.get("listing_type") or "3d-model")
+        kws = list(item.get("archetype_keywords") or [bom_report.get("biome_id", "nature").replace("_", " ")])
+        primary_kw = " ".join(str(kws[0]).split()[:3])
+        if ltype == "material" and not any(w in primary_kw.lower() for w in ("ground", "soil", "sand", "rock", "cliff", "snow", "mud")):
+            primary_kw = f"{primary_kw} ground"
+        queries.append({
+            "slot": slot,
+            "tier": "OWNED_FAB",
+            "tool": "SearchFabMyLibrary",
+            "payload": {
+                "keywords": primary_kw,
+                "listingTypes": ltype,
+                **({"sellers": seller_csv} if seller_csv else {}),
+                "count": 8,
+            },
+        })
+        p1_kw = primary_kw
+        p1_formats = "gltf,unreal-engine"
+        if slot == "TreeMeshes":
+            if "megaplant" not in p1_kw.lower():
+                p1_kw = f"megaplants {p1_kw}"
+            p1_formats = "unreal-engine"
+        p1_payload: dict[str, Any] = {
+            "keywords": p1_kw,
+            "bFreeOnly": bool(free_only),
+            "assetFormats": p1_formats,
+            "listingTypes": ltype,
+            "sortBy": "relevance",
+            "count": 8,
+        }
+        if seller_csv:
+            p1_payload["sellers"] = seller_csv
+        queries.append({
+            "slot": slot,
+            "tier": "P1_MEGASCANS",
+            "tool": "SearchFabListings",
+            "payload": p1_payload,
+        })
+        p2_payload: dict[str, Any] = {
+            "keywords": primary_kw if "realistic" in primary_kw.lower() else f"{primary_kw} realistic",
+            "bFreeOnly": bool(free_only),
+            "assetFormats": "unreal-engine,gltf,converted-files",
+            "listingTypes": ltype,
+            "minAverageRating": 4,
+            "sortBy": "rating",
+            "count": 8,
+        }
+        if seller_csv:
+            p2_payload["excludedSellers"] = seller_csv
+        queries.append({
+            "slot": slot,
+            "tier": "P2_FALLBACK",
+            "tool": "SearchFabListings",
+            "payload": p2_payload,
+        })
+    return queries
+
+
+def rank_bom_candidates(
+    slot: str,
+    listings: list[dict[str, Any]],
+    biome_id: str,
+    owned_paths: list[str] | tuple[str, ...] = (),
+    *,
+    tier: str = "P1_MEGASCANS",
+    min_rating: float = 4.2,
+    free_only: bool = True,
+) -> list[dict[str, Any]]:
+    """Rank free/owned Fab listings for a BOM slot while rejecting forbidden biome archetypes and helper junk."""
+    br = _load_biome_rules()
+    owned = {_key(part) for path in owned_paths for part in str(path).split("/")}
+    manifest = br.biome_element_manifest(biome_id) if br else {}
+    allowed_tokens: set[str] = set()
+    for field in ("allowed_trees", "allowed_shrubs_and_flora", "allowed_debris", "allowed_rocks_and_materials"):
+        for val in manifest.get(field) or ():
+            allowed_tokens.update(words(str(val).replace("_", " ")))
+
+    seen: set[str] = set()
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for order, item in enumerate(listings):
+        lid = str(item.get("listingId") or "")
+        if not lid or lid in seen:
+            continue
+        title = str(item.get("title") or "")
+        found = set(words(title))
+        options = [o for o in item.get("installOptions") or [] if isinstance(o, dict)]
+        if not options or (found & UNWANTED_WORDS):
+            continue
+        if item.get("mature") is True:
+            continue
+        if free_only and not item.get("free") and not item.get("owned"):
+            continue
+        if any(o.get("distributionMethod") in {"code_plugin", "complete_project", "engine"} for o in options[:1]):
+            continue
+        if br and br.is_archetype_forbidden(title, biome_id):
+            continue
+        key = _key(title)
+        if key and any(name == key or name.startswith(key + "_") for name in owned):
+            continue
+        rating_raw = item.get("rating")
+        rating_val = float(rating_raw) if isinstance(rating_raw, (int, float)) else None
+        if tier == "P2_FALLBACK" and rating_val is not None and rating_val < float(min_rating):
+            continue
+
+        is_megascans = "quixel" in str(item.get("seller") or "").lower()
+        if tier == "P1_MEGASCANS" and not is_megascans:
+            continue
+        archetype_hits = len(found & allowed_tokens)
+        has_ue_pack = any(o.get("assetFormat") == "unreal-engine" for o in options)
+        tree_pve_bonus = 4.0 if (slot == "TreeMeshes" and is_procedural_tree(title)) else 0.0
+        score = (
+            (3.0 if archetype_hits > 0 else 0.0)
+            + (2.0 if is_megascans else 0.0)
+            + (1.0 if has_ue_pack else 0.0)
+            + tree_pve_bonus
+            + 0.5 * (rating_val if rating_val is not None else 4.0)
+            - 0.05 * order
+        )
+        seen.add(lid)
+        scored.append((-score, order, {**item, "rating": rating_val}))
+    return [row[2] for row in sorted(scored, key=lambda r: (r[0], r[1]))]
+
+
+def format_bom_markdown(bom_report: dict[str, Any]) -> str:
+    """Format a user-facing BOM & Gap Markdown table with verbatim fabUrl links (never fabricated)."""
+    lines = [
+        "| Slot | Matrix Role | Biome Tag | Coverage | Source Tier | Candidate (Seller) | Format / Rating / License | Fab Link |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for item in bom_report.get("items") or ():
+        slot = str(item.get("slot") or "")
+        role = str(item.get("matrix_role") or "")
+        tag = str(item.get("biome_tag") or "")
+        cov = f"{item.get('coverage')} ({item.get('have_count', 0)} / {item.get('want_count', 1)})"
+        tier = str(item.get("source_tier") or "Missing")
+        cand = item.get("candidate")
+        if isinstance(cand, dict):
+            title = str(cand.get("title") or "Candidate")
+            seller = str(cand.get("seller") or "Unknown")
+            cand_col = f"{title} ({seller})"
+            opts = cand.get("installOptions") or ([cand["installOption"]] if cand.get("installOption") else [])
+            fmt = str(opts[0].get("assetFormat") or "gltf") if opts and isinstance(opts[0], dict) else "n/a"
+            rating_v = cand.get("rating")
+            rat = f"{rating_v:.1f}*" if isinstance(rating_v, (int, float)) else "Unrated"
+            lic = "Owned" if cand.get("owned") else ("Free" if cand.get("free") else "License Required")
+            meta_col = f"`{fmt}` · {rat} · {lic}"
+            fab_url = str(cand.get("fabUrl") or "").strip()
+            link_col = f"[Open on Fab]({fab_url})" if fab_url else "—"
+        else:
+            local_list = item.get("local_assets") or []
+            cand_col = f"`{local_list[0]}`" if local_list else "*No match found*"
+            meta_col = "Local UE Asset" if local_list else "—"
+            link_col = "—"
+        lines.append(f"| `{slot}` | `{role}` | `{tag}` | {cov} | {tier} | {cand_col} | {meta_col} | {link_col} |")
+    return "\n".join(lines)

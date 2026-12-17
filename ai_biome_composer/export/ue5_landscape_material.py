@@ -44,21 +44,28 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-MATERIAL_BUILD_VERSION = "6"   # 6: sharper macro blend, steeper RockStartNormalZ 0.74, stronger MoistureDarken
+MATERIAL_BUILD_VERSION = "7"   # 7: flow & talus erosion masks, distance far-tiling fade, optional RVT switch
 VERSION_TAG = "AIBiome.MaterialVersion"
 CONTENT_ROOT = "/Game/AIBiome"
 DEFAULTS_FOLDER = f"{CONTENT_ROOT}/Defaults"
 MASTER_MATERIAL_NAME = "M_AIBiome_Landscape_Auto"
 ACTIVE_INSTANCE_NAME = "MI_AIBiome_Landscape_Active"
 GROUND_MATERIAL_NAME = "M_AIBiome_Ground"   # what biomes made in the Studio tab use; the one above stays as it is
-GROUND_BUILD_VERSION = "1"
+GROUND_BUILD_VERSION = "2"
 
 LAYERS = ("Ground", "Cliff", "Path", "Shoreline")
 LAYER_TEXTURE_SLOTS = ("BaseColor", "Normal", "ORM", "Height")
 HEIGHT_SWITCH_SUFFIX = "HeightFromORM"   # static switch per layer, True = height from ORM.B
 LAYER_TEXTURED_SUFFIX = "UseTextures"    # static switch per layer, ANDed with the global UseTextures
-MASK_PARAMS = {"path": "Mask_Path", "shoreline": "Mask_Shoreline", "moisture": "Mask_Moisture"}
+MASK_PARAMS = {
+    "path": "Mask_Path",
+    "shoreline": "Mask_Shoreline",
+    "moisture": "Mask_Moisture",
+    "flow": "Mask_Flow",
+    "talus": "Mask_Talus",
+}
 USE_TEXTURES_PARAM = "UseTextures"
+ENABLE_RVT_PARAM = "EnableRVTOutput"
 
 GROUP_BOUNDS = "1. Bounds & Masks"
 GROUP_BLEND = "6. Blending & Detail"
@@ -80,6 +87,11 @@ BLEND_SCALARS = (
     ("DisplacementStrength", 1.0),     # 0 = flat (0.5 everywhere), 1 = full blended ORM.B height
     ("DryRoughnessMin", 0.72),         # matte floor for dry soil/rock before shoreline wetness
     ("DrySpecular", 0.22),             # lower F0 on dry earth (~1.8%), lerping to 0.5 in wet shore
+    ("FarTilingScale", 0.14),          # macro distance-blend tiling multiplier (OpenLand/TerraPrime pattern)
+    ("FarBlendStartCm", 8000.0),       # distance where far tiling begins fading in
+    ("FarBlendEndCm", 32000.0),        # distance where far tiling dominates
+    ("TalusBlendStrength", 0.35),      # extra cliff/scree mix on thermal talus aprons
+    ("FlowWetnessStrength", 0.25),     # gully flow darkening/roughness boost from Mask_Flow
 )
 ROUGHNESS_CLAMP = (0.06, 0.98)
 MACRO_NOISE_SCALE = 0.00035            # ~30 m features (world units are cm)
@@ -235,6 +247,7 @@ def landscape_material_parameters() -> list[dict[str, Any]]:
     for i, (name, value) in enumerate(BLEND_SCALARS):
         add(name, "scalar", GROUP_BLEND, value, i)
     add(USE_TEXTURES_PARAM, "switch", GROUP_BLEND, False, len(BLEND_SCALARS))
+    add(ENABLE_RVT_PARAM, "switch", GROUP_BLEND, False, len(BLEND_SCALARS) + 1)
     return params
 
 
@@ -599,6 +612,18 @@ def _build_graph(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
     m_path = (g.texture("Mask_Path", mask_uv_pin, 5, clamp=True), "R")
     m_shore = (g.texture("Mask_Shoreline", mask_uv_pin, 5, clamp=True), "R")
     m_moist = (g.texture("Mask_Moisture", mask_uv_pin, 5, clamp=True), "R")
+    m_flow = (g.texture("Mask_Flow", mask_uv_pin, 5, clamp=True), "R")
+    m_talus = (g.texture("Mask_Talus", mask_uv_pin, 5, clamp=True), "R")
+    pixel_depth = (g.node("MaterialExpressionPixelDepth", 0), "")
+    far_fade = g.sat(
+        g.div(
+            g.sub(pixel_depth, g.param("FarBlendStartCm"), 2),
+            g.max(g.sub(g.param("FarBlendEndCm"), g.param("FarBlendStartCm"), 2), 100.0, 3),
+            4,
+        ),
+        5,
+    )
+    far_alpha = g.sat(g.lerp(macro_alpha, 0.85, g.mul(far_fade, g.param("MacroBlendStrength"), 6), 7), 8)
 
     luma = g.const3(LUMA, 1)
     macro_tiling = g.param("MacroTilingScale")
@@ -610,7 +635,7 @@ def _build_graph(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
         tint = g.param(f"{layer}_Tint")
         rough_mult = g.param(f"{layer}_RoughnessMult")
         uv_near = g.mul(world_xy, g.param(f"{layer}_Tiling"), 2)
-        uv_far = g.mul(uv_near, macro_tiling, 3)
+        uv_far = g.mul(uv_near, g.mul(macro_tiling, g.lerp(1.0, g.param("FarTilingScale"), far_fade, 3), 3), 4)
 
         bc_near = g.texture(f"{layer}_BaseColor", uv_near, 4)
         bc_far = g.texture(f"{layer}_BaseColor", uv_far, 4)
@@ -619,20 +644,18 @@ def _build_graph(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
         orm = g.texture(f"{layer}_ORM", uv_near, 4)
         orm_far = g.texture(f"{layer}_ORM", uv_far, 4)
 
-        # Textured: dual-scale samples blended by macro noise; tint is luminance-normalised so it shifts
-        # hue without crushing a scan's brightness (TextureTintStrength 0 = untouched texture).
+        # Textured: dual-scale samples blended by macro noise + camera distance fade; tint is luminance-normalised
         tint_hue = g.div(tint, g.max(g.dot(tint, luma, 5), 0.02, 6), 7)
         tint_factor = g.lerp(1.0, tint_hue, tint_strength, 8)
-        bc_tex = g.mul(g.lerp((bc_near, "RGB"), (bc_far, "RGB"), macro_alpha, 5), tint_factor, 9)
-        n_tex = g.lerp((n_near, "RGB"), (n_far, "RGB"), macro_alpha, 5)
-        r_tex = g.mul(g.lerp((orm, "G"), (orm_far, "G"), macro_alpha, 5), rough_mult, 6)
-        ao_tex = g.lerp((orm, "R"), (orm_far, "R"), macro_alpha, 5)
-        # Height, same macro blend as BaseColor: ORDp B channel, or the layer's own _H map (R). The
-        # static switch compiles out the unused branch, so each layer pays for one source only.
-        h_orm = g.lerp((orm, "B"), (orm_far, "B"), macro_alpha, 5)
+        bc_tex = g.mul(g.lerp((bc_near, "RGB"), (bc_far, "RGB"), far_alpha, 5), tint_factor, 9)
+        n_tex = g.lerp((n_near, "RGB"), (n_far, "RGB"), far_alpha, 5)
+        r_tex = g.mul(g.lerp((orm, "G"), (orm_far, "G"), far_alpha, 5), rough_mult, 6)
+        ao_tex = g.lerp((orm, "R"), (orm_far, "R"), far_alpha, 5)
+        # Height, same macro blend as BaseColor: ORDp B channel, or the layer's own _H map (R).
+        h_orm = g.lerp((orm, "B"), (orm_far, "B"), far_alpha, 5)
         h_near = g.texture(f"{layer}_Height", uv_near, 4)
         h_far = g.texture(f"{layer}_Height", uv_far, 4)
-        h_map = g.lerp((h_near, "R"), (h_far, "R"), macro_alpha, 5)
+        h_map = g.lerp((h_near, "R"), (h_far, "R"), far_alpha, 5)
         h_tex = g.switch(h_orm, h_map, 6, name=f"{layer}_{HEIGHT_SWITCH_SUFFIX}")
 
         # Untextured fallback: BiomeSpec tint with procedural macro/detail variation
@@ -646,19 +669,21 @@ def _build_graph(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
         layer_out[layer] = {key: g.switch(g.switch(tex, flat, 9, name=textured), flat, 10)
                             for key, (tex, flat) in pairs.items()}
 
-    # Layer stack: Ground -> Cliff (slope) -> Path (mask) -> Shoreline (mask)
+    # Layer stack: Ground -> Cliff (slope + talus apron) -> Path (mask) -> Shoreline (mask)
+    rock_mix = g.sat(g.add(slope_t, g.mul(m_talus, g.param("TalusBlendStrength"), 9), 10), 10)
     blended: dict[str, Any] = {}
     for key in ("bc", "n", "r", "ao", "h"):
-        v = g.lerp(layer_out["Ground"][key], layer_out["Cliff"][key], slope_t, 11)
+        v = g.lerp(layer_out["Ground"][key], layer_out["Cliff"][key], rock_mix, 11)
         v = g.lerp(v, layer_out["Path"][key], m_path, 12)
         blended[key] = g.lerp(v, layer_out["Shoreline"][key], m_shore, 13)
 
-    # Shoreline wetness + damp pockets
+    # Shoreline wetness + damp/flow pockets
     wet = g.mul(m_shore, g.param("ShorelineWetness"), 12)
+    damp_mask = g.sat(g.add(m_moist, g.mul(m_flow, g.param("FlowWetnessStrength"), 11), 12), 12)
     wet_darken = g.lerp(1.0, g.param("WetDarkenFactor"), wet, 13)
-    moist_darken = g.lerp(1.0, g.param("MoistureDarken"), m_moist, 13)
+    moist_darken = g.lerp(1.0, g.param("MoistureDarken"), damp_mask, 13)
     base_color = g.mul(g.mul(blended["bc"], wet_darken, 14), moist_darken, 15)
-    damp_rough = g.mul(blended["r"], g.lerp(1.0, g.param("MoistureRoughnessMult"), m_moist, 13), 14)
+    damp_rough = g.mul(blended["r"], g.lerp(1.0, g.param("MoistureRoughnessMult"), damp_mask, 13), 14)
     dry_rough = g.max(damp_rough, g.param("DryRoughnessMin"), 14)
     roughness = g.clamp(g.lerp(dry_rough, g.param("WetRoughness"), wet, 15), *ROUGHNESS_CLAMP, 16)
     specular = g.lerp(g.param("DrySpecular"), 0.5, wet, 15)
@@ -670,6 +695,16 @@ def _build_graph(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
     g.output(specular, "MP_SPECULAR")
     g.output(blended["ao"], "MP_AMBIENT_OCCLUSION")
     g.output(displacement, "MP_DISPLACEMENT")
+    rvt_cls = getattr(unreal, "MaterialExpressionRuntimeVirtualTextureOutput", None)
+    if rvt_cls is not None:
+        try:
+            rvt_out = g.node("MaterialExpressionRuntimeVirtualTextureOutput", 18)
+            g.link(g.switch(base_color, g.const3((0.0, 0.0, 0.0), 17), 17, name=ENABLE_RVT_PARAM), rvt_out, "BaseColor")
+            g.link(specular, rvt_out, "Specular")
+            g.link(roughness, rvt_out, "Roughness")
+            g.link(blended["n"], rvt_out, "Normal")
+        except Exception:
+            pass
     return unreal.MaterialEditingLibrary.get_num_material_expressions(material)
 
 
@@ -776,7 +811,10 @@ def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
     origin = g.mask(g.param("LandscapeOriginXY"), "rg", 1)
     extent = g.max(g.mask(g.param("LandscapeExtentXY"), "rg", 1), 1.0, 2)
     uv = g.sat(g.div(g.sub(f["xy"], origin, 2), extent, 3), 4)
-    m_path, m_shore, m_moist = ((g.texture(n, uv, 5, clamp=True), "R") for n in ("Mask_Path", "Mask_Shoreline", "Mask_Moisture"))
+    m_path, m_shore, m_moist, m_flow, m_talus = (
+        (g.texture(n, uv, 5, clamp=True), "R")
+        for n in ("Mask_Path", "Mask_Shoreline", "Mask_Moisture", "Mask_Flow", "Mask_Talus")
+    )
 
     flat_normal, variation = g.const3((0.0, 0.0, 1.0), 9), tone(g, f, 6)
     layers: dict[str, dict[str, Any]] = {}
@@ -791,12 +829,14 @@ def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
         layers[layer]["bc"] = g.mul(layers[layer]["bc"], variation, 12)
 
     mix = {}
+    rock_mix = g.sat(g.add(slope_t, g.mul(m_talus, g.param("TalusBlendStrength"), 9), 10), 10)
     for key in ("bc", "n", "r", "ao", "h"):
-        v = g.lerp(layers["Ground"][key], layers["Cliff"][key], slope_t, 14)
+        v = g.lerp(layers["Ground"][key], layers["Cliff"][key], rock_mix, 14)
         mix[key] = g.lerp(g.lerp(v, layers["Path"][key], m_path, 15), layers["Shoreline"][key], m_shore, 16)
     wet = g.mul(m_shore, g.param("ShorelineWetness"), 12)
-    damp = g.mul(g.lerp(1.0, g.param("WetDarkenFactor"), wet, 13), g.lerp(1.0, g.param("MoistureDarken"), m_moist, 13), 14)
-    rough = g.max(g.mul(mix["r"], g.lerp(1.0, g.param("MoistureRoughnessMult"), m_moist, 13), 17), g.param("DryRoughnessMin"), 18)
+    damp_mask = g.sat(g.add(m_moist, g.mul(m_flow, g.param("FlowWetnessStrength"), 11), 12), 12)
+    damp = g.mul(g.lerp(1.0, g.param("WetDarkenFactor"), wet, 13), g.lerp(1.0, g.param("MoistureDarken"), damp_mask, 13), 14)
+    rough = g.max(g.mul(mix["r"], g.lerp(1.0, g.param("MoistureRoughnessMult"), damp_mask, 13), 17), g.param("DryRoughnessMin"), 18)
     s = weathered(g, f, {"bc": g.mul(mix["bc"], damp, 17), "n": mix["n"], "r": g.lerp(rough, g.param("WetRoughness"), wet, 19)}, 20)
     g.output(s["bc"], "MP_BASE_COLOR")
     g.output(s["n"], "MP_NORMAL")

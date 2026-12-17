@@ -233,10 +233,15 @@ def auto_classify_project_assets(
         elif f"{raw}.{stem}" in bounds:
             h_m = float(bounds[f"{raw}.{stem}"][0])
 
+        # Exclude Megaplant sub-parts / raw branch cards that are not whole trees or shrubs
+        if "/instances/" in low or stem_low.startswith(("branch_", "twig_", "skm_")):
+            continue
+
         # 1. Trees (deferred for PivotPainter deduplication & height filtering)
         compact = low.replace("_", "")
         if any(k in compact for k in ("blackalder", "europeanbeech", "europeanaspen", "norwaymaple", "norwayspruce",
-                                       "hornbeam", "englishoak", "spruce", "conifer", "birch")) or "/trees/" in low or "/bakedtrees/" in low:
+                                       "hornbeam", "englishoak", "spruce", "conifer", "birch",
+                                       "pine", "fir", "cedar", "larch", "hazel")) or "pve_" in low or "/trees/" in low or "/bakedtrees/" in low:
             raw_trees.append(raw)
             continue
 
@@ -294,31 +299,112 @@ def auto_classify_project_assets(
             continue
         stem = pkg.rsplit("/", 1)[-1]
         h_m = bounds.get(pkg, bounds.get(f"{pkg}.{stem}"))
-        if h_m is not None and not (3.0 <= float(h_m[0]) <= 26.0):
+        max_h_m = 34.0 if "/bakedtrees/" in low else 26.0
+        if h_m is not None and not (3.0 <= float(h_m[0]) <= max_h_m):
             continue
         slots["TreeMeshes"].append(pkg)
 
     return slots
 
 
-def build_fab_search_request(query: str, *, mode: str = "free_packs", count: int = 12) -> tuple[str, str, dict[str, Any]]:
+def build_fab_sellers_request(seller_name: str = "Quixel Megascans", count: int = 12) -> tuple[str, str, dict[str, Any]]:
+    """Build (toolset_name, tool_name, payload) for FabToolset.SearchFabSellers."""
+    n = max(1, min(FAB_MAX_RESULTS, int(count)))
+    return ("FabToolset.FabToolset", "SearchFabSellers", {"sellerName": str(seller_name or "Quixel Megascans").strip(), "count": n})
+
+
+def build_fab_details_request(listing_id: str) -> tuple[str, str, dict[str, Any]]:
+    """Build (toolset_name, tool_name, payload) for FabToolset.GetFabListingDetails."""
+    return ("FabToolset.FabToolset", "GetFabListingDetails", {"listingId": str(listing_id or "").strip()})
+
+
+def build_fab_search_request(
+    query: str,
+    *,
+    mode: str = "free_packs",
+    count: int = 12,
+    free_only: bool = True,
+    sellers: str = "",
+    excluded_sellers: str = "",
+    min_average_rating: int = 0,
+    sort_by: str = "",
+    listing_types: str = "",
+    asset_formats: str = "",
+    categories: str = "",
+    tags: str = "",
+) -> tuple[str, str, dict[str, Any]]:
     """Build (toolset_name, tool_name, payload) for FabToolset search."""
     q = str(query or "").strip()
     n = max(1, min(FAB_MAX_RESULTS, int(count)))
     if mode == "my_library":
-        return ("FabToolset.FabToolset", "SearchFabMyLibrary", {"keywords": q, "count": n})
+        payload: dict[str, Any] = {"keywords": q, "count": n}
+        if listing_types:
+            payload["listingTypes"] = listing_types
+        if sellers:
+            payload["sellers"] = sellers
+        if asset_formats:
+            payload["assetFormats"] = asset_formats
+        return ("FabToolset.FabToolset", "SearchFabMyLibrary", payload)
+
     if mode in ("surfaces", "models"):
-        return ("FabToolset.FabToolset", "SearchFabListings",
-                {"keywords": q, "bFreeOnly": True, "assetFormats": "gltf", "count": n,
-                 "listingTypes": "material" if mode == "surfaces" else "3d-model"})
-    if mode == "megascans_gltf":
-        return ("FabToolset.FabToolset", "SearchFabListings",
-                {"keywords": q, "bFreeOnly": True, "assetFormats": "gltf,converted-files", "count": n})
-    return (
-        "FabToolset.FabToolset",
-        "SearchFabListings",
-        {"keywords": q, "bFreeOnly": True, "assetFormats": "unreal-engine", "count": n},
-    )
+        payload = {
+            "keywords": q,
+            "bFreeOnly": bool(free_only),
+            "assetFormats": asset_formats or "gltf",
+            "count": n,
+            "listingTypes": listing_types or ("material" if mode == "surfaces" else "3d-model"),
+        }
+    elif mode == "megascans_gltf":
+        payload = {
+            "keywords": q,
+            "bFreeOnly": bool(free_only),
+            "assetFormats": asset_formats or "gltf,converted-files",
+            "count": n,
+        }
+    elif mode == "megascans_p1":
+        payload = {
+            "keywords": q,
+            "bFreeOnly": True,
+            "assetFormats": asset_formats or "gltf,unreal-engine",
+            "sortBy": sort_by or "relevance",
+            "count": n,
+        }
+        if listing_types:
+            payload["listingTypes"] = listing_types
+    elif mode == "fallback_p2":
+        payload = {
+            "keywords": q,
+            "bFreeOnly": True,
+            "assetFormats": asset_formats or "unreal-engine,gltf,converted-files",
+            "minAverageRating": max(0, min(5, int(min_average_rating or 4))),
+            "sortBy": sort_by or "rating",
+            "count": n,
+        }
+        if listing_types:
+            payload["listingTypes"] = listing_types
+    else:
+        payload = {
+            "keywords": q,
+            "bFreeOnly": bool(free_only),
+            "assetFormats": asset_formats or "unreal-engine",
+            "count": n,
+        }
+        if listing_types:
+            payload["listingTypes"] = listing_types
+
+    if sellers:
+        payload["sellers"] = sellers
+    if excluded_sellers:
+        payload["excludedSellers"] = excluded_sellers
+    if min_average_rating and "minAverageRating" not in payload:
+        payload["minAverageRating"] = max(0, min(5, int(min_average_rating)))
+    if sort_by and "sortBy" not in payload:
+        payload["sortBy"] = sort_by
+    if categories:
+        payload["categories"] = categories
+    if tags:
+        payload["tags"] = tags
+    return ("FabToolset.FabToolset", "SearchFabListings", payload)
 
 
 def parse_fab_search_response(raw_json: str) -> list[dict[str, Any]]:
@@ -335,14 +421,28 @@ def parse_fab_search_response(raw_json: str) -> list[dict[str, Any]]:
     for item in results:
         if not isinstance(item, dict):
             continue
+        rating_raw = item.get("rating")
+        rating_val = float(rating_raw) if isinstance(rating_raw, (int, float)) else None
         out.append({
             "listingId": str(item.get("listingId") or ""),
             "title": str(item.get("title") or ""),
             "seller": str(item.get("seller") or ""),
+            "sellerId": str(item.get("sellerId") or ""),
+            "listingType": str(item.get("listingType") or ""),
+            "category": str(item.get("category") or ""),
             "fabUrl": str(item.get("fabUrl") or ""),
             "free": bool(item.get("free", False)),
+            "discounted": bool(item.get("discounted", False)),
+            "mature": bool(item.get("mature", False)),
             "owned": bool(item.get("owned", False)),
-            "rating": float(item.get("rating") or 0.0) if isinstance(item.get("rating"), (int, float)) else 0.0,
+            "installable": bool(item.get("installable", True)),
+            "rating": rating_val,
+            "ratingCount": int(item["ratingCount"]) if isinstance(item.get("ratingCount"), int) else None,
+            "licenses": list(item.get("licenses") or []),
+            "assetFormats": list(item.get("assetFormats") or []),
+            "engineVersions": list(item.get("engineVersions") or []),
+            "targetPlatforms": list(item.get("targetPlatforms") or []),
+            "distributionMethod": str(item.get("distributionMethod") or ""),
             "installOptions": list(item.get("installOptions") or []),
             "notInstallableReason": str(item.get("notInstallableReason") or ""),
         })
@@ -351,12 +451,17 @@ def parse_fab_search_response(raw_json: str) -> list[dict[str, Any]]:
 
 def build_fab_install_request(listing: dict[str, Any], *, file_id: str = "") -> tuple[str, str, dict[str, Any]]:
     """Build (toolset_name, tool_name, payload) for FabToolset.InstallFabListing."""
-    opts = list(listing.get("installOptions") or [])
-    opt = dict(opts[0]) if opts and isinstance(opts[0], dict) else {"assetFormat": "gltf"}
+    opts = [
+        o for o in (listing.get("installOptions") or [])
+        if isinstance(o, dict) and o.get("assetFormat") and o.get("distributionMethod") not in {"complete_project", "engine"}
+    ]
+    if not opts:
+        raise ValueError(f"Listing {listing.get('title') or listing.get('listingId')!r} has no editor-installable options.")
+    opt = dict(opts[0])
     payload: dict[str, Any] = {
         "listingId": str(listing.get("listingId") or ""),
         "title": str(listing.get("title") or ""),
-        "assetFormat": str(opt.get("assetFormat") or "gltf"),
+        "assetFormat": str(opt["assetFormat"]),
     }
     if opt.get("engineVersion"):
         payload["engineVersion"] = str(opt["engineVersion"])
@@ -365,6 +470,38 @@ def build_fab_install_request(listing: dict[str, Any], *, file_id: str = "") -> 
     if file_id:
         payload["fileId"] = str(file_id)
     return ("FabToolset.FabToolset", "InstallFabListing", payload)
+
+
+def save_project_asset_index(
+    path: Path | str,
+    slots: dict[str, list[str]],
+    surfaces: dict[str, dict[str, str]],
+    bounds_cm: dict[str, Any] | None = None,
+) -> Path:
+    """Persist scanned /Game/ project assets & Z-up cm bounds so subsequent runs avoid full registry walks."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 1,
+        "units": "cm",
+        "slots": {str(k): list(v) for k, v in (slots or {}).items()},
+        "surfaces": {str(k): dict(v) for k, v in (surfaces or {}).items()},
+        "bounds_cm": {str(k): list(v) if isinstance(v, (list, tuple)) else v for k, v in (bounds_cm or {}).items()},
+    }
+    p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return p
+
+
+def load_project_asset_index(path: Path | str) -> dict[str, Any] | None:
+    """Load cached UE project asset index from `<Project>/Saved/AIBiome/project_asset_index.json`."""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and data.get("schema_version") == 1 else None
+    except (OSError, ValueError):
+        return None
 
 
 def find_numpy_python(candidates: list[str] | None = None) -> str | None:
@@ -480,7 +617,7 @@ class StudioSession:
 
         mel = unreal.MaterialEditingLibrary
         eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
-        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+        wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_wirer_studio")
 
         landscape, active_slug = wirer.find_landscape(unreal, slug or self.slug)
         self.slug = active_slug
@@ -828,7 +965,7 @@ class StudioSession:
         import unreal
 
         fab_wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_fab_wirer_ctrl")
-        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+        wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_wirer_studio")
 
         merged = {**default_studio_state(self.slug or "sunken_forest_relic"), **(state or {})}
         _, slug = wirer.find_landscape(unreal, self.slug or merged["slug"])
@@ -897,16 +1034,37 @@ class StudioSession:
                                  _load_sibling("ue5_landscape_material.py", "aibiome_landscape_material_studio"),
                                  None if seconds is None else time.monotonic() + seconds)
 
-    def prepare_scatter(self, on_ready: Callable[[str], None]) -> None:
-        """Make the plant materials a few at a time, letting Unreal draw in between, then call ``on_ready(error)``."""
+    def bake_pve_trees(
+        self,
+        slug: str | None,
+        on_done: Callable[[list[str], list[str], str], None],
+        on_progress: Callable[[str], None] | None = None,
+    ) -> None:
+        """Bake any PVE / Megaplants trees in the project into Nanite Voxel StaticMeshes."""
         import unreal
 
-        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+        pve = _load_sibling("ue5_pve_trees.py", "aibiome_pve_trees_studio")
+        if not pve.is_pve_available(unreal):
+            on_done([], [], "")
+            return
+        assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
+        spec = (self.read_recipe(slug) or {}).get("spec") if slug else None
+        wants_conifer = assets.wants_conifers(spec) if spec else None
+        pve.bake_pve_trees_async(unreal, on_done, wants_conifer=wants_conifer, on_progress=on_progress)
+
+    def prepare_scatter(self, on_ready: Callable[[str], None]) -> None:
+        """Bake any PVE voxel trees and make plant materials over frames, then call ``on_ready(error)``."""
+        import unreal
+
+        wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_wirer_studio")
+        pve = _load_sibling("ue5_pve_trees.py", "aibiome_pve_trees_studio")
+        assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
         state: dict[str, Any] = {"chosen": None, "wait": 0, "done": False}
         handle: list[Any] = []
 
         def _finish(error: str) -> None:
-            unreal.unregister_slate_post_tick_callback(handle[0])
+            if handle:
+                unreal.unregister_slate_post_tick_callback(handle[0])
             on_ready(error)
 
         def _tick(_delta: float) -> None:
@@ -926,7 +1084,26 @@ class StudioSession:
             except Exception as exc:
                 _finish(str(exc) or type(exc).__name__)
 
-        handle.append(unreal.register_slate_post_tick_callback(_tick))
+        def _start_looks() -> None:
+            handle.append(unreal.register_slate_post_tick_callback(_tick))
+
+        if not pve.is_pve_available(unreal):
+            _start_looks()
+            return
+
+        spec = (self.read_recipe(self.slug) or {}).get("spec") if self.slug else None
+        wants_conifer = assets.wants_conifers(spec) if spec else None
+
+        def _after_bake(baked: list[str], warnings: list[str], err: str) -> None:
+            for w in warnings:
+                unreal.log_warning(f"[AI Biome] PVE bake: {w}")
+            if err:
+                unreal.log_warning(f"[AI Biome] PVE bake skipped: {err}")
+            elif baked:
+                unreal.log(f"[AI Biome] Baked {len(baked)} PVE Nanite voxel trees into {pve.BAKED_TREES_FOLDER}.")
+            _start_looks()
+
+        pve.bake_pve_trees_async(unreal, _after_bake, wants_conifer=wants_conifer)
 
     def _set_cover(self, slug: str, planted: bool, season: str | None, spec: dict[str, Any] | None) -> None:
         """Tint the biome's ground like its plants, so nothing changes where they stop being drawn."""
@@ -1001,7 +1178,7 @@ class StudioSession:
         import unreal
 
         scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
-        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+        wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_wirer_studio")
         mat_mod = _load_sibling("ue5_landscape_material.py", "aibiome_mat_studio")
         merged = {**default_studio_state(self.slug or "sunken_forest_relic"), **(state or {})}
         _, slug = wirer.find_landscape(unreal, self.slug or merged["slug"])
@@ -1541,7 +1718,7 @@ class StudioSession:
         placement = _load_sibling("ue5_rock_placement.py", "aibiome_placement_studio")
         scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
         hills = _load_sibling("ue5_surroundings.py", "aibiome_surroundings_studio")
-        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+        wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_wirer_studio")
         landscape, _slug = wirer.find_landscape(unreal, slug)
         tile = placement.read_heights(unreal, landscape)
         half = tile.sx * (tile.nx - 1) / 2.0
@@ -1562,7 +1739,7 @@ class StudioSession:
         import unreal
 
         scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
-        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+        wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_wirer_studio")
         hills = _load_sibling("ue5_surroundings.py", "aibiome_surroundings_studio")
         landscape, _slug = wirer.find_landscape(unreal, slug)
         slots = slots_override or scatter.read_scatter_slots(unreal, slug)

@@ -61,7 +61,7 @@ botanical_textures = _load_module("ai_biome_composer.core.botanical_textures", C
 tree_skeleton = _load_module("ai_biome_composer.core.tree_skeleton", CORE_DIR / "tree_skeleton.py")
 camera_scoring = _load_module("ai_biome_composer.core.camera_scoring", CORE_DIR / "camera_scoring.py")
 erosion_solver = _load_module("ai_biome_composer.core.erosion_solver", CORE_DIR / "erosion_solver.py")
-nas_index = _load_module("ai_biome_composer.core.index_nas_assets", CORE_DIR / "index_nas_assets.py")
+biome_rules = _load_module("ai_biome_composer.core.biome_rules", CORE_DIR / "biome_rules.py")
 
 export_shell = type(sys)("ai_biome_composer.export")
 export_shell.__path__ = [str(PKG_DIR / "export")]
@@ -71,7 +71,7 @@ ue5_format = _load_module("ai_biome_composer.export.ue5_format", PKG_DIR / "expo
 ue5_import = _load_module("ai_biome_composer.export.ue5_import", PKG_DIR / "export" / "ue5_import.py")
 ue5_material = _load_module("ai_biome_composer.export.ue5_landscape_material", PKG_DIR / "export" / "ue5_landscape_material.py")
 ue5_lighting = _load_module("ai_biome_composer.export.ue5_lighting", PKG_DIR / "export" / "ue5_lighting.py")
-ue5_wirer = _load_module("ai_biome_composer.export.ue5_catalog_wirer", PKG_DIR / "export" / "ue5_catalog_wirer.py")
+ue5_biome_assets = _load_module("ai_biome_composer.export.ue5_biome_assets", PKG_DIR / "export" / "ue5_biome_assets.py")
 ue5_fab_wirer = _load_module("ai_biome_composer.export.ue5_fab_wirer", PKG_DIR / "export" / "ue5_fab_wirer.py")
 ue5_native_pack = _load_module("ai_biome_composer.export.ue5_native_pack", PKG_DIR / "export" / "ue5_native_pack.py")
 ue5_scatter = _load_module("ai_biome_composer.export.ue5_pcg_scatter", PKG_DIR / "export" / "ue5_pcg_scatter.py")
@@ -131,15 +131,26 @@ class TestManifestAndSyntax(unittest.TestCase):
 
 class TestSchemaAndPresets(unittest.TestCase):
     def test_builtin_presets_roundtrip(self):
+        self.assertEqual(len(schema.BUILTIN_PRESETS), 12)
+        matched_biomes = set()
         for preset_id in schema.BUILTIN_PRESETS:
             spec = schema.get_builtin_preset(preset_id)
             self.assertTrue(spec.biome_name)
             self.assertGreaterEqual(len(spec.props), 1)
+            prop_count = len(spec.props)
+            has_explicit_biome = bool(spec.biome_id)
+            notes = spec_validator.validate_and_repair_spec(spec)
+            if has_explicit_biome:
+                self.assertEqual(len(spec.props), prop_count, f"{preset_id} lost props during validation: {notes}")
+            else:
+                self.assertGreaterEqual(len(spec.props), 1)
+            matched_biomes.add(biome_rules.match_biome_id(spec))
             serialized = json.dumps(spec.to_dict())
             restored = schema.BiomeSpec.from_dict(json.loads(serialized))
             self.assertEqual(restored.biome_name, spec.biome_name)
             self.assertEqual(restored.terrain.noise_type, spec.terrain.noise_type)
             self.assertEqual(len(restored.props), len(spec.props))
+        self.assertEqual(matched_biomes, set(biome_rules.list_biome_ids()))
 
     def test_standard_json_schema_conversion(self):
         std = schema.to_standard_json_schema(schema.get_biome_response_schema())
@@ -297,8 +308,10 @@ class TestZipPackaging(unittest.TestCase):
         self.assertIn("ai_biome_composer/export/ue5_import.py", names)
         self.assertIn("ai_biome_composer/export/ue5_landscape_material.py", names)
         self.assertIn("ai_biome_composer/export/ue5_lighting.py", names)
-        self.assertIn("ai_biome_composer/core/index_nas_assets.py", names)
-        self.assertIn("ai_biome_composer/export/ue5_catalog_wirer.py", names)
+        self.assertIn("ai_biome_composer/core/biome_rules.py", names)
+        self.assertIn("ai_biome_composer/core/biome_rules_matrix.json", names)
+        self.assertNotIn("ai_biome_composer/core/index_nas_assets.py", names)
+        self.assertNotIn("ai_biome_composer/export/ue5_catalog_wirer.py", names)
         self.assertIn("ai_biome_composer/export/ue5_fab_wirer.py", names)
         self.assertIn("ai_biome_composer/export/ue5_pcg_scatter.py", names)
         self.assertIn("ai_biome_composer/export/ue5_studio_controller.py", names)
@@ -2899,55 +2912,21 @@ class TestUE5Bridge(unittest.TestCase):
         self.assertIn("Unreal Engine 5", manifest["permissions"]["files"])
 
 
-class TestUE5CatalogWirer(unittest.TestCase):
-    """ue5_catalog_wirer.py / ue5_pcg_scatter.py planning and the v4 landscape material helpers."""
+class TestUE5WirerAndScatter(unittest.TestCase):
+    """ue5_fab_wirer.py / ue5_pcg_scatter.py planning and the v7 landscape material helpers."""
 
-    @staticmethod
-    def _surface(name, layer, *, biome="woodland", domain="nature", res="4K", disp="height_map", complete=True, tiling=0.005):
-        rel = f"{domain}/{biome}/surfaces/{name}" if biome else f"{domain}/surfaces/{name}"
-        maps = {"base_color": f"{rel}/Textures/T_x_{res}_B.png", "normal": f"{rel}/Textures/T_x_{res}_N.png",
-                "orm": f"{rel}/Textures/T_x_{res}_ORM.png", "height": f"{rel}/Textures/T_x_{res}_H.png" if disp == "height_map" else None,
-                "opacity": None, "other": []}
-        return {"asset_id": rel, "asset_type": "surface", "name": name, "domain": domain, "biome": biome,
-                "biomes": [biome] if biome else ["any"], "category": "surfaces", "complete": complete,
-                "landscape_layer": layer, "resolution": res, "displacement_source": disp, "suggested_tiling": tiling,
-                "maps": maps, "rel_path": rel}
-
-    @staticmethod
-    def _model(name, hint, category, *, biome="woodland", domain="nature", variants=(), complete=True):
-        rel = f"{domain}/{biome}/{category}/{name}" if biome else f"{domain}/{category}/{name}"
-        return {"asset_id": rel, "asset_type": "model", "name": name, "domain": domain, "biome": biome,
-                "biomes": [biome] if biome else ["any"], "category": category, "complete": complete,
-                "placement_hint": hint, "import_file": f"{rel}/{name}_High.gltf",
-                "variants": [{"name": v} for v in variants], "rel_path": rel}
-
-    def _catalog(self):
-        assets = [
-            self._surface("ground_b_soil", "Ground"),
-            self._surface("ground_a_dirt", "Ground", disp=None),            # no height map: ranked after height maps
-            self._surface("ground_c_moss", "Ground", res="2K"),             # lower resolution
-            self._surface("ground_0_broken", "Ground", complete=False),     # incomplete: never picked
-            self._surface("path_trail", "Path", tiling=0.003333),
-            self._surface("shoreline_mud", "Shoreline", disp=None),
-            self._surface("forest floor", None),
-            self._surface("ground_alpine_scree", "Ground", biome="alpine"),
-            self._model("boulder_round", "boulder", "rocks"),
-            self._model("cliff_wall", "cliff", "rocks"),
-            self._model("cliff_jagged", "cliff", "rocks", biome=None, domain="shared"),
-            self._model("debris_leaves", "debris", "debris", variants=("SM_lv_VarA", "SM_lv_VarB")),
-            self._model("grass_clumps", "grass", "foliage", variants=("SM_g_VarA", "SM_g_VarB", "SM_g_VarC")),
-            self._model("ledge_roots", "ledge", "debris"),
-            self._model("boulder_alpine", "boulder", "rocks", biome="alpine"),
-        ]
-        return {"schema_version": 1, "generator": "index_nas_assets.py", "root_path": "Z:/Megascans",
-                "content_hash": "sha256:abc", "assets": assets}
-
-    def test_material_v4_height_and_layer_switches(self):
+    def test_material_v7_height_flow_talus_and_layer_switches(self):
         m = ue5_material
-        self.assertEqual(m.MATERIAL_BUILD_VERSION, "6")
+        self.assertEqual(m.MATERIAL_BUILD_VERSION, "7")
         params = {p["name"]: p for p in m.landscape_material_parameters()}
         self.assertIn("DryRoughnessMin", params)
         self.assertIn("DrySpecular", params)
+        self.assertIn("FarTilingScale", params)
+        self.assertIn("TalusBlendStrength", params)
+        self.assertIn("FlowWetnessStrength", params)
+        self.assertIn(m.ENABLE_RVT_PARAM, params)
+        self.assertEqual(m.MASK_PARAMS["flow"], "Mask_Flow")
+        self.assertEqual(m.MASK_PARAMS["talus"], "Mask_Talus")
         self.assertAlmostEqual(params["RockStartNormalZ"]["default"], 0.74)
         self.assertAlmostEqual(params["MacroBlendStrength"]["default"], 0.22)
         self.assertAlmostEqual(params["TextureTintStrength"]["default"], 0.18)
@@ -2962,13 +2941,11 @@ class TestUE5CatalogWirer(unittest.TestCase):
         self.assertEqual(len(m.layer_switch_parameter_names()), 8)
         self.assertTrue(m.default_texture_is_stale("height", ""))
         self.assertFalse(m.default_texture_is_stale("height", "128,128,128"))
-        # Never downgrade: an old pack's importer must not rebuild a newer master.
+        self.assertTrue(m.needs_rebuild("6"))
         self.assertTrue(m.needs_rebuild("5"))
-        self.assertTrue(m.needs_rebuild("4"))
-        self.assertTrue(m.needs_rebuild("3"))
         self.assertTrue(m.needs_rebuild(""))
-        self.assertFalse(m.needs_rebuild("6"))
         self.assertFalse(m.needs_rebuild("7"))
+        self.assertFalse(m.needs_rebuild("8"))
 
         tex = {"base_color": "/Game/B", "normal": "/Game/N", "orm": "/Game/ORM", "height": "/Game/H"}
         w = m.layer_wiring_updates("Ground", tex, 0.0025, "height_map")
@@ -2976,15 +2953,14 @@ class TestUE5CatalogWirer(unittest.TestCase):
                                          "Ground_Height": "/Game/H"})
         self.assertEqual(w["switches"], {"Ground_HeightFromORM": False, "Ground_UseTextures": True})
         self.assertEqual((w["scalars"], w["reset_height"]), ({"Ground_Tiling": 0.0025}, False))
-        w = m.layer_wiring_updates("Path", tex, None, "orm_b")                     # ORDp: height in ORM.B
+        w = m.layer_wiring_updates("Path", tex, None, "orm_b")
         self.assertNotIn("Path_Height", w["textures"])
         self.assertEqual((w["switches"]["Path_HeightFromORM"], w["scalars"], w["reset_height"]), (True, {}, False))
         w = m.layer_wiring_updates("Shoreline", {k: v for k, v in tex.items() if k != "height"}, 0.005, None)
-        self.assertEqual((w["switches"]["Shoreline_HeightFromORM"], w["reset_height"]), (False, True))  # flat, never sinks
+        self.assertEqual((w["switches"]["Shoreline_HeightFromORM"], w["reset_height"]), (False, True))
         self.assertEqual(m.layer_unwired_updates("Cliff")["switches"], {"Cliff_UseTextures": False})
         with self.assertRaises(ValueError):
             m.layer_wiring_updates("Sky", tex, 1.0, None)
-        # Re-imports never write wirer-owned values.
         proj = m.mask_projection_params((0.0, 0.0, 0.0), (100.0, 100.0, 100.0), 505)
         updates = m.active_instance_updates({}, None, proj, {})
         written = set(updates["textures"]) | set(updates["scalars"]) | set(updates["vectors"])
@@ -2995,93 +2971,10 @@ class TestUE5CatalogWirer(unittest.TestCase):
         self.assertIn('"height_switches_preserved"', mat_src)
         self.assertIn('"height_switches_preserved"', _read_modules("export/ue5_import.py"))
 
-    def test_auto_selection_paths_and_warnings(self):
-        plan = ue5_wirer.build_plan(self._catalog(), "woodland")
-        self.assertEqual((plan["domain"], plan["trees_folder"]), ("nature", "/Game/BiomeLibrary/nature/woodland/Trees"))
-        self.assertEqual(plan["ferns_folder"], "/Game/BiomeLibrary/nature/woodland/Ferns")
-        self.assertEqual(plan["layers"]["Ground"]["name"], "ground_b_soil")       # height map + 4K + name
-        self.assertIsNone(plan["layers"]["Cliff"])
-        self.assertEqual(plan["layers"]["Path"]["tiling"], 0.003333)
-        self.assertEqual(plan["layers"]["Shoreline"]["displacement_source"], None)
-        self.assertTrue(any("No complete Cliff surface" in w for w in plan["warnings"]))
-        self.assertTrue(any("shoreline_mud has no height map" in w for w in plan["warnings"]))
-        tex = {t["kind"]: t for t in plan["layers"]["Ground"]["textures"]}
-        self.assertEqual(set(tex), {"base_color", "normal", "orm", "height"})
-        self.assertEqual(tex["height"]["asset"], "/Game/BiomeLibrary/nature/woodland/Surfaces/ground_b_soil/T_ground_b_soil_Height")
-        self.assertEqual((tex["height"]["srgb"], tex["height"]["compression"]), (False, "TC_GRAYSCALE"))
-        self.assertEqual((tex["base_color"]["srgb"], tex["base_color"]["compression"]), (True, "TC_DEFAULT"))
-        self.assertEqual((tex["normal"]["srgb"], tex["normal"]["compression"]), (False, "TC_NORMALMAP"))
-        self.assertEqual((tex["orm"]["srgb"], tex["orm"]["compression"]), (False, "TC_MASKS"))
-        self.assertEqual(Path(tex["base_color"]["source"]), Path("Z:/Megascans/nature/woodland/surfaces/ground_b_soil/Textures/T_x_4K_B.png"))
-        self.assertNotIn("height", {t["kind"] for t in plan["layers"]["Shoreline"]["textures"]})
-
-        models = {m["name"]: m for m in plan["models"]}
-        self.assertEqual(set(models), {"boulder_round", "cliff_wall", "cliff_jagged", "debris_leaves", "grass_clumps"})
-        self.assertEqual(models["cliff_jagged"]["folder"], "/Game/BiomeLibrary/shared/rocks/cliff_jagged")   # shared fallback
-        self.assertEqual(models["grass_clumps"]["folder"], "/Game/BiomeLibrary/nature/woodland/foliage/grass_clumps")
-        self.assertEqual((models["grass_clumps"]["slot"], models["grass_clumps"]["nanite"]), ("GrassMeshes", False))
-        self.assertEqual((models["boulder_round"]["slot"], models["boulder_round"]["nanite"]), ("BoulderMeshes", True))
-        self.assertEqual(models["debris_leaves"]["variants"], ["SM_lv_VarA", "SM_lv_VarB"])
-        self.assertEqual(ue5_wirer.ue_name("forest floor"), "forest_floor")
-        self.assertIn("Cliff      - none (stays procedural)", ue5_wirer.format_plan(plan))
-        with self.assertRaises(ue5_wirer.WirerError):
-            ue5_wirer.build_plan(self._catalog(), "desert")
-
-    def test_manifest_selection(self):
-        cat = self._catalog()
-        manifest = {"biome": "woodland", "layers": {"Ground": "nature/woodland/surfaces/ground_c_moss", "Cliff": None},
-                    "scatter": {"boulder": ["nature/woodland/rocks/boulder_round"], "grass": "nature/woodland/foliage/grass_clumps"}}
-        plan = ue5_wirer.build_plan(cat, "", manifest)
-        self.assertEqual(set(plan["layers"]), {"Ground", "Cliff"})                 # Path/Shoreline untouched
-        self.assertEqual(plan["layers"]["Ground"]["name"], "ground_c_moss")
-        self.assertEqual(sorted(m["name"] for m in plan["models"]), ["boulder_round", "grass_clumps"])
-        bad = [{"layers": {"Ground": "nature/woodland/surfaces/ground_0_broken"}},   # incomplete
-               {"layers": {"Ground": "nature/alpine/surfaces/ground_alpine_scree"}},  # other biome
-               {"layers": {"Ground": "nature/woodland/rocks/boulder_round"}},         # a model
-               {"layers": {"Sky": None}}, {"scatter": {"tree": []}}]
-        for m in bad:
-            with self.assertRaises(ue5_wirer.WirerError, msg=m):
-                ue5_wirer.build_plan(cat, "woodland", m)
-
-    def test_variant_mesh_filter_catalog_and_cli(self):
-        import tempfile
-
-        folder = "/Game/BiomeLibrary/nature/woodland/debris/debris_leaves/rbtpO_tier_1/StaticMeshes"
-        paths = [f"{folder}/{n}" for n in ("SM_rbtpO_VarB", "SM_rbtpO_VarA", "SM_rbtpO_VarA_LOD1", "SM_rbtpO_VarA_LOD2",
-                                           "SM_rbtpO_VarB_LOD2")]
-        self.assertEqual(ue5_wirer.select_variant_meshes(paths, ["SM_rbtpO_VarA", "SM_rbtpO_VarB"]),
-                         [f"{folder}/SM_rbtpO_VarA", f"{folder}/SM_rbtpO_VarB"])
-        self.assertEqual(ue5_wirer.select_variant_meshes(paths, []), [f"{folder}/SM_rbtpO_VarA", f"{folder}/SM_rbtpO_VarB"])
-        self.assertEqual(ue5_wirer.select_variant_meshes(["/Game/X/Rock_High.Rock_High"], ["Missing"]), ["/Game/X/Rock_High.Rock_High"])
-        self.assertEqual(ue5_wirer.default_catalog_path(), ROOT / "catalog" / "asset_catalog.json")
-        opts = ue5_wirer.parse_args(["--biome", "woodland", "--force-reimport", "--no-pcg", "--density-scale", "0.5", "--dry-run"])
-        self.assertEqual((opts["biome"], opts["force_reimport"], opts["pcg"], opts["density_scale"], opts["dry_run"]),
-                         ("woodland", True, False, 0.5, True))
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "asset_catalog.json"
-            with self.assertRaises(ue5_wirer.WirerError):
-                ue5_wirer.load_catalog(p)
-            p.write_text('{"generator": "other"}', encoding="utf-8")
-            with self.assertRaises(ue5_wirer.WirerError):
-                ue5_wirer.load_catalog(p)
-            p.write_text(json.dumps(self._catalog()), encoding="utf-8")
-            import contextlib
-            import io
-
-            with contextlib.redirect_stdout(io.StringIO()) as buf:
-                plan = ue5_wirer.main(["--catalog", str(p), "--biome", "woodland", "--dry-run"])
-            self.assertEqual(plan["layers"]["Ground"]["name"], "ground_b_soil")
-            self.assertIn("Trees: /Game/BiomeLibrary/nature/woodland/Trees", buf.getvalue())
-            src = Path(td) / "src.png"
-            self.assertIsNone(ue5_wirer.source_stamp(src))
-            src.write_bytes(b"1234")
-            self.assertTrue(ue5_wirer.source_stamp(src).startswith("4:"))
-
     def test_pcg_scatter_plan(self):
         sc = ue5_scatter
         self.assertEqual(sc.weighted_entries([["a"], ["b1", "b2", "b3"], [], ["c1", "c2", "c3", "c4", "c5", "c6"]]),
                          [("a", 60), ("b1", 20), ("b2", 20), ("b3", 20)] + [(f"c{i}", 10) for i in range(1, 7)])
-        # Projection from landscape bounds equals the material's texel-exact projection.
         settings = ue5_format.compute_ue5_landscape_settings(1009, -80.0, 80.0, -80.0, 80.0, 0.0, 30.0)
         actor, scale = settings["actor_location_cm"], settings["scale_cm"]
         from_mat = ue5_material.mask_projection_params(actor, scale, 1009)
@@ -3099,9 +2992,9 @@ class TestUE5CatalogWirer(unittest.TestCase):
                  "CliffMeshes": {"entries": []}}
         plan = sc.scatter_plan("alpine", slots, water_z_cm=660.0, path_mask="/Game/AIBiome/alpine/T_alpine_Mask_Path",
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
-        self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", *["GrassMeshes"] * 3])   # empty slots dropped
+        self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", *["GrassMeshes"] * 3])
         tree, grass, *farther = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "19")
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "20")
         self.assertTrue({"TreeMeshes", "CliffMeshes", "BoulderMeshes", "DeadwoodMeshes"}.issubset(sc.SOLID_SLOTS))
         self.assertTrue(tree["collision"])
         self.assertFalse(grass.get("collision"))
@@ -3109,9 +3002,9 @@ class TestUE5CatalogWirer(unittest.TestCase):
         self.assertEqual(grass["scale"], ((1.05, 1.05, 1.05), (1.55, 1.55, 1.55)))
         self.assertFalse(grass["self_prune"])
         ends = [b["cull_distance"][1] for b in (grass, *farther)]
-        self.assertEqual(ends, sorted(set(ends)))                                                  # cover thins in steps
-        self.assertEqual(len({b["seed"] for b in plan["branches"]}), 4)                             # no plant twice
-        self.assertEqual({b["gap_seed"] for b in (grass, *farther)}, {grass["seed"]})               # clearings line up
+        self.assertEqual(ends, sorted(set(ends)))
+        self.assertEqual(len({b["seed"] for b in plan["branches"]}), 4)
+        self.assertEqual({b["gap_seed"] for b in (grass, *farther)}, {grass["seed"]})
         self.assertFalse(grass["cast_shadow"])
         self.assertFalse(grass["affect_distance_field"])
         self.assertFalse(grass["visible_in_ray_tracing"])
@@ -3125,7 +3018,7 @@ class TestUE5CatalogWirer(unittest.TestCase):
         self.assertEqual(sc.volume_label("alpine"), "AI_Biome_alpine_PCG_Scatter")
         again = sc.scatter_plan("alpine", slots, water_z_cm=660.0, path_mask="/Game/AIBiome/alpine/T_alpine_Mask_Path",
                                 projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
-        self.assertEqual(plan["signature"], again["signature"])                                    # idempotent
+        self.assertEqual(plan["signature"], again["signature"])
         dry = sc.scatter_plan("alpine", slots, water_z_cm=None, path_mask=None, projection=from_mat,
                               z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertNotEqual(dry["signature"], plan["signature"])
@@ -3137,44 +3030,43 @@ class TestUE5CatalogWirer(unittest.TestCase):
         looks = {"/Game/G1": ["/Game/M"]}
         dressed = sc.scatter_plan("alpine", {"GrassMeshes": {**slots["GrassMeshes"], "density": 0.1, "looks": looks}},
                                   water_z_cm=None, path_mask=None, projection=None, z_range_cm=(0.0, 1.0))
-        back, _scale = sc.slots_from_record(sc.slots_record(dressed))                             # a re-scatter keeps both
+        back, _scale = sc.slots_from_record(sc.slots_record(dressed))
         self.assertEqual((back["GrassMeshes"]["density"], back["GrassMeshes"]["looks"]), (0.1, looks))
         for slot in sc.SLOT_ORDER:
             lo, hi = sc.SLOT_RULES[slot]["normal_z"]
             self.assertLess(lo, hi)
-        self.assertLess(sc.SLOT_RULES["CliffMeshes"]["normal_z"][1], sc.SLOT_RULES["GrassMeshes"]["normal_z"][0])  # cliffs on steep ground
+        self.assertLess(sc.SLOT_RULES["CliffMeshes"]["normal_z"][1], sc.SLOT_RULES["GrassMeshes"]["normal_z"][0])
 
     def test_wirer_modules_load_without_unreal(self):
-        for rel in ("export/ue5_catalog_wirer.py", "export/ue5_fab_wirer.py", "export/ue5_pcg_scatter.py", "export/ue5_lighting.py"):
+        for rel in ("export/ue5_fab_wirer.py", "export/ue5_pcg_scatter.py", "export/ue5_lighting.py"):
             tree = ast.parse(_read_modules(rel))
             top = {a.name.split(".")[0] for n in tree.body if isinstance(n, ast.Import) for a in n.names}
             top |= {(n.module or "").split(".")[0] for n in tree.body if isinstance(n, ast.ImportFrom)}
             self.assertFalse(top & {"unreal", "bpy", "numpy"}, rel)
             self.assertFalse(any(isinstance(n, ast.ImportFrom) and n.level for n in ast.walk(tree)), rel)
-        src = _read_modules("export/ue5_catalog_wirer.py")
-        for needle in ("AssetImportTask", "nanite_settings", "set_material_instance_static_switch_parameter_value",
-                       "delete_directory(m[\"folder\"])", "engine cone proxy", "/Engine/BasicShapes/Cone",
-                       "points_to_create", "instance_end_cull_distance", "affect_distance_field_lighting"):
-            self.assertIn(needle, src + _read_modules("export/ue5_pcg_scatter.py"))
-        # Read-only on the NAS: nothing in the wirer or lighting helper writes, renames or deletes files on disk.
-        for forbidden in ("write_text(", "write_bytes(", "os.remove", "unlink(", "rename(", "shutil", "open("):
-            self.assertNotIn(forbidden, src)
-            self.assertNotIn(forbidden, _read_modules("export/ue5_lighting.py"))
+        src = _read_modules("export/ue5_fab_wirer.py") + _read_modules("export/ue5_pcg_scatter.py")
+        for needle in ("nanite_settings", "set_material_instance_static_switch_parameter_value",
+                       "/Engine/BasicShapes/Cone", "points_to_create", "instance_end_cull_distance",
+                       "affect_distance_field_lighting"):
+            self.assertIn(needle, src)
+        self.assertNotIn("write_text(", _read_modules("export/ue5_lighting.py"))
 
     def test_ue5_lighting_plan_and_cli_flags(self):
         defaults = ue5_lighting.lighting_plan(None, biome_name="woodland")
         self.assertEqual(defaults["sun_pitch_deg"], -20.0)
-        self.assertEqual(defaults["sun_intensity_lux"], 8.5)
-        self.assertEqual(defaults["fog_density"], 0.015)
-        self.assertEqual(defaults["exposure_bias"], 0.35)
-        self.assertEqual((defaults["exposure_min_ev100"], defaults["exposure_max_ev100"]), (0.0, 2.0))
+        self.assertEqual(defaults["sun_intensity_lux"], 100000.0)
+        self.assertEqual(defaults["sun_temperature_k"], 5800.0)
+        self.assertGreaterEqual(defaults["exposure_min_ev100"], 4.5)
+        self.assertLessEqual(defaults["exposure_max_ev100"], 15.5)
+        self.assertTrue(defaults["sky_light_real_time_capture"])
+        self.assertTrue(defaults["volumetric_fog"])
 
         clamped = ue5_lighting.lighting_plan({
             "biome_name": "Alpine",
             "atmosphere": {
                 "sun_elevation_deg": 75.0,
                 "sun_rotation_deg": -90.0,
-                "sun_intensity": 2.0,
+                "sun_lux": 250000.0,
                 "fog_density": 0.02,
                 "fog_height_falloff": 1.5,
                 "exposure": -3.0,
@@ -3182,60 +3074,13 @@ class TestUE5CatalogWirer(unittest.TestCase):
         })
         self.assertEqual(clamped["sun_pitch_deg"], -38.0)
         self.assertEqual(clamped["sun_yaw_deg"], 270.0)
-        self.assertEqual(clamped["sun_intensity_lux"], 11.0)
+        self.assertEqual(clamped["sun_intensity_lux"], 110000.0)
         self.assertEqual(clamped["fog_density"], 0.035)
         self.assertEqual(clamped["fog_height_falloff"], 0.85)
-        self.assertEqual(clamped["exposure_bias"], -0.8)
-
+        self.assertEqual(clamped["exposure_bias"], -1.0)
         self.assertFalse(ue5_import.parse_args(["--no-lighting"])["lighting"])
         self.assertTrue(ue5_import.parse_args([])["lighting"])
-        self.assertFalse(ue5_wirer.parse_args(["--no-lighting"])["lighting"])
-        self.assertTrue(ue5_wirer.parse_args([])["lighting"])
         self.assertIn('UE_LIGHTING_SCRIPT_NAME = "ue5_lighting.py"', _read_modules("export/ue5_exporter.py"))
-
-    def test_wirer_patch_filter_and_dry_ground_preference(self):
-        patch_named = {**self._model("debris_rocky_dirt_patch", "debris", "debris"),
-                       "tags": ["rocky", "dirt", "patch"],
-                       "dimensions_m": {"width": 3.45, "depth": 2.06, "height": 0.36},
-                       "bounds_m": {"min": [-1.7, -0.01, -1.0], "max": [1.7, 0.35, 1.0]}}
-        flat_disc = {**self._model("debris_mossy_pebble_mound", "debris", "debris"),
-                     "tags": ["mossy", "pebble", "mound"],
-                     "dimensions_m": {"width": 1.58, "depth": 1.35, "height": 0.17},
-                     "bounds_m": {"min": [-0.79, -0.002, -0.68], "max": [0.79, 0.17, 0.68]}}
-        cluster_3d = {**self._model("debris_mossy_rock_cluster", "debris", "debris"),
-                      "tags": ["mossy", "rock", "cluster"],
-                      "dimensions_m": {"width": 3.03, "depth": 1.60, "height": 0.28},
-                      "bounds_m": {"min": [-1.51, -0.0485, -0.76], "max": [1.52, 0.23, 0.85]}}
-        leaves = {**self._model("debris_scattered_fallen_leaves", "debris", "debris"),
-                  "tags": ["scattered", "fallen", "leaves"],
-                  "orm_layout": "ao_roughness_translucency",
-                  "dimensions_m": {"width": 1.69, "depth": 1.69, "height": 0.085},
-                  "bounds_m": {"min": [-0.83, -0.04, -0.84], "max": [0.86, 0.04, 0.85]}}
-        self.assertTrue(ue5_wirer.is_flat_ground_patch(patch_named))
-        self.assertTrue(ue5_wirer.is_flat_ground_patch(flat_disc))
-        self.assertFalse(ue5_wirer.is_flat_ground_patch(cluster_3d))
-        self.assertFalse(ue5_wirer.is_flat_ground_patch(leaves))
-
-        cat = self._catalog()
-        cat["assets"] = [a for a in cat["assets"] if a["name"] not in {"debris_leaves", "ground_b_soil"}] + [
-            patch_named, flat_disc, cluster_3d, leaves,
-            self._surface("ground_a_damp_soil", "Ground"),
-            self._surface("ground_b_dry_moss", "Ground"),
-            self._surface("shoreline_a_wet_mud", "Shoreline"),
-        ]
-        plan = ue5_wirer.build_plan(cat, "woodland")
-        self.assertEqual(plan["layers"]["Ground"]["name"], "ground_b_dry_moss")
-        self.assertEqual(plan["layers"]["Shoreline"]["name"], "shoreline_a_wet_mud")
-        debris_names = {m["name"] for m in plan["models"] if m["slot"] == "DebrisMeshes"}
-        self.assertEqual(debris_names, {"debris_mossy_rock_cluster", "debris_scattered_fallen_leaves"})
-        self.assertTrue(any("Skipped flat ground-patch cutout" in w for w in plan["warnings"]))
-
-        # Explicit manifest still allows placing any ground patch directly.
-        explicit = ue5_wirer.build_plan(cat, "woodland", {
-            "layers": {"Ground": "nature/woodland/surfaces/ground_a_damp_soil"},
-            "scatter": {"debris": [patch_named["asset_id"]]},
-        })
-        self.assertEqual([m["name"] for m in explicit["models"]], ["debris_rocky_dirt_patch"])
 
     def test_native_numpy_heightfield_and_pack_without_blender(self):
         import tempfile
@@ -3248,16 +3093,20 @@ class TestUE5CatalogWirer(unittest.TestCase):
                 )
                 pack_dir = Path(summary["output_dir"])
                 self.assertTrue((pack_dir / "heightmap.png").is_file())
-                for stem in ("path", "shoreline", "clearing", "slope", "moisture"):
+                for stem in ("path", "shoreline", "clearing", "slope", "moisture", "flow", "talus", "wear", "curvature"):
                     self.assertTrue((pack_dir / f"mask_{stem}.png").is_file())
                 for script in ("import_to_unreal.py", "ue5_landscape_material.py", "ue5_lighting.py"):
                     self.assertTrue((pack_dir / script).is_file())
                 hdr = ue5_format.read_png_header((pack_dir / "heightmap.png").read_bytes())
                 self.assertEqual((hdr["width"], hdr["height"], hdr["bit_depth"]), (505, 505, 16))
                 layout = ue5_import.load_layout(pack_dir)
+                self.assertTrue(layout.get("biome_id"))
                 plan = ue5_import.build_import_plan(layout, pack_dir)
                 self.assertEqual(plan["landscape"]["resolution"], 505)
-                self.assertEqual(set(plan["masks"]), {"path", "shoreline", "clearing", "slope", "moisture"})
+                self.assertEqual(
+                    set(plan["masks"]),
+                    {"path", "shoreline", "clearing", "slope", "moisture", "flow", "talus", "wear", "curvature"},
+                )
 
     def test_ue5_fab_wirer_classification_and_purity(self):
         tex = ue5_fab_wirer.classify_surface_textures([
@@ -3285,296 +3134,6 @@ class TestUE5CatalogWirer(unittest.TestCase):
         self.assertEqual(plan["layers"]["Cliff"]["displacement_source"], "height_map")
         self.assertEqual(plan["slots"]["FernMeshes"], ["/Game/Fab/Fern/SM_Fern_A"])
         self.assertTrue(plan["disable_foliage_nanite"])
-
-
-class TestNasAssetIndexer(unittest.TestCase):
-    """index_nas_assets.py against a synthetic Fab/Megascans library (never the real NAS)."""
-
-    FAB_ROOT_MATRIX = [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1]          # real Fab "High" export
-    FAB_CM_MATRIX = [0.01, 0, 0, 0, 0, 0, 0.01, 0, 0, -0.01, 0, 0, 0, 0, 0, 1]
-    ZUP_TO_YUP = [-0.7071068, 0.0, 0.0, 0.7071068]                                  # Quixel plant node rotation
-
-    @staticmethod
-    def _gltf_doc(nodes, meshes, roots):
-        accessors, gl_meshes = [], []
-        for lo, hi, tris in meshes:
-            accessors.append({"count": 3, "type": "VEC3", "componentType": 5126, "min": lo, "max": hi})
-            accessors.append({"count": tris * 3, "type": "SCALAR", "componentType": 5125})
-            gl_meshes.append({"primitives": [{"attributes": {"POSITION": len(accessors) - 2}, "indices": len(accessors) - 1}]})
-        return {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": roots}], "nodes": nodes,
-                "meshes": gl_meshes, "accessors": accessors}
-
-    @staticmethod
-    def _glb_bytes(doc):
-        import struct
-
-        js = json.dumps(doc).encode("utf-8")
-        js += b" " * (-len(js) % 4)
-        binary = b"\x00" * 4
-        body = struct.pack("<II", len(js), 0x4E4F534A) + js + struct.pack("<II", len(binary), 0x004E4942) + binary
-        return struct.pack("<4sII", b"glTF", 2, 12 + len(body)) + body
-
-    def _library(self, root: Path) -> None:
-        def touch(rel, data=b""):
-            p = root / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
-
-        # Quixel-style surface with sidecar, separate _H height map and a lower-res duplicate
-        mud = "nature/woodland/surfaces/ground_soft_mud_qx7abcd"
-        for code in ("B", "N", "ORM", "H"):
-            touch(f"{mud}/Textures/T_qx7abcd_4K_{code}.png")
-        touch(f"{mud}/Textures/T_qx7abcd_2K_B.png")
-        touch(f"{mud}/qx7abcd_tier_1.gltf", json.dumps(self._gltf_doc([{"mesh": 0}], [([-1, 0, -1], [1, 0, 1], 2)], [0])))
-        touch(f"{mud}/qx7abcd.json", json.dumps({
-            "id": "qx7abcd", "name": "Soft Mud", "assetCategories": {"surface": {"ground": {"mud": {}}}},
-            "semanticTags": {"asset_type": "surface", "maxSize": 2}, "tags": ["Mud", "Wet", "mud"],
-            "environment": {"biome": "temperate", "region": "Europe"}}))
-        # ORDp surface (height in ORM.B), opacity -> decal, no sidecar
-        for code in ("BaseColor", "Normal", "ORDp", "Opacity"):
-            touch(f"nature/woodland/surfaces/cliff_basalt_columns/T_zz9k_2K_{code}.png")
-        # Incomplete surface: albedo only, folder name with a space and no layer prefix
-        touch("nature/woodland/surfaces/forest floor/textures/Forest_Floor_tq9x_High_2K_albedo.jpeg")
-        # Fab "High" boulder: cm source under 0.01 matrices
-        boulder = "nature/woodland/rocks/boulder_mossy_round"
-        nodes = [{"name": "FAB converted model", "matrix": self.FAB_ROOT_MATRIX, "children": [1]},
-                 {"name": "Boulder.fbx", "matrix": self.FAB_CM_MATRIX, "children": [2]},
-                 {"name": "wfx123_LOD0_TIER1_000", "mesh": 0}]
-        touch(f"{boulder}/Mossy_Boulder_wfx123_High.gltf",
-              json.dumps(self._gltf_doc(nodes, [([-100, -25, -50], [100, 75, 50], 500)], [0])))
-        touch(f"{boulder}/Mossy_Boulder_wfx123_High.bin", b"\x00" * 8)
-        for kind in ("albedo.jpeg", "normal.jpeg", "orm.png"):
-            touch(f"{boulder}/textures/Mossy_Boulder_wfx123_High_4K_{kind}")
-        # Quixel plant: Z-up meshes under rotations, two variants + an LOD, nonUE duplicate
-        leaves = "nature/woodland/debris/debris_fallen_leaves"
-        rot = {"rotation": self.ZUP_TO_YUP, "scale": [0.01, 0.01, 0.01]}
-        doc = self._gltf_doc(
-            [dict(rot, name="SM_lv1x_VarA", mesh=0), dict(rot, name="SM_lv1x_VarA_LOD1", mesh=1),
-             dict(rot, name="SM_lv1x_VarB", mesh=2)],
-            [([-80, -80, -4], [80, 80, 4], 100), ([-80, -80, -4], [80, 80, 4], 50), ([-40, -50, -3], [40, 50, 3], 30)],
-            [0, 1, 2])
-        touch(f"{leaves}/lv1x_tier_1.gltf", json.dumps(doc))
-        touch(f"{leaves}/standard/lv1x_tier_1_nonUE.gltf", json.dumps(doc))
-        for code in ("B-O", "N-T", "ORT", "Billboard_B-O"):
-            touch(f"{leaves}/Textures/T_lv1x_4K_{code}.png")
-        # Unreadable glTF
-        touch("nature/woodland/rocks/cliff_broken_slab/slab.gltf", "{not json")
-        # Shared standalone GLB with embedded texture
-        glb = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
-               "nodes": [{"name": "stump", "mesh": 0, "translation": [5, 0, 0]}],
-               "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
-               "accessors": [{"count": 30, "type": "VEC3", "componentType": 5126, "min": [-0.3, 0, -0.3], "max": [0.3, 0.5, 0.3]}],
-               "images": [{"bufferView": 0, "mimeType": "image/png"}]}
-        touch("shared/props/stump_old_oak_ab12cd_High.glb", self._glb_bytes(glb))
-        touch("shared/props/readme.txt", "not an asset")
-        (root / "nature/woodland/foliage").mkdir(parents=True)
-        touch("nature/woodland/rocks/.hidden/junk.gltf", "{}")
-        touch("#recycle/old.glb", b"junk")
-
-    def _build(self, td):
-        root = Path(td) / "Megascans"
-        self._library(root)
-        return root, nas_index.build_catalog(root)
-
-    def test_texture_classification_and_tags(self):
-        c = nas_index.classify_texture
-        self.assertEqual(c("T_xdfeahp_4K_B.png"), {"kind": "base_color", "resolution": "4K", "billboard": False})
-        self.assertEqual(c("Rock_xlnm_High_4K_albedo.jpeg")["kind"], "base_color")
-        self.assertEqual(c("Rock_xlnm_High_4K_normal.jpeg")["kind"], "normal")
-        self.assertEqual(c("Rock_xlnm_High_8K_orm.png"), {"kind": "orm", "resolution": "8K", "billboard": False})
-        self.assertEqual(c("T_x_2K_ORDp.png")["kind"], "ordp")
-        self.assertEqual(c("T_x_4K_H.png")["kind"], "height")
-        self.assertEqual(c("T_x_4K_Displacement.exr")["kind"], "height")
-        self.assertEqual(c("T_x_4K_B-O.png")["kind"], "base_color_opacity")
-        self.assertTrue(c("T_x_4K_Billboard_N-T.png")["billboard"])
-        self.assertEqual(c("x_BC.tga")["kind"], "base_color")
-        self.assertEqual(c("x_D.png")["kind"], "base_color")
-        self.assertEqual(c("x_Opacity.png")["kind"], "opacity")
-        self.assertIsNone(c("rock.bin"))
-        self.assertEqual(nas_index.semantic_tags("ground_forest_twigs_debris_xdfddec", {"xdfddec"}, "ground"),
-                         ["forest", "twigs", "debris"])
-        self.assertEqual(nas_index.semantic_tags("Mossy_Rocks_tjmudcfda_High", {"tjmudcfda"}, None), ["mossy", "rocks"])
-        self.assertEqual(nas_index.fab_id_from_filenames(["T_xdfeahp_4K_B.png", "xdfeahp_tier_1.gltf"]), "xdfeahp")
-        self.assertEqual(nas_index.fab_id_from_filenames(["Forest_Rock_M_03_xlnmdass_High.gltf"]), "xlnmdass")
-        self.assertEqual([nas_index.size_tier(d) for d in (0.99, 1.0, 4.0, 4.01)],
-                         ["small_scatter", "medium_prop", "medium_prop", "large_structure"])
-        self.assertEqual(nas_index.suggested_tiling(4.0), 0.0025)
-        self.assertIsNone(nas_index.suggested_tiling(None))
-        self.assertIn("boulder", nas_index.PLACEMENT_PREFIXES)
-        for hint in ("rock", "log", "stump"):
-            self.assertIn(hint, nas_index.PLACEMENT_PREFIXES)
-
-    def test_surfaces(self):
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as td:
-            _, cat = self._build(td)
-            assets = {a["asset_id"]: a for a in cat["assets"]}
-            mud = assets["nature/woodland/surfaces/ground_soft_mud_qx7abcd"]
-            self.assertEqual((mud["asset_type"], mud["landscape_layer"], mud["fab_id"]), ("surface", "Ground", "qx7abcd"))
-            self.assertEqual(mud["tags"], ["soft", "mud"])
-            self.assertEqual(mud["source_tags"], ["mud", "wet"])
-            self.assertEqual((mud["display_name"], mud["resolution"]), ("Soft Mud", "4K"))
-            self.assertEqual((mud["physical_size_m"], mud["suggested_tiling"]), (2.0, 0.005))
-            self.assertTrue(mud["maps"]["base_color"].endswith("T_qx7abcd_4K_B.png"))  # 4K beats 2K
-            self.assertIn({"type": "base_color", "file": mud["rel_path"] + "/Textures/T_qx7abcd_2K_B.png"}, mud["maps"]["other"])
-            self.assertEqual((mud["orm_layout"], mud["displacement_source"], mud["has_nanite_displacement"]),
-                             ("ao_roughness_metallic", "height_map", True))
-            self.assertTrue(mud["preview_mesh"].endswith("qx7abcd_tier_1.gltf"))
-            self.assertEqual(mud["sidecar"]["categories"], ["surface", "ground", "mud"])
-            self.assertEqual(mud["biomes"], ["woodland"])
-            self.assertTrue(mud["complete"])
-
-            basalt = assets["nature/woodland/surfaces/cliff_basalt_columns"]
-            self.assertEqual((basalt["landscape_layer"], basalt["orm_layout"], basalt["displacement_source"]),
-                             ("Cliff", "ao_roughness_displacement", "orm_b"))
-            self.assertTrue(basalt["is_potential_decal"])
-            self.assertIsNone(basalt["suggested_tiling"])
-
-            floor = assets["nature/woodland/surfaces/forest floor"]
-            self.assertIsNone(floor["landscape_layer"])
-            self.assertFalse(floor["complete"])
-            self.assertIn({"level": "warning", "message": "missing normal map"}, floor["issues"])
-
-    def test_models_bounds_variants_and_glb(self):
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as td:
-            _, cat = self._build(td)
-            assets = {a["asset_id"]: a for a in cat["assets"]}
-            boulder = assets["nature/woodland/rocks/boulder_mossy_round"]
-            self.assertEqual((boulder["placement_hint"], boulder["fab_id"], boulder["format"]), ("boulder", "wfx123", "gltf"))
-            self.assertEqual(boulder["dimensions_m"], {"width": 2.0, "depth": 1.0, "height": 1.0})  # cm x 0.01 matrices
-            self.assertEqual(boulder["bounds_m"], {"min": [-1.0, -0.25, -0.5], "max": [1.0, 0.75, 0.5]})
-            self.assertEqual((boulder["size_tier"], boulder["triangle_count"]), ("medium_prop", 500))
-            self.assertEqual(boulder["tags"], ["mossy", "round"])
-            self.assertEqual(boulder["display_name"], "Mossy Boulder")
-            self.assertTrue(boulder["complete"])
-
-            leaves = assets["nature/woodland/debris/debris_fallen_leaves"]
-            self.assertEqual(leaves["dimensions_m"], {"width": 1.6, "depth": 1.6, "height": 0.08})  # Z-up rotated to Y-up
-            self.assertEqual((leaves["triangle_count"], leaves["lod_count"], leaves["mesh_count"]), (130, 2, 3))
-            self.assertEqual([v["name"] for v in leaves["variants"]], ["SM_lv1x_VarA", "SM_lv1x_VarB"])
-            self.assertEqual(leaves["variants"][1]["dimensions_m"], {"width": 0.8, "depth": 1.0, "height": 0.06})
-            self.assertEqual(leaves["variants"][1]["size_tier"], "medium_prop")
-            self.assertTrue(leaves["import_file"].endswith("debris_fallen_leaves/lv1x_tier_1.gltf"))
-            self.assertEqual(leaves["alternate_files"], [leaves["rel_path"] + "/standard/lv1x_tier_1_nonUE.gltf"])
-            self.assertEqual(leaves["orm_layout"], "ao_roughness_translucency")
-            self.assertTrue(leaves["maps"]["base_color"].endswith("T_lv1x_4K_B-O.png"))  # billboard never chosen
-
-            stump = assets["shared/props/stump_old_oak_ab12cd_High"]
-            self.assertEqual((stump["domain"], stump["biome"], stump["biomes"]), ("shared", None, ["any"]))
-            self.assertEqual((stump["placement_hint"], stump["fab_id"], stump["format"]), ("stump", "ab12cd", "glb"))
-            self.assertEqual(stump["dimensions_m"], {"width": 0.6, "depth": 0.6, "height": 0.5})
-            self.assertEqual((stump["size_tier"], stump["embedded_textures"]), ("small_scatter", 1))
-            self.assertEqual(stump["tags"], ["old", "oak"])
-            self.assertTrue(stump["complete"])
-
-            broken = assets["nature/woodland/rocks/cliff_broken_slab"]
-            self.assertFalse(broken["complete"])
-            self.assertTrue(any("unreadable gltf" in i["message"] for i in broken["issues"]))
-            with self.assertRaises(ValueError):
-                bad = Path(td) / "bad.glb"
-                bad.write_bytes(b"NOPE" + b"\x00" * 16)
-                nas_index.read_gltf_json(bad)
-
-    def test_catalog_summary_order_and_skips(self):
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as td:
-            root, cat = self._build(td)
-            self.assertEqual(cat["schema_version"], 1)
-            self.assertEqual(cat["root_path"], str(root).replace("\\", "/"))
-            ids = [a["asset_id"] for a in cat["assets"]]
-            self.assertEqual(ids, sorted(ids, key=str.lower))
-            self.assertEqual(len(ids), 7)                       # hidden, #recycle, readme, empty foliage skipped
-            s = cat["summary"]
-            self.assertEqual(s["by_type"], {"model": 4, "surface": 3})
-            self.assertEqual(s["by_biome"], {"any": 1, "woodland": 6})
-            self.assertEqual(s["by_category"]["shared/any/props"], 1)
-            self.assertEqual(s["by_landscape_layer"], {"Cliff": 1, "Ground": 1, "None": 1})
-            self.assertEqual(s["incomplete"], 2)
-            self.assertEqual(s["duplicate_fab_ids"], {})
-            self.assertTrue(cat["content_hash"].startswith("sha256:"))
-            self.assertEqual(cat["content_hash"], nas_index.content_hash(cat))
-
-    def test_read_only_idempotent_writes_and_cli(self):
-        import contextlib
-        import io
-        import os
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td) / "Megascans"
-            self._library(root)
-
-            def snapshot():
-                return {str(p): (p.stat().st_size, p.stat().st_mtime_ns) for p in root.rglob("*")}
-
-            before = snapshot()
-            out = Path(td) / "out" / "asset_catalog.json"
-            with contextlib.redirect_stdout(io.StringIO()) as buf:
-                self.assertEqual(nas_index.main(["--root", str(root), "--dry-run"]), 0)
-            self.assertIn("Total assets indexed: 7", buf.getvalue())
-            self.assertFalse(out.exists())
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(nas_index.main(["--root", str(root), "--out", str(out)]), 0)
-                self.assertEqual(nas_index.main(["--root", str(root), "--out", str(out), "--strict"]), 1)
-            self.assertEqual(snapshot(), before, "the library must never be modified")
-
-            first = out.read_bytes()
-            os.utime(out, (1, 1))
-            from datetime import datetime, timezone
-
-            later = nas_index.build_catalog(root, now=datetime(2030, 1, 1, tzinfo=timezone.utc))
-            self.assertFalse(nas_index.write_catalog(later, out))           # same content -> untouched
-            self.assertEqual(out.read_bytes(), first)
-            self.assertEqual(out.stat().st_mtime_ns, 1_000_000_000)
-
-            (root / "nature/woodland/rocks/boulder_mossy_round/textures/Mossy_Boulder_wfx123_High_8K_albedo.jpeg").write_bytes(b"")
-            changed = nas_index.build_catalog(root)
-            self.assertNotEqual(changed["content_hash"], later["content_hash"])
-            self.assertTrue(nas_index.write_catalog(changed, out))
-
-            foreign = Path(td) / "foreign.json"
-            foreign.write_text('{"id": "qx7abcd"}', encoding="utf-8")
-            with self.assertRaises(nas_index.CatalogError):
-                nas_index.write_catalog(changed, foreign)
-            self.assertEqual(foreign.read_text(encoding="utf-8"), '{"id": "qx7abcd"}')
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(nas_index.main(["--root", str(Path(td) / "missing"), "--dry-run"]), 2)
-
-    def test_foliage_placement_hints(self):
-        import tempfile
-
-        for hint in ("grass", "fern", "shrub", "flower", "bush", "tree"):
-            self.assertIn(hint, nas_index.PLACEMENT_PREFIXES)
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td) / "Megascans"
-            rot = {"rotation": self.ZUP_TO_YUP, "scale": [0.01, 0.01, 0.01]}
-            for folder, fid in (("grass_short_mixed_clumps", "gr1x"), ("fern_lady_fronds", "fn2x"), ("mossy_weeds", "mw3x")):
-                base = root / "nature/woodland/foliage" / folder
-                (base / "Textures").mkdir(parents=True)
-                doc = self._gltf_doc([dict(rot, name=f"SM_{fid}_VarA", mesh=0)], [([-30, -30, 0], [30, 30, 40], 80)], [0])
-                (base / f"{fid}_tier_1.gltf").write_text(json.dumps(doc), encoding="utf-8")
-                for code in ("B-O", "N-T", "ORT"):
-                    (base / "Textures" / f"T_{fid}_4K_{code}.png").write_bytes(b"")
-            assets = {a["name"]: a for a in nas_index.build_catalog(root)["assets"]}
-            self.assertEqual(assets["grass_short_mixed_clumps"]["placement_hint"], "grass")
-            self.assertEqual(assets["grass_short_mixed_clumps"]["tags"], ["short", "mixed", "clumps"])
-            self.assertEqual(assets["fern_lady_fronds"]["placement_hint"], "fern")
-            self.assertIsNone(assets["mossy_weeds"]["placement_hint"])
-
-    def test_indexer_is_stdlib_only(self):
-        tree = ast.parse((CORE_DIR / "index_nas_assets.py").read_text(encoding="utf-8"))
-        stdlib = {"__future__", "argparse", "hashlib", "json", "math", "os", "re", "struct", "sys", "collections",
-                  "datetime", "pathlib", "typing"}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                self.assertTrue({a.name.split(".")[0] for a in node.names} <= stdlib)
-            elif isinstance(node, ast.ImportFrom):
-                self.assertEqual(node.level, 0, "no package-relative imports (must run standalone in UE)")
-                self.assertIn((node.module or "").split(".")[0], stdlib)
 
 
 class TestUE5StudioController(unittest.TestCase):
@@ -4189,7 +3748,7 @@ class TestUE5StudioUI(unittest.TestCase):
         env = self._open()
 
         def _nothing(slug=None):
-            raise ue5_wirer.WirerError("Run import_to_unreal.py first.")
+            raise ue5_fab_wirer.WirerError("Run import_to_unreal.py first.")
 
         env.ui.session.scan_level = _nothing
         env.widgets["btn_scan"].on_clicked.broadcast()
@@ -4799,6 +4358,122 @@ class TestScatterWatch(unittest.TestCase):
     def test_gives_up_honestly(self):
         executed, done = self._run(99)
         self.assertEqual((len(executed), done), (3, [None]))
+
+
+class TestResearchMatrixAndFabBOM(unittest.TestCase):
+    """Ecology rules matrix, 8-group BOM generation, Fab controller wrappers, and matrix-driven PCG."""
+
+    def test_biome_rules_matrix_units_and_matching(self):
+        ids = biome_rules.list_biome_ids()
+        self.assertEqual(len(ids), 10)
+        docs_matrix = json.loads((ROOT / "docs" / "research" / "biome_rules_matrix.json").read_text(encoding="utf-8"))
+        core_matrix = json.loads((CORE_DIR / "biome_rules_matrix.json").read_text(encoding="utf-8"))
+        self.assertEqual(docs_matrix, core_matrix)
+        self.assertEqual(biome_rules.density_per_100m2_to_per_m2(22.0), 0.22)
+        lo, hi = biome_rules.slope_deg_to_normal_z_range((0.0, 25.0))
+        self.assertAlmostEqual(lo, math.cos(math.radians(25.0)), places=4)
+        self.assertAlmostEqual(hi, 1.0, places=4)
+        self.assertEqual(biome_rules.treeline_elevation_cm(13.2), 100000.0)
+        self.assertEqual(biome_rules.treeline_elevation_cm(5.0), 0.0)
+        self.assertEqual(biome_rules.match_biome_id("Red sandstone canyon and desert mesas"), "arid_desert")
+        self.assertEqual(biome_rules.match_biome_id("Icelandic black sand volcanic basalt highlands"), "volcanic_highlands")
+        self.assertTrue(biome_rules.is_archetype_forbidden("Tropical Palm Tree", "boreal_taiga"))
+        self.assertFalse(biome_rules.is_archetype_forbidden("Norway Spruce", "boreal_taiga"))
+
+        spec = schema.BiomeSpec.from_dict(schema.BUILTIN_PRESETS["DESERT_RUINS"])
+        spec.biome_id = ""
+        spec.props.append(schema.PropLayerSpec(name="Tropical Palm Canopy", archetype="BROADLEAF_TREE", max_slope_deg=45.0))
+        notes = spec_validator.validate_and_repair_spec(spec)
+        self.assertEqual(spec.biome_id, "arid_desert")
+        self.assertTrue(any("forbidden" in n.lower() for n in notes))
+        self.assertFalse(any("Palm" in p.name for p in spec.props))
+
+    def test_matrix_pcg_rules_and_8_group_fab_bom(self):
+        desert_rules = ue5_scatter.biome_slot_rules("arid_desert")
+        self.assertGreater(desert_rules["GrassMeshes"]["bounds_multiplier"], 0.0)
+        self.assertIn("align_to_normal", desert_rules["BoulderMeshes"])
+        self.assertTrue(desert_rules["GrassMeshes"]["canopy_suppress"])
+
+        spec = json.loads(json.dumps(schema.BUILTIN_PRESETS["ALPINE_LAKE"]))
+        spec["props"].append({"name": "Stone Ruins Shrine", "archetype": "RUIN_PILLAR", "placement_rule": "SINGLE_HERO"})
+        bom = ue5_biome_assets.build_biome_bom(spec, {"GrassMeshes": ["/Game/Fab/Grass_1"]}, {})
+        slots = {i["slot"]: i for i in bom["items"]}
+        self.assertIn("HeroLandmark", slots)
+        self.assertIn("Surface_Ground", slots)
+        queries = ue5_biome_assets.build_bom_fab_queries(bom, quixel_seller_ids=["q123"], free_only=True)
+        self.assertTrue(any(q["tier"] == "P1_MEGASCANS" and q["payload"]["bFreeOnly"] is True and q["payload"]["sellers"] == "q123" for q in queries))
+        self.assertTrue(any(q["tier"] == "P2_FALLBACK" and q["payload"]["bFreeOnly"] is True and q["payload"]["minAverageRating"] == 4 for q in queries))
+
+        p1 = [{"listingId": "a1", "title": "Granite Boulder", "seller": "Quixel Megascans", "free": True,
+               "fabUrl": "https://www.fab.com/listings/a1", "installOptions": [{"assetFormat": "gltf"}]}]
+        ranked = ue5_biome_assets.rank_bom_candidates("BoulderMeshes", p1, "alpine_tundra", [], tier="P1_MEGASCANS")
+        self.assertEqual([r["listingId"] for r in ranked], ["a1"])
+        md = ue5_biome_assets.format_bom_markdown(bom)
+        self.assertIn("| Slot | Matrix Role |", md)
+
+    def test_fab_controller_sellers_details_unrated_and_index(self):
+        import tempfile
+
+        self.assertEqual(ue5_studio.build_fab_sellers_request("Quixel Megascans")[:2], ("FabToolset.FabToolset", "SearchFabSellers"))
+        self.assertEqual(ue5_studio.build_fab_details_request("id-1")[:2], ("FabToolset.FabToolset", "GetFabListingDetails"))
+        _, _, p1 = ue5_studio.build_fab_search_request("basalt cliff", mode="megascans_p1", sellers="s1")
+        self.assertEqual((p1["bFreeOnly"], p1["sellers"], p1["assetFormats"]), (True, "s1", "gltf,unreal-engine"))
+        _, _, p2 = ue5_studio.build_fab_search_request("spruce", mode="fallback_p2", excluded_sellers="s1")
+        self.assertEqual((p2["bFreeOnly"], p2["excludedSellers"], p2["minAverageRating"], p2["sortBy"]), (True, "s1", 4, "rating"))
+        parsed = ue5_studio.parse_fab_search_response(json.dumps({
+            "results": [{"listingId": "u1", "title": "Unrated Stone", "seller": "Quixel Megascans", "free": True, "installOptions": []}]
+        }))
+        self.assertIsNone(parsed[0]["rating"])
+        with self.assertRaises(ValueError):
+            ue5_studio.build_fab_install_request(parsed[0])
+
+        with tempfile.TemporaryDirectory() as td:
+            idx_path = Path(td) / "project_asset_index.json"
+            ue5_studio.save_project_asset_index(idx_path, {"BoulderMeshes": ["/Game/Rock"]}, {"/Game/S": {"base_color": "/Game/S/B"}}, {"/Game/Rock": [100, 100, 80]})
+            loaded = ue5_studio.load_project_asset_index(idx_path)
+            self.assertEqual(loaded["units"], "cm")
+            self.assertEqual(loaded["slots"]["BoulderMeshes"], ["/Game/Rock"])
+
+    def test_megaplants_and_pve_voxel_trees_preferred(self):
+        self.assertNotIn("megaplants", ue5_biome_assets.UNWANTED_WORDS)
+        self.assertNotIn("voxel", ue5_biome_assets.UNWANTED_WORDS)
+
+        alpine = TestBiomeAssetChoice._spec("ALPINE_LAKE")
+        searches = ue5_biome_assets.gap_searches("TreeMeshes", alpine)
+        self.assertEqual(searches[0], ("megaplants spruce", "free_packs"))
+
+        # Free Quixel Megaplants conifer ranks ahead of Project Nature spruce pack
+        items = [
+            {"listingId": "pn1", "title": "Interactive Spruce Forest", "seller": "Project Nature",
+             "free": True, "rating": 5.0, "installOptions": [{"assetFormat": "unreal-engine"}]},
+            {"listingId": "mega1", "title": "Quixel Megaplants Norway Spruce Forest", "seller": "Quixel Megascans",
+             "free": True, "rating": None, "installOptions": [{"assetFormat": "unreal-engine"}]},
+        ]
+        ranked = ue5_biome_assets.rank_listings("TreeMeshes", items, alpine, [])
+        self.assertEqual([r["listingId"] for r in ranked], ["mega1", "pn1"])
+
+        # Pick_meshes excludes legacy non-Nanite spruce once baked PVE voxel spruce exists
+        picked, unsuited = ue5_biome_assets.pick_meshes(
+            {"TreeMeshes": [
+                "/Game/PN_interactiveSpruceForest/spruce_01",
+                "/Game/AIBiome/BakedTrees/SM_Norway_Spruce_01",
+            ]},
+            alpine,
+        )
+        self.assertEqual(unsuited, [])
+        self.assertEqual(picked["TreeMeshes"], ["/Game/AIBiome/BakedTrees/SM_Norway_Spruce_01"])
+
+        # Auto-classifier accepts baked PVE trees and excludes Megaplant instance branch subparts
+        meshes = [
+            "/Game/AIBiome/BakedTrees/SM_Norway_Spruce_01",
+            "/Game/Megaplant_Library/Tree_Norway_Spruce/Instances/Branch_Norway_Spruce_01",
+        ]
+        bounds = {
+            "/Game/AIBiome/BakedTrees/SM_Norway_Spruce_01": (18.5, 7.2),
+            "/Game/Megaplant_Library/Tree_Norway_Spruce/Instances/Branch_Norway_Spruce_01": (1.8, 1.2),
+        }
+        classified = ue5_studio.auto_classify_project_assets(meshes, bounds_m=bounds)
+        self.assertEqual(classified["TreeMeshes"], ["/Game/AIBiome/BakedTrees/SM_Norway_Spruce_01"])
 
 
 if __name__ == "__main__":
