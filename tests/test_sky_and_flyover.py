@@ -375,7 +375,7 @@ class TestFlightWeatherAndSurroundings(unittest.TestCase):
         self.assertGreater(water.DEFAULT_FOAM_DEPTH_CM, 0.0)
         self.assertGreater(water.DEFAULT_ROCK_FOAM_RADIUS_CM, 0.0)
         ui = load("ue5_studio_ui")
-        self.assertEqual(ui.STUDIO_UI_VERSION, "9")
+        self.assertGreaterEqual(int(ui.STUDIO_UI_VERSION), 9)
         layout = str(ui.build_layout())
         self.assertIn("cmb_quality", layout)
         self.assertIn("cmb_world_size", layout)
@@ -479,6 +479,30 @@ class TestFlightWeatherAndSurroundings(unittest.TestCase):
             sp = Path(td) / "desert.json"
             sp.write_text(json.dumps(desert_spec), encoding="utf-8")
             self.assertEqual(native.main(["--spec", str(sp), "--out", td, "--res", "505", "--tier", "FAST"]), 0)
+
+    def test_studio_ui_v10_layout_and_null_guards(self):
+        ui_mod = load("ue5_studio_ui")
+        self.assertEqual(ui_mod.STUDIO_UI_VERSION, "10")
+        names = {n["name"] for n in ui_mod.iter_layout(ui_mod.build_layout())}
+        for required in ("tabs", "btn_tab_generate", "btn_tab_fab", "btn_tab_lookdev", "btn_tab_sky",
+                         "cmb_world_size", "btn_critique"):
+            self.assertIn(required, names)
+        dummy = object.__new__(ui_mod.StudioUI)
+        dummy._closed = False
+        dummy._keepalive = []
+        dummy.status = ""
+        dummy.widget = lambda _name: None
+        unreal_stub = types.SimpleNamespace(log=lambda *_a: None, log_error=lambda *_a: None)
+        orig_unreal = sys.modules.get("unreal")
+        sys.modules["unreal"] = unreal_stub
+        try:
+            dummy._connect(None, "on_clicked", lambda: None)
+            dummy._fill_combo("missing_combo", ("A",), "A")
+        finally:
+            if orig_unreal is not None:
+                sys.modules["unreal"] = orig_unreal
+            else:
+                sys.modules.pop("unreal", None)
 
 
 if __name__ == "__main__":

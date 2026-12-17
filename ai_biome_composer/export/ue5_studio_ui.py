@@ -36,7 +36,7 @@ import types
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-STUDIO_UI_VERSION = "9"
+STUDIO_UI_VERSION = "10"
 EUW_FOLDER = "/Game/AIBiome/UI"
 EUW_NAME = "EUW_AIBiomeComposer"
 EUW_ASSET_PATH = f"{EUW_FOLDER}/{EUW_NAME}"
@@ -632,6 +632,7 @@ class StudioUI:
         self._search_id = 0
         self._layout_hash = layout_hash(build_layout())
         self._warned_outdated = False
+        self._auto_upgraded = False
         self._bind_count = 0
         self._keepalive: list[Any] = []
         self._deferred: list[list[Any]] = []
@@ -732,6 +733,9 @@ class StudioUI:
 
     def _fill_combo(self, name: str, options: Any, selected: str | None) -> None:
         combo = self.widget(name)
+        if combo is None:
+            _log(f"Studio widget '{name}' missing while populating combo; skipping.")
+            return
         combo.clear_options()
         for option in options:
             combo.add_option(option)
@@ -741,6 +745,8 @@ class StudioUI:
             combo.set_selected_option(selected)
 
     def _connect(self, widget: Any, event: str, action: Callable[..., Any]) -> None:
+        if widget is None:
+            return
         delegate = getattr(widget, event)
         guarded = self._guard(action)
         # Unreal counts the callable's named parameters and refuses *args, so match each event exactly.
@@ -769,6 +775,10 @@ class StudioUI:
         if self._keepalive and str(marker.get_text()) == token:
             return True
         if not self._layout_is_current():
+            if not self._auto_upgraded:
+                self._auto_upgraded = True
+                _log("Upgrading Studio tab to current layout...")
+                self._later(lambda: open_studio(rebuild=True))
             return False
         self._bind_count += 1
         self._bind(root)
@@ -792,6 +802,10 @@ class StudioUI:
         find = root.find_child_widget_by_name
         defaults = self.controller.default_studio_state()
 
+        # Bind tab buttons first so switching tabs always works even if another control changed across versions.
+        for index, (key, _) in enumerate(TABS):
+            self._connect(find(f"btn_tab_{key}"), "on_clicked", lambda i=index: self.show_tab(i))
+
         self._fill_combo("cmb_preset", PRESETS, defaults["preset"])
         self._fill_combo("cmb_resolution", RESOLUTIONS, str(defaults["resolution"]))
         self._fill_combo("cmb_tier", TIERS, defaults["tier"])
@@ -805,8 +819,6 @@ class StudioUI:
 
         for name, method in BUTTON_HANDLERS.items():
             self._connect(find(name), "on_clicked", getattr(self, method))
-        for index, (key, _) in enumerate(TABS):
-            self._connect(find(f"btn_tab_{key}"), "on_clicked", lambda i=index: self.show_tab(i))
         for index in range(FAB_ROW_COUNT):
             self._connect(find(f"btn_fab_open_{index}"), "on_clicked", lambda i=index: self.on_open_listing(i))
             self._connect(find(f"btn_fab_install_{index}"), "on_clicked", lambda i=index: self.on_install(i))
@@ -848,10 +860,14 @@ class StudioUI:
         import unreal
 
         self.active_tab = index
-        self.widget("tabs").set_active_widget_index(index)
+        tabs = self.widget("tabs")
+        if tabs is not None:
+            tabs.set_active_widget_index(index)
         for i, (key, _) in enumerate(TABS):
-            shade = 1.0 if i == index else 0.45
-            self.widget(f"btn_tab_{key}").set_background_color(unreal.LinearColor(shade, shade, shade, 1.0))
+            btn = self.widget(f"btn_tab_{key}")
+            if btn is not None:
+                shade = 1.0 if i == index else 0.45
+                btn.set_background_color(unreal.LinearColor(shade, shade, shade, 1.0))
 
     # -- generate --
 
@@ -1589,6 +1605,20 @@ def startup() -> None:
         runtime.ui = StudioUI()
 
 
+def _close_tab(unreal: Any, blueprint: Any) -> bool:
+    """Close an already-open utility tab so spawning focuses the rebuilt layout rather than a stale instance."""
+    if blueprint is None:
+        return False
+    utility = unreal.get_editor_subsystem(unreal.EditorUtilitySubsystem)
+    try:
+        tab_id = utility.get_tab_id_from_blueprint(blueprint)
+        if tab_id and utility.does_tab_exist(tab_id):
+            return bool(utility.close_tab_by_id(tab_id))
+    except Exception:
+        pass
+    return False
+
+
 def open_studio(*, rebuild: bool = False) -> dict[str, Any]:
     """Build the asset if needed, register the menu entry, then spawn and bind the docked tab."""
     import unreal
@@ -1604,6 +1634,11 @@ def open_studio(*, rebuild: bool = False) -> dict[str, Any]:
         if previous is not None:
             previous.shutdown()
             runtime.ui = None
+        eal = unreal.EditorAssetLibrary
+        old_bp = eal.load_asset(EUW_ASSET_PATH) if eal.does_asset_exist(EUW_ASSET_PATH) else None
+        wanted_hash = layout_hash(build_layout())
+        if old_bp is not None and (rebuild or str(eal.get_metadata_tag(old_bp, LAYOUT_TAG)) != wanted_hash):
+            _close_tab(unreal, old_bp)
         blueprint, report = ensure_widget_blueprint(force=rebuild)
         ui = runtime.ui = StudioUI()
     register_menu()
