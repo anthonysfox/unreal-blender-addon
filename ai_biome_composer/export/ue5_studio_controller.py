@@ -95,6 +95,9 @@ def default_studio_state(slug: str = "sunken_forest_relic") -> dict[str, Any]:
         "slug": str(slug or "sunken_forest_relic"),
         "prompt": "",
         "preset": DEFAULT_PRESET,
+        "season": "summer",
+        "lens_preset": "grounded_wide_establishing",
+        "lighting_preset": "golden_hour_crosslit",
         "resolution": 1009,
         "tier": "BALANCED",
         "density_scale": 1.0,
@@ -610,6 +613,7 @@ class StudioSession:
         self._bg_lock = threading.Lock()
         self._bg_tick_handle: Any = None
         self._watch_id = 0
+        self._quixel_seller_id: str = ""
 
     def scan_level(self, slug: str | None = None) -> dict[str, Any]:
         """Inspect active biome landscape, PCG counts, materials, lighting, and GlobalFoliage wind."""
@@ -825,67 +829,145 @@ class StudioSession:
         return [str(d.package_name) for d in registry.get_assets_by_path("/Game", recursive=True)]
 
     def find_missing(self, slug: str, on_done: Callable[[list[dict[str, Any]], list[dict[str, Any]], str], None]) -> None:
-        """Work out what this biome lacks and look for it on Fab. Downloads nothing.
+        """Check the 10-biome BOM against asset_catalog.json and search Fab (My Library -> Megascans -> Fallback).
 
-        Calls ``on_done(gaps, suggestions, error)``; each suggestion is a listing plus "slot", "label" and "size_m".
+        Downloads nothing. Saves ``pending_build_state.json`` with clickable Fab links for any paid/manual slots.
+        Calls ``on_done(gaps, suggestions, error)``; each suggestion is a listing plus "slot", "label", and "size_m".
         """
-        assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
-        spec = (self.read_recipe(slug) or {}).get("spec")
-        skipped = slots_to_skip(spec)
-        classified = {k: v for k, v in self._classify_project().items() if k not in skipped}
-        picked, unsuited = assets.pick_meshes(classified, spec)
-        suits = self._surface_layers(spec, default_studio_state(slug))[1]
-        gaps = assets.find_gaps(picked, unsuited, skipped, suits, spec)
-        packages = self._project_packages()
-        searches = [(gap, *search) for gap in gaps for search in assets.gap_searches(gap["slot"], spec)]
-        pools: dict[str, list[dict[str, Any]]] = {gap["slot"]: [] for gap in gaps}
+        import unreal
+
+        catalog_mod = _load_sibling("ue5_asset_catalog.py", "aibiome_asset_catalog_studio")
+        fab_pipe = _load_sibling("ue5_fab_pipeline.py", "aibiome_fab_pipeline_studio")
+
+        spec = (self.read_recipe(slug) or {}).get("spec") or {}
+        saved_dir = catalog_mod.project_saved_dir(unreal)
+        catalog = catalog_mod.reindex_project_catalog(unreal, save=True)
+        gap_report = fab_pipe.check_bom_gaps(spec, catalog)
+        biome_id = str(gap_report.get("biome_id") or "")
+        gaps = list(gap_report.get("missing") or [])
+        if not gaps:
+            fab_pipe.clear_pending_build_state(saved_dir)
+            on_done([], [], "")
+            return
+
+        pools: dict[str, list[dict[str, Any]]] = {g["slot"]: [] for g in gaps}
+        manual_by_slot: dict[str, list[dict[str, Any]]] = {g["slot"]: [] for g in gaps}
         found: list[dict[str, Any]] = []
         errors: list[str] = []
+        searches: list[tuple[dict[str, Any], dict[str, Any], bool]] = []
 
-        def _search() -> None:
+        def _queue_searches() -> None:
+            for gap in gaps:
+                q = str(gap.get("query") or gap.get("label") or gap["slot"]).strip()
+                ltype = "material" if gap["slot"] == "terrain_materials" else ""
+                searches.append((gap, fab_pipe.build_my_library_request(q, count=12), True))
+                searches.append((
+                    gap,
+                    fab_pipe.build_megascans_search_request(q, self._quixel_seller_id, count=12, listing_types=ltype),
+                    False,
+                ))
+                searches.append((
+                    gap,
+                    fab_pipe.build_third_party_fallback_request(q, self._quixel_seller_id, count=12, listing_types=ltype),
+                    False,
+                ))
+            _run_next_search()
+
+        def _run_next_search() -> None:
             if not searches:
                 for gap in gaps:
-                    pools[gap["slot"]] = assets.rank_listings(gap["slot"], pools[gap["slot"]], spec, packages)
-                _verify(list(gaps), 0)
+                    pools[gap["slot"]] = fab_pipe.rank_slot_candidates(
+                        pools[gap["slot"]],
+                        biome_id,
+                        quixel_seller_id=self._quixel_seller_id,
+                    )
+                _verify_next(list(gaps), 0, 0)
                 return
-            gap, query, mode = searches.pop(0)
+            gap, req, is_library = searches.pop(0)
 
-            def _got(items: list[dict[str, Any]], error: str) -> None:
+            def _got(val: str, error: str) -> None:
                 if error:
                     errors.append(error)
-                pools[gap["slot"]].extend(items)
-                _search()
+                else:
+                    items = parse_fab_search_response(val)
+                    if is_library:
+                        for it in items:
+                            it["owned"] = True
+                    pools[gap["slot"]].extend(items)
+                _run_next_search()
 
-            self.search_fab(query, mode, _got, count=24)
+            self.runner.run("FabToolset.FabToolset", req["tool"], req["arguments"], _got)
 
-        def _verify(left: list[dict[str, Any]], taken: int) -> None:
-            """Take the best listings of each gap whose stated size fits."""
+        def _finish() -> None:
+            covered = {item["slot"] for item in found}
+            pending_slots: list[dict[str, Any]] = []
+            for gap in gaps:
+                slot_key = gap["slot"]
+                if slot_key not in covered:
+                    pending_slots.append({
+                        "slot": slot_key,
+                        "label": gap.get("label", slot_key),
+                        "query": gap.get("query", ""),
+                        "candidates": manual_by_slot.get(slot_key, [])[:3],
+                    })
+            if pending_slots:
+                state = fab_pipe.build_pending_state(
+                    slug=slug,
+                    biome_spec=spec,
+                    resolved_slots=[s["slot"] for s in (gap_report.get("satisfied") or [])],
+                    pending_slots=pending_slots,
+                )
+                fab_pipe.save_pending_build_state(saved_dir, state)
+            else:
+                fab_pipe.clear_pending_build_state(saved_dir)
+            on_done(gaps, found, errors[0] if errors and not found and not pending_slots else "")
+
+        def _verify_next(left: list[dict[str, Any]], auto_taken: int, inspected: int) -> None:
             if not left:
-                on_done(gaps, found, errors[0] if errors and not found else "")
+                _finish()
                 return
-            gap, pool = left[0], pools[left[0]["slot"]]
+            gap = left[0]
+            slot_key = gap["slot"]
+            pool = pools[slot_key]
             chosen = {item["listingId"] for item in found}
-            while pool and pool[0]["listingId"] in chosen:
+            while pool and pool[0].get("listingId") in chosen:
                 pool.pop(0)
-            if taken >= gap["want"] or not pool:
-                _verify(left[1:], 0)
+            if auto_taken >= 2 or inspected >= 3 or not pool:
+                _verify_next(left[1:], 0, 0)
                 return
             item = pool.pop(0)
-            if gap["slot"] not in assets.SIZE_LIMITS:
-                found.append({**item, "slot": gap["slot"], "label": gap["label"], "size_m": None})
-                _verify(left, taken + 1)
-                return
+            detail_req = fab_pipe.build_listing_details_request(str(item.get("listingId") or ""))
 
-            def _detail(value: str, error: str) -> None:
-                size = None if error else assets.listed_size_m(value)
-                fits = assets.size_fits(gap["slot"], size)
-                if fits:
-                    found.append({**item, "slot": gap["slot"], "label": gap["label"], "size_m": size})
-                _verify(left, taken + (1 if fits else 0))
+            def _detail(val: str, error: str) -> None:
+                details = None if error else fab_pipe.parse_tool_json(val)
+                classified = fab_pipe.classify_listing_acquisition(item, details)
+                if classified["action"] == "auto_install":
+                    found.append({
+                        **item,
+                        "slot": slot_key,
+                        "label": gap.get("label", slot_key),
+                        "size_m": None,
+                        "fabUrl": classified["fabUrl"] or item.get("fabUrl", ""),
+                        "price_display": classified["price_display"],
+                    })
+                    _verify_next(left, auto_taken + 1, inspected + 1)
+                else:
+                    manual_by_slot[slot_key].append(classified)
+                    _verify_next(left, auto_taken, inspected + 1)
 
-            self.runner.run("FabToolset.FabToolset", "GetFabListingDetails", {"listingId": item["listingId"]}, _detail)
+            self.runner.run("FabToolset.FabToolset", detail_req["tool"], detail_req["arguments"], _detail)
 
-        _search()
+        if self._quixel_seller_id:
+            _queue_searches()
+        else:
+            seller_req = fab_pipe.build_search_sellers_request()
+
+            def _got_seller(val: str, error: str) -> None:
+                if not error:
+                    self._quixel_seller_id = fab_pipe.extract_seller_id(fab_pipe.parse_tool_json(val))
+                _queue_searches()
+
+            self.runner.run("FabToolset.FabToolset", seller_req["tool"], seller_req["arguments"], _got_seller)
 
     def add_listings(self, items: list[dict[str, Any]], on_progress: Callable[[str], None],
                      on_done: Callable[[list[str], list[str]], None]) -> None:
@@ -1796,21 +1878,164 @@ class StudioSession:
             result["started"] = True
         return result
 
-    def make_flyover(self, slug: str, style: str, seconds: float, hours_passing: float = 0.0) -> dict[str, Any]:
-        """Plan a camera flight over this biome and save it as a Level Sequence."""
+    def apply_season(self, slug: str, season: str) -> dict[str, Any]:
+        """Apply a seasonal profile (MPC_AIBiome_SeasonSnow + GlobalFoliageActor) to the active biome."""
+        import unreal
+
+        season_mod = _load_sibling("ue5_season_engine.py", "aibiome_season_studio")
+        recipe = self.read_recipe(slug)
+        spec = dict((recipe or {}).get("spec") or {})
+        spec["season"] = str(season or "summer").strip().lower()
+        if recipe is not None:
+            self._write_recipe(slug, {**recipe, "spec": spec})
+        return season_mod.apply_season(unreal, spec, slug=slug)
+
+    def apply_pbl_lighting(
+        self,
+        slug: str,
+        preset: str,
+        *,
+        camera_look_yaw_deg: float | None = None,
+    ) -> dict[str, Any]:
+        """Apply one of the 5 canonical PBL lighting presets (with optional cross-light yaw)."""
+        import unreal
+
+        light_mod = _load_sibling("ue5_lighting.py", "aibiome_lighting_studio")
+        spec = (self.read_recipe(slug) or {}).get("spec") or {}
+        plan = light_mod.lighting_plan(
+            spec,
+            biome_name=str(spec.get("biome_name") or slug),
+            preset=preset,
+            camera_look_yaw_deg=camera_look_yaw_deg,
+        )
+        applied = light_mod.apply_scene_lighting(
+            unreal,
+            plan,
+            tag=f"AIBiome:{slug}",
+            folder=f"AI_Biome/{slug}",
+            label_prefix=f"AI_Biome_{slug}",
+        )
+        return {"plan": plan, "applied": applied}
+
+    def get_pending_build_state(self) -> dict[str, Any] | None:
+        """Load saved pending_build_state.json if a Fab manual-download pause is active."""
+        import unreal
+
+        catalog_mod = _load_sibling("ue5_asset_catalog.py", "aibiome_asset_catalog_studio")
+        fab_pipe = _load_sibling("ue5_fab_pipeline.py", "aibiome_fab_pipeline_studio")
+        return fab_pipe.load_pending_build_state(catalog_mod.project_saved_dir(unreal))
+
+    def save_pending_fab_pause(
+        self,
+        slug: str,
+        manual_listings: list[dict[str, Any]],
+        missing_slots: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Persist a paused Fab build state with clickable links so Re-index & Resume can finish it."""
+        import unreal
+
+        catalog_mod = _load_sibling("ue5_asset_catalog.py", "aibiome_asset_catalog_studio")
+        fab_pipe = _load_sibling("ue5_fab_pipeline.py", "aibiome_fab_pipeline_studio")
+        spec = (self.read_recipe(slug) or {}).get("spec") or {}
+        by_slot: dict[str, list[dict[str, Any]]] = {}
+        for item in manual_listings or []:
+            slot_key = str(item.get("slot") or "assets")
+            by_slot.setdefault(slot_key, []).append(item)
+        pending_slots: list[dict[str, Any]] = []
+        for slot_key in list(missing_slots or []) or list(by_slot.keys()):
+            pending_slots.append({
+                "slot": slot_key,
+                "label": fab_pipe.SLOT_LABELS.get(slot_key, slot_key),
+                "candidates": by_slot.get(slot_key, []),
+            })
+        state = fab_pipe.build_pending_state(
+            slug=slug,
+            biome_spec=spec,
+            pending_slots=pending_slots,
+        )
+        fab_pipe.save_pending_build_state(catalog_mod.project_saved_dir(unreal), state)
+        return state
+
+    def reindex_and_resume(self, slug: str | None = None) -> dict[str, Any]:
+        """Re-index asset_catalog.json, evaluate any paused Fab build, and auto-scatter when ready."""
+        import unreal
+
+        fab_pipe = _load_sibling("ue5_fab_pipeline.py", "aibiome_fab_pipeline_studio")
+        res = fab_pipe.reindex_and_evaluate_pending(unreal)
+        active_slug = slug or (res.get("pending_state") or {}).get("slug") or self.slug
+        if res.get("status") in ("ready_to_resume", "no_pending_build") and active_slug:
+            try:
+                scatter_res = self.auto_discover_and_scatter({"slug": active_slug})
+                res["scatter"] = scatter_res
+                res["resumed_slug"] = active_slug
+            except Exception as exc:
+                res["scatter_error"] = str(exc)
+        return res
+
+    def make_flyover(
+        self,
+        slug: str,
+        style: str,
+        seconds: float,
+        hours_passing: float = 0.0,
+        *,
+        lens_preset: str = "grounded_wide_establishing",
+        lighting_preset: str | None = None,
+    ) -> dict[str, Any]:
+        """Plan a camera flight over this biome, run 3-layer clearance check, and save as Level Sequence."""
         import unreal
 
         fly = self._flights()
+        canonical_lens, focal_mm, fstop = fly.resolve_lens_preset(lens_preset)
         _tile, height, _land, half, reach, pack = self._terrain_sampler(slug)
         sky = self.sky_state()["sky"]
-        keys = fly.flyover(height, style, seconds, reach=reach, tile=half, wooded=bool(pack.get("trees")),
-                           water_z=self._water_z(slug),
-                           heading=(sky["sun_yaw"] + 55.0) if sky else 45.0)
+        water_z = self._water_z(slug)
+        keys = fly.flyover(
+            height,
+            style,
+            seconds,
+            reach=reach,
+            tile=half,
+            wooded=bool(pack.get("trees")),
+            water_z=water_z,
+            heading=(sky["sun_yaw"] + 55.0) if sky else 45.0,
+            focal_mm=focal_mm,
+        )
+        clearance = fly.validate_flight_clearance(
+            keys,
+            height,
+            water_z=water_z,
+            reach=reach,
+            low_hero=(canonical_lens == "low_hero_reveal"),
+            focal_mm=focal_mm,
+        )
+        if lighting_preset and not self.sky_state()["active"]:
+            look_yaw = keys[0][2][2] if keys else 45.0
+            try:
+                self.apply_pbl_lighting(slug, lighting_preset, camera_look_yaw_deg=look_yaw)
+            except Exception:
+                pass
         hours = (sky["hour"], sky["hour"] + hours_passing) if sky and hours_passing > 0.0 else None
         mod = self._sky()
-        seq = fly.build_sequence(unreal, slug, keys, hours=hours,
-                                 sky_actor=mod.actor_of(unreal, mod.SKY_CLASS) if hours else None)
-        return {"sequence": seq.get_path_name(), "seconds": seconds, "keys": len(keys), "timelapse": bool(hours)}
+        seq = fly.build_sequence(
+            unreal,
+            slug,
+            keys,
+            hours=hours,
+            sky_actor=mod.actor_of(unreal, mod.SKY_CLASS) if hours else None,
+            lens_preset=canonical_lens,
+            focal_mm=focal_mm,
+            aperture_fstop=fstop,
+        )
+        return {
+            "sequence": seq.get_path_name(),
+            "seconds": seconds,
+            "keys": len(keys),
+            "timelapse": bool(hours),
+            "lens_preset": canonical_lens,
+            "focal_mm": focal_mm,
+            "clearance": clearance,
+        }
 
     def has_flyover(self, slug: str) -> bool:
         import unreal

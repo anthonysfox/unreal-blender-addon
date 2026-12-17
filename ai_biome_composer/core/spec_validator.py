@@ -5,11 +5,15 @@ from __future__ import annotations
 import math
 
 from .biome_rules import (
+    VALID_SEASONS,
     biome_layer_map,
     get_biome_rule,
+    infer_season_from_text,
     is_archetype_forbidden,
     list_biome_ids,
     match_biome_id,
+    normalize_season,
+    resolve_season_modifiers,
 )
 from .schema import BiomeSpec, ZoneSpec
 
@@ -262,5 +266,29 @@ def validate_and_repair_spec(spec: BiomeSpec) -> list[str]:
     explicit_water_request = any(w in water_hint_text for w in ("lake", "river", "pond", "oasis", "creek", "stream", "coast", "ocean", "sea", "waterfall"))
     if w_type != "NONE" and not compatible_water and not explicit_water_request and spec.biome_id == "arid_desert":
         notes.append(f"Note: {spec.biome_id} has no compatible_water in biome_rules_matrix.json; verify water_type={w_type} is intentional.")
+
+    # 8. Season normalization & biome-gated seasonal sanity checks
+    raw_season = str(getattr(spec, "season", "") or "").strip().lower()
+    if raw_season not in VALID_SEASONS:
+        inferred = infer_season_from_text(f"{spec.biome_name} {spec.mood_summary} {spec.groundcover_style}")
+        spec.season = inferred
+        notes.append(f"Normalized season={inferred!r} for {spec.biome_id}.")
+    else:
+        spec.season = normalize_season(raw_season)
+
+    season_mod = resolve_season_modifiers(
+        spec.biome_id,
+        spec.season,
+        base_wind_strength=float(spec.surface_story.wind_strength),
+    )
+    if not season_mod["supports_snow"] and gc_style == "SNOW_ICE_SHARDS":
+        spec.groundcover_style = "ARID_SCRUB_PEBBLES" if spec.biome_id in {"arid_desert", "mediterranean_chaparral"} else "FOREST_MOSS_FERNS"
+        notes.append(
+            f"Gated snow groundcover off for non-snow biome {spec.biome_id} "
+            f"(mode={season_mod['effective_season_mode']})."
+        )
+    if season_mod["effective_season_mode"] == "subtle_arid" and gc_style == "AUTUMN_LEAF_LITTER":
+        spec.groundcover_style = "ARID_SCRUB_PEBBLES"
+        notes.append(f"Replaced autumn leaf litter with ARID_SCRUB_PEBBLES for {spec.biome_id}.")
 
     return notes

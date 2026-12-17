@@ -1,5 +1,5 @@
 {
-    "schema_version": "1.0",
+    "schema_version": "1.1",
     "units": {
         "distance": "cm",
         "angle": "deg",
@@ -7,7 +7,7 @@
         "precipitation": "cm_per_year",
         "density": "instances_per_100m2"
     },
-    "notes": "Climate bands follow Whittaker/Körner scientific ranges. PCG density_per_100m2, blend_range_cm, clustering radii, and normal alignment weights are UE5 engineering heuristics calibrated to real-world relative proportions.",
+    "notes": "Climate bands follow Whittaker/K\u00f6rner scientific ranges. PCG density_per_100m2, blend_range_cm, clustering radii, and normal alignment weights are UE5 engineering heuristics calibrated to real-world relative proportions.",
     "biomes": [
         {
             "id": "temperate_deciduous_forest",
@@ -172,6 +172,77 @@
                         ]
                     }
                 ]
+            },
+            "seasonal_profile": {
+                "mode": "four_season_deciduous",
+                "supports_snow": true,
+                "deciduous_leaf_drop": true,
+                "seasons": {
+                    "spring": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.72,
+                        "wetness": 0.35,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.9,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.0,
+                        "foliage_tint_rgb": [
+                            0.88,
+                            1.08,
+                            0.78
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "spring"
+                    },
+                    "summer": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.72,
+                        "wetness": 0.1,
+                        "dust_amount": 0.05,
+                        "foliage_density_mult": 1.05,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 0.85,
+                        "foliage_tint_rgb": [
+                            1.0,
+                            1.0,
+                            1.0
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "summer"
+                    },
+                    "autumn": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.72,
+                        "wetness": 0.25,
+                        "dust_amount": 0.05,
+                        "foliage_density_mult": 0.8,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.15,
+                        "foliage_tint_rgb": [
+                            1.28,
+                            0.82,
+                            0.42
+                        ],
+                        "foliage_desaturation": 0.1,
+                        "palette_variant": "autumn"
+                    },
+                    "winter": {
+                        "snow_amount": 0.75,
+                        "snow_slope_threshold": 0.66,
+                        "wetness": 0.15,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.0,
+                        "bare_winter_broadleaf": true,
+                        "wind_strength_mult": 1.3,
+                        "foliage_tint_rgb": [
+                            0.78,
+                            0.82,
+                            0.86
+                        ],
+                        "foliage_desaturation": 0.55,
+                        "palette_variant": "winter"
+                    }
+                }
             }
         },
         {
@@ -332,6 +403,77 @@
                         ]
                     }
                 ]
+            },
+            "seasonal_profile": {
+                "mode": "four_season_boreal",
+                "supports_snow": true,
+                "deciduous_leaf_drop": false,
+                "seasons": {
+                    "spring": {
+                        "snow_amount": 0.1,
+                        "snow_slope_threshold": 0.78,
+                        "wetness": 0.5,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 1.0,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.05,
+                        "foliage_tint_rgb": [
+                            0.92,
+                            1.05,
+                            0.9
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "spring"
+                    },
+                    "summer": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.78,
+                        "wetness": 0.25,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 1.0,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 0.9,
+                        "foliage_tint_rgb": [
+                            1.0,
+                            1.0,
+                            1.0
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "summer"
+                    },
+                    "autumn": {
+                        "snow_amount": 0.05,
+                        "snow_slope_threshold": 0.75,
+                        "wetness": 0.45,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.95,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.2,
+                        "foliage_tint_rgb": [
+                            1.06,
+                            0.94,
+                            0.8
+                        ],
+                        "foliage_desaturation": 0.12,
+                        "palette_variant": "autumn"
+                    },
+                    "winter": {
+                        "snow_amount": 0.82,
+                        "snow_slope_threshold": 0.58,
+                        "wetness": 0.2,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.95,
+                        "bare_winter_broadleaf": true,
+                        "wind_strength_mult": 1.35,
+                        "foliage_tint_rgb": [
+                            0.85,
+                            0.92,
+                            0.96
+                        ],
+                        "foliage_desaturation": 0.25,
+                        "palette_variant": "winter"
+                    }
+                }
             }
         },
         {
@@ -478,6 +620,77 @@
                         ]
                     }
                 ]
+            },
+            "seasonal_profile": {
+                "mode": "four_season_boreal",
+                "supports_snow": true,
+                "deciduous_leaf_drop": true,
+                "seasons": {
+                    "spring": {
+                        "snow_amount": 0.25,
+                        "snow_slope_threshold": 0.74,
+                        "wetness": 0.45,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.95,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.1,
+                        "foliage_tint_rgb": [
+                            0.92,
+                            1.04,
+                            0.9
+                        ],
+                        "foliage_desaturation": 0.05,
+                        "palette_variant": "spring"
+                    },
+                    "summer": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.74,
+                        "wetness": 0.25,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 1.0,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 0.95,
+                        "foliage_tint_rgb": [
+                            1.0,
+                            1.0,
+                            1.0
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "summer"
+                    },
+                    "autumn": {
+                        "snow_amount": 0.15,
+                        "snow_slope_threshold": 0.7,
+                        "wetness": 0.3,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.9,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.25,
+                        "foliage_tint_rgb": [
+                            1.22,
+                            0.92,
+                            0.48
+                        ],
+                        "foliage_desaturation": 0.15,
+                        "palette_variant": "autumn"
+                    },
+                    "winter": {
+                        "snow_amount": 0.92,
+                        "snow_slope_threshold": 0.55,
+                        "wetness": 0.1,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.95,
+                        "bare_winter_broadleaf": true,
+                        "wind_strength_mult": 1.45,
+                        "foliage_tint_rgb": [
+                            0.84,
+                            0.9,
+                            0.98
+                        ],
+                        "foliage_desaturation": 0.3,
+                        "palette_variant": "winter"
+                    }
+                }
             }
         },
         {
@@ -623,6 +836,77 @@
                         ]
                     }
                 ]
+            },
+            "seasonal_profile": {
+                "mode": "wet_dry_tropical",
+                "supports_snow": false,
+                "deciduous_leaf_drop": false,
+                "seasons": {
+                    "spring": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.99,
+                        "wetness": 0.55,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 1.05,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.0,
+                        "foliage_tint_rgb": [
+                            0.94,
+                            1.08,
+                            0.9
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "spring"
+                    },
+                    "summer": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.99,
+                        "wetness": 0.35,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 1.0,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 0.9,
+                        "foliage_tint_rgb": [
+                            1.0,
+                            1.0,
+                            1.0
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "summer"
+                    },
+                    "autumn": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.99,
+                        "wetness": 0.65,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 1.05,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.15,
+                        "foliage_tint_rgb": [
+                            0.96,
+                            1.04,
+                            0.94
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "summer"
+                    },
+                    "winter": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.99,
+                        "wetness": 0.72,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 1.05,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.2,
+                        "foliage_tint_rgb": [
+                            0.92,
+                            1.04,
+                            0.96
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "summer"
+                    }
+                }
             }
         },
         {
@@ -763,6 +1047,77 @@
                         ]
                     }
                 ]
+            },
+            "seasonal_profile": {
+                "mode": "four_season_boreal",
+                "supports_snow": true,
+                "deciduous_leaf_drop": true,
+                "seasons": {
+                    "spring": {
+                        "snow_amount": 0.45,
+                        "snow_slope_threshold": 0.68,
+                        "wetness": 0.35,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.85,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.25,
+                        "foliage_tint_rgb": [
+                            0.95,
+                            1.02,
+                            0.92
+                        ],
+                        "foliage_desaturation": 0.1,
+                        "palette_variant": "spring"
+                    },
+                    "summer": {
+                        "snow_amount": 0.15,
+                        "snow_slope_threshold": 0.78,
+                        "wetness": 0.2,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 1.0,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.1,
+                        "foliage_tint_rgb": [
+                            1.0,
+                            1.0,
+                            1.0
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "summer"
+                    },
+                    "autumn": {
+                        "snow_amount": 0.35,
+                        "snow_slope_threshold": 0.68,
+                        "wetness": 0.2,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.8,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.35,
+                        "foliage_tint_rgb": [
+                            1.18,
+                            0.84,
+                            0.52
+                        ],
+                        "foliage_desaturation": 0.2,
+                        "palette_variant": "autumn"
+                    },
+                    "winter": {
+                        "snow_amount": 0.95,
+                        "snow_slope_threshold": 0.52,
+                        "wetness": 0.05,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.4,
+                        "bare_winter_broadleaf": true,
+                        "wind_strength_mult": 1.6,
+                        "foliage_tint_rgb": [
+                            0.85,
+                            0.9,
+                            0.98
+                        ],
+                        "foliage_desaturation": 0.45,
+                        "palette_variant": "winter"
+                    }
+                }
             }
         },
         {
@@ -907,6 +1262,77 @@
                         ]
                     }
                 ]
+            },
+            "seasonal_profile": {
+                "mode": "subtle_arid",
+                "supports_snow": false,
+                "deciduous_leaf_drop": false,
+                "seasons": {
+                    "spring": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.99,
+                        "wetness": 0.05,
+                        "dust_amount": 0.2,
+                        "foliage_density_mult": 1.05,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.05,
+                        "foliage_tint_rgb": [
+                            1.0,
+                            1.04,
+                            0.94
+                        ],
+                        "foliage_desaturation": 0.05,
+                        "palette_variant": "spring"
+                    },
+                    "summer": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.99,
+                        "wetness": 0.0,
+                        "dust_amount": 0.38,
+                        "foliage_density_mult": 0.95,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.15,
+                        "foliage_tint_rgb": [
+                            1.08,
+                            0.98,
+                            0.86
+                        ],
+                        "foliage_desaturation": 0.18,
+                        "palette_variant": "summer"
+                    },
+                    "autumn": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.99,
+                        "wetness": 0.0,
+                        "dust_amount": 0.3,
+                        "foliage_density_mult": 0.95,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.1,
+                        "foliage_tint_rgb": [
+                            1.05,
+                            0.96,
+                            0.88
+                        ],
+                        "foliage_desaturation": 0.15,
+                        "palette_variant": "summer"
+                    },
+                    "winter": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.99,
+                        "wetness": 0.05,
+                        "dust_amount": 0.18,
+                        "foliage_density_mult": 0.95,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.0,
+                        "foliage_tint_rgb": [
+                            0.98,
+                            0.98,
+                            0.96
+                        ],
+                        "foliage_desaturation": 0.12,
+                        "palette_variant": "summer"
+                    }
+                }
             }
         },
         {
@@ -1041,6 +1467,77 @@
                         ]
                     }
                 ]
+            },
+            "seasonal_profile": {
+                "mode": "four_season_deciduous",
+                "supports_snow": true,
+                "deciduous_leaf_drop": true,
+                "seasons": {
+                    "spring": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.76,
+                        "wetness": 0.25,
+                        "dust_amount": 0.05,
+                        "foliage_density_mult": 1.05,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.05,
+                        "foliage_tint_rgb": [
+                            0.92,
+                            1.08,
+                            0.82
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "spring"
+                    },
+                    "summer": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.76,
+                        "wetness": 0.05,
+                        "dust_amount": 0.18,
+                        "foliage_density_mult": 1.0,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.0,
+                        "foliage_tint_rgb": [
+                            1.1,
+                            1.0,
+                            0.78
+                        ],
+                        "foliage_desaturation": 0.1,
+                        "palette_variant": "summer"
+                    },
+                    "autumn": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.76,
+                        "wetness": 0.1,
+                        "dust_amount": 0.22,
+                        "foliage_density_mult": 0.9,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.2,
+                        "foliage_tint_rgb": [
+                            1.22,
+                            0.92,
+                            0.56
+                        ],
+                        "foliage_desaturation": 0.22,
+                        "palette_variant": "autumn"
+                    },
+                    "winter": {
+                        "snow_amount": 0.45,
+                        "snow_slope_threshold": 0.7,
+                        "wetness": 0.1,
+                        "dust_amount": 0.05,
+                        "foliage_density_mult": 0.4,
+                        "bare_winter_broadleaf": true,
+                        "wind_strength_mult": 1.35,
+                        "foliage_tint_rgb": [
+                            0.92,
+                            0.88,
+                            0.8
+                        ],
+                        "foliage_desaturation": 0.48,
+                        "palette_variant": "winter"
+                    }
+                }
             }
         },
         {
@@ -1176,6 +1673,77 @@
                         ]
                     }
                 ]
+            },
+            "seasonal_profile": {
+                "mode": "mediterranean_wet_dry",
+                "supports_snow": false,
+                "deciduous_leaf_drop": false,
+                "seasons": {
+                    "spring": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.99,
+                        "wetness": 0.25,
+                        "dust_amount": 0.08,
+                        "foliage_density_mult": 1.05,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.0,
+                        "foliage_tint_rgb": [
+                            0.95,
+                            1.05,
+                            0.88
+                        ],
+                        "foliage_desaturation": 0.05,
+                        "palette_variant": "spring"
+                    },
+                    "summer": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.99,
+                        "wetness": 0.0,
+                        "dust_amount": 0.28,
+                        "foliage_density_mult": 0.95,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.1,
+                        "foliage_tint_rgb": [
+                            1.1,
+                            0.98,
+                            0.8
+                        ],
+                        "foliage_desaturation": 0.18,
+                        "palette_variant": "summer"
+                    },
+                    "autumn": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.99,
+                        "wetness": 0.15,
+                        "dust_amount": 0.18,
+                        "foliage_density_mult": 0.95,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.1,
+                        "foliage_tint_rgb": [
+                            1.08,
+                            0.94,
+                            0.78
+                        ],
+                        "foliage_desaturation": 0.15,
+                        "palette_variant": "autumn"
+                    },
+                    "winter": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.99,
+                        "wetness": 0.35,
+                        "dust_amount": 0.05,
+                        "foliage_density_mult": 1.0,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.2,
+                        "foliage_tint_rgb": [
+                            0.92,
+                            1.02,
+                            0.9
+                        ],
+                        "foliage_desaturation": 0.05,
+                        "palette_variant": "spring"
+                    }
+                }
             }
         },
         {
@@ -1308,6 +1876,77 @@
                         ]
                     }
                 ]
+            },
+            "seasonal_profile": {
+                "mode": "four_season_deciduous",
+                "supports_snow": true,
+                "deciduous_leaf_drop": true,
+                "seasons": {
+                    "spring": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.76,
+                        "wetness": 0.45,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 1.0,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.2,
+                        "foliage_tint_rgb": [
+                            0.92,
+                            1.06,
+                            0.88
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "spring"
+                    },
+                    "summer": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.76,
+                        "wetness": 0.25,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 1.0,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.1,
+                        "foliage_tint_rgb": [
+                            1.0,
+                            1.0,
+                            1.0
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "summer"
+                    },
+                    "autumn": {
+                        "snow_amount": 0.0,
+                        "snow_slope_threshold": 0.76,
+                        "wetness": 0.5,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.9,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.4,
+                        "foliage_tint_rgb": [
+                            1.14,
+                            0.9,
+                            0.64
+                        ],
+                        "foliage_desaturation": 0.15,
+                        "palette_variant": "autumn"
+                    },
+                    "winter": {
+                        "snow_amount": 0.35,
+                        "snow_slope_threshold": 0.72,
+                        "wetness": 0.55,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.75,
+                        "bare_winter_broadleaf": true,
+                        "wind_strength_mult": 1.65,
+                        "foliage_tint_rgb": [
+                            0.86,
+                            0.9,
+                            0.94
+                        ],
+                        "foliage_desaturation": 0.35,
+                        "palette_variant": "winter"
+                    }
+                }
             }
         },
         {
@@ -1445,6 +2084,77 @@
                         ]
                     }
                 ]
+            },
+            "seasonal_profile": {
+                "mode": "four_season_boreal",
+                "supports_snow": true,
+                "deciduous_leaf_drop": false,
+                "seasons": {
+                    "spring": {
+                        "snow_amount": 0.3,
+                        "snow_slope_threshold": 0.7,
+                        "wetness": 0.45,
+                        "dust_amount": 0.05,
+                        "foliage_density_mult": 0.95,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.25,
+                        "foliage_tint_rgb": [
+                            0.92,
+                            1.08,
+                            0.84
+                        ],
+                        "foliage_desaturation": 0.05,
+                        "palette_variant": "spring"
+                    },
+                    "summer": {
+                        "snow_amount": 0.05,
+                        "snow_slope_threshold": 0.8,
+                        "wetness": 0.3,
+                        "dust_amount": 0.1,
+                        "foliage_density_mult": 1.0,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.15,
+                        "foliage_tint_rgb": [
+                            1.0,
+                            1.0,
+                            1.0
+                        ],
+                        "foliage_desaturation": 0.0,
+                        "palette_variant": "summer"
+                    },
+                    "autumn": {
+                        "snow_amount": 0.25,
+                        "snow_slope_threshold": 0.7,
+                        "wetness": 0.4,
+                        "dust_amount": 0.08,
+                        "foliage_density_mult": 0.9,
+                        "bare_winter_broadleaf": false,
+                        "wind_strength_mult": 1.35,
+                        "foliage_tint_rgb": [
+                            1.1,
+                            0.92,
+                            0.66
+                        ],
+                        "foliage_desaturation": 0.18,
+                        "palette_variant": "autumn"
+                    },
+                    "winter": {
+                        "snow_amount": 0.85,
+                        "snow_slope_threshold": 0.56,
+                        "wetness": 0.2,
+                        "dust_amount": 0.0,
+                        "foliage_density_mult": 0.6,
+                        "bare_winter_broadleaf": true,
+                        "wind_strength_mult": 1.6,
+                        "foliage_tint_rgb": [
+                            0.84,
+                            0.88,
+                            0.94
+                        ],
+                        "foliage_desaturation": 0.4,
+                        "palette_variant": "winter"
+                    }
+                }
             }
         }
     ]

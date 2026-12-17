@@ -168,7 +168,7 @@ def _load_biome_rules() -> Any | None:
 
 
 def biome_slot_rules(biome_id: str | None, base_rules: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
-    """Derive per-slot PCG scatter rules from docs/research/biome_rules_matrix.json for `biome_id`."""
+    """Derive per-slot PCG scatter rules from ai_biome_composer/core/biome_rules_matrix.json for `biome_id`."""
     out = {slot: dict(rule) for slot, rule in (base_rules or SLOT_RULES).items()}
     if not biome_id:
         return out
@@ -696,6 +696,55 @@ def _water_exclusion_node(unreal: Any, g: _PCG, plan: dict[str, Any], row: float
     return water_box
 
 
+def _camera_corridor_exclusion_node(
+    unreal: Any,
+    g: _PCG,
+    *,
+    row: float = 3.5,
+    tag: str = "PCG_CameraCorridor_Exclusion",
+    corridor_half_width_cm: float = 250.0,
+) -> Any:
+    """Create a PCG GetSplineData -> SplineSampler exclusion node for tagged camera corridors if present."""
+    spline_cls = getattr(unreal, "PCGGetSplineSettings", None)
+    sampler_cls = getattr(unreal, "PCGSplineSamplerSettings", None)
+    if spline_cls is None or sampler_cls is None:
+        return None
+    try:
+        actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        tag_name = unreal.Name(tag)
+        has_corridor = any(tag_name in list(a.tags) for a in actor_sub.get_all_level_actors())
+        if not has_corridor:
+            return None
+        sp_node, sp_settings = g.node("PCGGetSplineSettings", 0, row)
+        sel = sp_settings.get_editor_property("actor_selector")
+        sel.set_editor_property("actor_filter", _enum(unreal, "PCGActorFilter", "ALL_WORLD_ACTORS"))
+        sel.set_editor_property("actor_selection", _enum(unreal, "PCGActorSelection", "BY_TAG"))
+        sel.set_editor_property("actor_selection_tag", tag)
+        sp_settings.set_editor_property("actor_selector", sel)
+
+        samp_node, samp_settings = g.node("PCGSplineSamplerSettings", 1, row)
+        try:
+            params = samp_settings.get_editor_property("spline_sampler_params")
+            params.set_editor_property("distance_increment", 150.0)
+            samp_settings.set_editor_property("spline_sampler_params", params)
+        except Exception:
+            pass
+        g.edge(sp_node, samp_node, "Spline")
+
+        bm_cls = getattr(unreal, "PCGBoundsModifierSettings", None)
+        if bm_cls is not None:
+            bmod, bms = g.node("PCGBoundsModifierSettings", 1.5, row)
+            bms.set_editor_property("bounds_min", unreal.Vector(-corridor_half_width_cm, -corridor_half_width_cm, -300.0))
+            bms.set_editor_property("bounds_max", unreal.Vector(corridor_half_width_cm, corridor_half_width_cm, 300.0))
+            bms.set_editor_property("mode", _enum(unreal, "PCGBoundsModifierMode", "SET"))
+            g.edge(samp_node, bmod, "In")
+            return bmod
+        return samp_node
+    except Exception as exc:
+        _log(f"PCG: camera corridor exclusion skipped ({exc}).")
+        return None
+
+
 def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
     g = _PCG(unreal, graph)
     landscape, ls = g.node("PCGGetLandscapeSettings", 0, 0)
@@ -728,6 +777,8 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
 
     water_box = _water_exclusion_node(unreal, g, plan, 3)
 
+    corridor_exclusion = _camera_corridor_exclusion_node(unreal, g, row=3.5)
+
     border = None
     if plan["border"]:
         points = []
@@ -757,6 +808,8 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
             continue
         extra_list = [n for n, use in ((path_tex, br["avoid_path"]), (border, br["slot"] in THINNED_SLOTS))
                       if n is not None and use]
+        if corridor_exclusion is not None and br["slot"] in ("TreeMeshes", "ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes"):
+            extra_list.append(corridor_exclusion)
         if canopy_node is not None and br.get("canopy_suppress"):
             extra_list.append(canopy_node)
         pts_out = _wire_branch_pipeline(unreal, g, landscape, None, water_box, tuple(extra_list), br, materials, r, unbounded=True)

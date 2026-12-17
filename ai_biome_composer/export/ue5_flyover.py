@@ -31,13 +31,37 @@ TREE_CM = 2300.0
 FOCAL_MM = 24.0
 SENSOR_WIDTH_MM = 36.0
 SENSOR_HEIGHT_MM = 20.25
+MIN_FOCUS_DISTANCE_CM = 500.0
+CAMERA_CORRIDOR_EXCLUSION_TAG = "PCG_CameraCorridor_Exclusion"
+
+# Canonical full-frame (36.0 x 20.25 mm) lens presets from docs/research/cinematography_and_flyovers.md.
 LENS_PRESETS: dict[str, tuple[float, float]] = {
-    "establishing": (24.0, 8.0),
-    "ultra_wide": (21.0, 11.0),
-    "natural": (35.0, 5.6),
-    "telephoto": (85.0, 4.5),
+    "grounded_wide_establishing": (24.0, 8.0),
+    "low_hero_reveal": (21.0, 11.0),
+    "cinematic_aerial_standard": (35.0, 5.6),
+    "compressed_telephoto_vista": (85.0, 4.5),
 }
-VALLEY_CM_PER_S = 1500.0  # an unhurried drone; faster smears what is near and outruns falling snow and rain
+_LENS_PRESET_ALIASES: dict[str, str] = {
+    "establishing": "grounded_wide_establishing",
+    "ultra_wide": "low_hero_reveal",
+    "natural": "cinematic_aerial_standard",
+    "telephoto": "compressed_telephoto_vista",
+}
+LENS_PRESET_HEIGHT_CM: dict[str, float] = {
+    "grounded_wide_establishing": 170.0,
+    "low_hero_reveal": 100.0,
+    "cinematic_aerial_standard": 2800.0,
+    "compressed_telephoto_vista": 1800.0,
+}
+VALLEY_CM_PER_S = 1500.0  # legacy reference constant; flyover() uses cinematic_speed_cm_s()
+
+
+def resolve_lens_preset(preset: str | None) -> tuple[str, float, float]:
+    """Resolve a canonical or legacy lens preset name to (canonical_name, focal_mm, aperture_fstop)."""
+    raw = str(preset or "grounded_wide_establishing").strip().lower()
+    canonical = raw if raw in LENS_PRESETS else _LENS_PRESET_ALIASES.get(raw, "grounded_wide_establishing")
+    focal_mm, fstop = LENS_PRESETS[canonical]
+    return canonical, focal_mm, fstop
 
 
 def resolve_style(style: str) -> str:
@@ -51,11 +75,35 @@ def resolve_style(style: str) -> str:
 
 
 def cinematic_speed_cm_s(altitude_cm: float, focal_mm: float = FOCAL_MM) -> float:
-    """Altitude-scaled speed formula with telephoto damping (cinematography_and_flyovers.md)."""
-    alt_m = max(1.0, float(altitude_cm) / 100.0)
-    base_cm_s = max(400.0, min(4200.0, 600.0 + alt_m * 35.0))
-    damping = min(1.0, 35.0 / max(14.0, float(focal_mm)))
-    return round(base_cm_s * damping, 2)
+    """4-band altitude-scaled camera speed with telephoto damping (cinematography_and_flyovers.md).
+
+    Bands:
+    - Low Ground (150-400 cm): 80-250 cm/s
+    - Low Canopy (600-2,000 cm): 300-800 cm/s
+    - Mid-Aerial (2,500-8,000 cm): 800-2,000 cm/s
+    - High Aerial (>10,000 cm): 2,000-4,500 cm/s
+    Telephoto damping: multiply by (35 / focal_mm) whenever focal_mm >= 50 mm.
+    """
+    alt = max(0.0, float(altitude_cm))
+    if alt <= 150.0:
+        base = 80.0
+    elif alt <= 400.0:
+        base = 80.0 + (alt - 150.0) / 250.0 * (250.0 - 80.0)
+    elif alt <= 600.0:
+        base = 250.0 + (alt - 400.0) / 200.0 * (300.0 - 250.0)
+    elif alt <= 2000.0:
+        base = 300.0 + (alt - 600.0) / 1400.0 * (800.0 - 300.0)
+    elif alt <= 2500.0:
+        base = 800.0
+    elif alt <= 8000.0:
+        base = 800.0 + (alt - 2500.0) / 5500.0 * (2000.0 - 800.0)
+    elif alt <= 10000.0:
+        base = 2000.0
+    else:
+        base = min(4500.0, 2000.0 + (alt - 10000.0) / 10000.0 * (4500.0 - 2000.0))
+    focal = max(14.0, float(focal_mm))
+    damping = (35.0 / focal) if focal >= 50.0 else 1.0
+    return round(base * damping, 2)
 
 
 def _ease(t: float) -> float:
@@ -188,12 +236,14 @@ def flyover(height: Height, style: str, seconds: float = DEFAULT_SHOT_SECONDS, *
     count = max(8, int(round(seconds / KEY_SECONDS)) + 1)
     far = reach * 0.9
     a0 = math.radians(heading)
-    damping = min(1.0, 35.0 / max(14.0, float(focal_mm)))
+    focal = max(14.0, float(focal_mm))
+    damping = (35.0 / focal) if focal >= 50.0 else 1.0
     line: list[tuple[float, float]] = []
     first, last = 0.0, 1.0
     if style in ("Follow the valley", "Low river skim"):
         line = valley_line(height, far, floor)
-        speed = VALLEY_CM_PER_S * (0.85 if style == "Low river skim" else 1.0) * damping
+        est_alt_cm = 950.0 if style == "Low river skim" else max(1200.0, clear * 0.85)
+        speed = cinematic_speed_cm_s(est_alt_cm, focal)
         first, last = _stretch(line, speed * seconds)
     elif style == "Sweep in":
         ahead, side = (math.cos(a0), math.sin(a0)), (-math.sin(a0), math.cos(a0))
@@ -278,6 +328,12 @@ def flyover(height: Height, style: str, seconds: float = DEFAULT_SHOT_SECONDS, *
     return [(round(k * real, 4), place[k], (0.0, pitch[k], yaw[k])) for k in range(count)]
 
 
+def horizontal_fov_deg(focal_mm: float = FOCAL_MM, sensor_width_mm: float = SENSOR_WIDTH_MM) -> float:
+    """Compute horizontal field of view in degrees for a full-frame sensor."""
+    focal = max(10.0, float(focal_mm))
+    return round(math.degrees(2.0 * math.atan(float(sensor_width_mm) / (2.0 * focal))), 2)
+
+
 def validate_flight_clearance(
     keys: list[Key],
     height: Height,
@@ -286,12 +342,21 @@ def validate_flight_clearance(
     reach: float = 90000.0,
     sample_step_cm: float = 100.0,
     sphere_radius_cm: float = 150.0,
-    min_clearance_cm: float = 250.0,
+    min_clearance_cm: float | None = None,
+    low_hero: bool = False,
+    focal_mm: float = FOCAL_MM,
+    canopy_height: Height | None = None,
+    foreground_ray_cm: float = 450.0,
 ) -> dict[str, Any]:
-    """Automated 100 cm rail collision + horizon-edge frustum check before rendering."""
+    """3-layer 100 cm rail clearance check: terrain, 150 cm sphere + 250-500 cm foreground ray, +/-HFOV/2 horizon."""
     floor = water_z if water_z is not None else -1.0e9
+    req_clearance = float(min_clearance_cm) if min_clearance_cm is not None else (80.0 if low_hero else 150.0)
+    hfov_deg = horizontal_fov_deg(focal_mm)
+    half_hfov_rad = math.radians(hfov_deg * 0.5)
+    ray_dists = (250.0, max(250.0, min(500.0, float(foreground_ray_cm))))
     min_room = 1.0e9
-    collisions = 0
+    terrain_collisions = 0
+    foreground_collisions = 0
     horizon_exposed = False
     samples = 0
     for (_t0, p0, r0), (_t1, p1, r1) in zip(keys[:-1], keys[1:]):
@@ -302,30 +367,55 @@ def validate_flight_clearance(
             x = p0[0] + (p1[0] - p0[0]) * u
             y = p0[1] + (p1[1] - p0[1]) * u
             z = p0[2] + (p1[2] - p0[2]) * u
+            pitch_rad = math.radians(r0[1] + (r1[1] - r0[1]) * u)
             yaw_rad = math.radians(r0[2] + (r1[2] - r0[2]) * u)
             samples += 1
             gz = max(ground_below(height, x, y, sphere_radius_cm, floor), floor)
             room = z - gz
             min_room = min(min_room, room)
-            if room < min_clearance_cm:
-                collisions += 1
-            look_x = x + math.cos(yaw_rad) * reach * 0.65
-            look_y = y + math.sin(yaw_rad) * reach * 0.65
-            if height(look_x, look_y) is None and math.hypot(look_x, look_y) > reach * 0.98:
-                horizon_exposed = True
+            if room < req_clearance:
+                terrain_collisions += 1
+            cp = math.cos(pitch_rad)
+            sp = math.sin(pitch_rad)
+            for rd in ray_dists:
+                rx = x + cp * math.cos(yaw_rad) * rd
+                ry = y + cp * math.sin(yaw_rad) * rd
+                rz = z + sp * rd
+                rgz = height(rx, ry)
+                if rgz is not None and rz < max(rgz, floor) + req_clearance * 0.5:
+                    foreground_collisions += 1
+                    break
+                if canopy_height is not None:
+                    cz = canopy_height(rx, ry)
+                    if cz is not None and rz < cz + 100.0:
+                        foreground_collisions += 1
+                        break
+            for delta_yaw in (-half_hfov_rad, 0.0, half_hfov_rad):
+                fyaw = yaw_rad + delta_yaw
+                look_x = x + math.cos(fyaw) * reach * 0.65
+                look_y = y + math.sin(fyaw) * reach * 0.65
+                if height(look_x, look_y) is None and math.hypot(look_x, look_y) > reach * 0.98:
+                    horizon_exposed = True
+                    break
+    total_collisions = terrain_collisions + foreground_collisions
     return {
-        "ok": collisions == 0 and not horizon_exposed,
+        "ok": total_collisions == 0 and not horizon_exposed,
         "samples": samples,
         "min_clearance_cm": round(min_room if samples else 0.0, 2),
-        "collisions": collisions,
+        "min_required_clearance_cm": req_clearance,
+        "terrain_collisions": terrain_collisions,
+        "foreground_collisions": foreground_collisions,
+        "collisions": total_collisions,
         "horizon_edge_exposed": horizon_exposed,
+        "hfov_deg": hfov_deg,
     }
 
 
 def build_rail_rig_data(keys: list[Key], *, look_distance_cm: float = 25000.0) -> dict[str, Any]:
-    """Convert camera keys into decoupled ACineCameraRigRail points and LookAtTarget points."""
+    """Convert camera keys into decoupled ACineCameraRigRail points, LookAtTarget points, and clamped focus distances."""
     rail_points: list[tuple[float, tuple[float, float, float]]] = []
     look_points: list[tuple[float, tuple[float, float, float]]] = []
+    focus_distances_cm: list[tuple[float, float]] = []
     for sec, pos, (_roll, pitch_deg, yaw_deg) in keys:
         rail_points.append((sec, pos))
         pr = math.radians(pitch_deg)
@@ -334,8 +424,14 @@ def build_rail_rig_data(keys: list[Key], *, look_distance_cm: float = 25000.0) -
         tx = pos[0] + cp * math.cos(yr) * look_distance_cm
         ty = pos[1] + cp * math.sin(yr) * look_distance_cm
         tz = pos[2] + math.sin(pr) * look_distance_cm
-        look_points.append((sec, (tx, ty, tz)))
-    return {"rail_points_cm": rail_points, "look_at_points_cm": look_points}
+        tgt = (tx, ty, tz)
+        look_points.append((sec, tgt))
+        focus_distances_cm.append((sec, round(max(MIN_FOCUS_DISTANCE_CM, math.dist(pos, tgt)), 1)))
+    return {
+        "rail_points_cm": rail_points,
+        "look_at_points_cm": look_points,
+        "focus_distances_cm": focus_distances_cm,
+    }
 
 
 # ----------------------------------------------------------------------------
@@ -346,11 +442,67 @@ def sequence_path(slug: str) -> str:
     return f"/Game/AIBiome/{slug}/LS_{slug}_Flyover"
 
 
+def spawn_camera_corridor_exclusion(
+    unreal: Any,
+    slug: str,
+    keys: list[Key],
+    *,
+    folder: str | None = None,
+) -> Any:
+    """Spawn or update a world-space Spline actor tagged PCG_CameraCorridor_Exclusion along the flyover path."""
+    actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    tag_name = unreal.Name(CAMERA_CORRIDOR_EXCLUSION_TAG)
+    label = f"{slug}_CameraCorridorExclusion"
+    existing = None
+    for actor in list(actor_sub.get_all_level_actors()):
+        try:
+            if actor.get_actor_label() == label or tag_name in list(actor.tags):
+                existing = actor
+                break
+        except Exception:
+            continue
+    if existing is None:
+        base_pos = keys[0][1] if keys else (0.0, 0.0, 0.0)
+        existing = actor_sub.spawn_actor_from_class(unreal.Actor, unreal.Vector(*base_pos))
+        existing.set_actor_label(label)
+        if folder:
+            try:
+                existing.set_folder_path(folder)
+            except Exception:
+                pass
+    try:
+        tags = list(existing.tags)
+        if tag_name not in tags:
+            tags.append(tag_name)
+            existing.set_editor_property("tags", tags)
+    except Exception:
+        pass
+    spline = existing.get_component_by_class(unreal.SplineComponent)
+    if spline is None and hasattr(existing, "add_component_by_class"):
+        try:
+            spline = existing.add_component_by_class(unreal.SplineComponent, False, unreal.Transform(), False)
+        except Exception:
+            spline = None
+    if spline is not None:
+        try:
+            spline.clear_spline_points(False)
+            for idx, (_sec, pt, _rot) in enumerate(keys):
+                spline.add_spline_point(unreal.Vector(*pt), unreal.SplineCoordinateSpace.WORLD, False)
+                try:
+                    spline.set_spline_point_type(idx, unreal.SplinePointType.CURVE, False)
+                except Exception:
+                    pass
+            spline.update_spline()
+        except Exception:
+            pass
+    return existing
+
+
 def build_sequence(unreal: Any, slug: str, keys: list[Key], *, sky_actor: Any = None,
                    hours: tuple[float, float] | None = None, dof: bool = True,
                    focus_distance_cm: float = 6500.0, aperture_fstop: float | None = None,
-                   lens_preset: str = "establishing", focal_mm: float | None = None,
-                   use_rig_rail: bool = True) -> Any:
+                   lens_preset: str = "grounded_wide_establishing", focal_mm: float | None = None,
+                   use_rig_rail: bool = True, spawn_corridor_exclusion: bool = True) -> Any:
     """Create (or refill) the biome's flyover sequence: decoupled CameraRigRail + LookAtTarget or direct camera."""
     eal, path = unreal.EditorAssetLibrary, sequence_path(slug)
     folder, name = path.rsplit("/", 1)
@@ -369,9 +521,10 @@ def build_sequence(unreal: Any, slug: str, keys: list[Key], *, sky_actor: Any = 
     seq.set_view_range_start(0.0)
     seq.set_view_range_end(keys[-1][0])
 
-    preset_focal, preset_fstop = LENS_PRESETS.get(lens_preset, (FOCAL_MM, 8.0))
+    _canonical_lens, preset_focal, preset_fstop = resolve_lens_preset(lens_preset)
     chosen_focal = float(focal_mm if focal_mm is not None else preset_focal)
     chosen_fstop = float(aperture_fstop if aperture_fstop is not None else preset_fstop)
+    clamped_focus = max(MIN_FOCUS_DISTANCE_CM, float(focus_distance_cm))
 
     camera = seq.add_spawnable_from_class(unreal.CineCameraActor)
     camera.set_display_name("Flyover Camera")
@@ -388,7 +541,7 @@ def build_sequence(unreal: Any, slug: str, keys: list[Key], *, sky_actor: Any = 
     focus = lens.get_editor_property("focus_settings")
     if dof and hasattr(getattr(unreal, "CameraFocusMethod", None), "MANUAL"):
         focus.set_editor_property("focus_method", unreal.CameraFocusMethod.MANUAL)
-        focus.set_editor_property("manual_focus_distance", float(focus_distance_cm))
+        focus.set_editor_property("manual_focus_distance", clamped_focus)
         try:
             lens.set_editor_property("current_aperture", chosen_fstop)
         except Exception:
@@ -445,6 +598,24 @@ def build_sequence(unreal: Any, slug: str, keys: list[Key], *, sky_actor: Any = 
             lookat.set_editor_property("allow_roll", False)
             lookat.set_editor_property("actor_to_track", target.get_object_template())
             cam_tmpl.set_editor_property("lookat_tracking_settings", lookat)
+            if dof and rig_data.get("focus_distances_cm"):
+                try:
+                    cam_comp_binding = seq.add_possessable(lens)
+                    f_track = cam_comp_binding.add_track(unreal.MovieSceneFloatTrack)
+                    f_track.set_property_name_and_path("ManualFocusDistance", "FocusSettings.ManualFocusDistance")
+                    f_sec = f_track.add_section()
+                    f_sec.set_range(0, end)
+                    f_chan = f_sec.get_all_channels()[0]
+                    for seconds, fdist in rig_data["focus_distances_cm"]:
+                        f_chan.add_key(
+                            unreal.FrameNumber(int(round(seconds * FPS))),
+                            float(max(MIN_FOCUS_DISTANCE_CM, fdist)),
+                            0.0,
+                            unreal.MovieSceneTimeUnit.DISPLAY_RATE,
+                            unreal.MovieSceneKeyInterpolation.AUTO,
+                        )
+                except Exception:
+                    pass
             rig_built = True
         except Exception:
             rig_built = False
@@ -471,6 +642,11 @@ def build_sequence(unreal: Any, slug: str, keys: list[Key], *, sky_actor: Any = 
         for frame, hour in ((0, hours[0]), (end, hours[1])):  # past 24 simply runs into the next day
             day.get_all_channels()[0].add_key(unreal.FrameNumber(frame), hour * 100.0, 0.0, unreal.MovieSceneTimeUnit.DISPLAY_RATE,
                                               unreal.MovieSceneKeyInterpolation.LINEAR)
+    if spawn_corridor_exclusion:
+        try:
+            spawn_camera_corridor_exclusion(unreal, slug, keys, folder=f"AIBiome/{slug}")
+        except Exception:
+            pass
     eal.save_loaded_asset(seq, False)
     return seq
 

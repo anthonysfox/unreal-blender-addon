@@ -36,7 +36,7 @@ import types
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-STUDIO_UI_VERSION = "10"
+STUDIO_UI_VERSION = "11"
 EUW_FOLDER = "/Game/AIBiome/UI"
 EUW_NAME = "EUW_AIBiomeComposer"
 EUW_ASSET_PATH = f"{EUW_FOLDER}/{EUW_NAME}"
@@ -74,6 +74,20 @@ PRESETS = (
     "GOLDEN_SAVANNA",
     "MEDITERRANEAN_COAST",
     "TROPICAL_JUNGLE_GORGE",
+)
+SEASONS = ("spring", "summer", "autumn", "winter")
+LENS_PRESET_OPTIONS = (
+    "grounded_wide_establishing",
+    "low_hero_reveal",
+    "cinematic_aerial_standard",
+    "compressed_telephoto_vista",
+)
+LIGHTING_PRESET_OPTIONS = (
+    "golden_hour_crosslit",
+    "crisp_morning",
+    "clear_midday",
+    "overcast_moody",
+    "blue_hour_twilight",
 )
 RESOLUTIONS = ("505", "1009", "2017")
 TIERS = ("FAST", "BALANCED", "CINEMATIC")
@@ -116,12 +130,14 @@ FLIGHT_SECONDS = 20.0
 # Button widget name -> StudioUI method. Tab and Fab row buttons are bound by index.
 BUTTON_HANDLERS = {
     "btn_generate": "on_generate",
+    "btn_season_apply": "on_season_apply",
     "btn_update": "on_update",
     "btn_variation": "on_variation",
     "btn_back": "on_back",
     "btn_search": "on_search",
     "btn_missing": "on_find_missing",
     "btn_add_all": "on_add_all",
+    "btn_reindex_resume": "on_reindex_resume",
     "btn_choice_install": "on_choice_install",
     "btn_choice_cancel": "on_choice_cancel",
     "btn_discover": "on_discover",
@@ -134,6 +150,7 @@ BUTTON_HANDLERS = {
     "btn_sky_look": "on_sky_look",
     "btn_sky_recipe": "on_sky_recipe",
     "btn_sky_off": "on_sky_off",
+    "btn_light_preset": "on_light_preset",
     "btn_fly_make": "on_fly_make",
     "btn_fly_play": "on_fly_play",
     "btn_fly_render": "on_fly_render",
@@ -197,6 +214,7 @@ def _generate_tab() -> dict[str, Any]:
                                    hint="misty fjord with mossy boulders and birch"),
               min_height=72.0, slot={"pad": (0, 0, 0, 6)}),
         _field("Preset", _node("EditorUtilityComboBoxString", "cmb_preset")),
+        _field("Season", _node("EditorUtilityComboBoxString", "cmb_season")),
         _field("Resolution", _node("EditorUtilityComboBoxString", "cmb_resolution")),
         _field("Quality tier", _node("EditorUtilityComboBoxString", "cmb_tier")),
         _field("World size", _node("EditorUtilityComboBoxString", "cmb_world_size")),
@@ -205,6 +223,8 @@ def _generate_tab() -> dict[str, Any]:
         _note("", "txt_api_note"),
         _button("btn_generate", "Generate & Import Biome", slot={"pad": (0, 8, 0, 4)},
                 tooltip="Generates in the background, then builds it where you chose."),
+        _button("btn_season_apply", "Apply Season to Biome", slot={"pad": (0, 2, 0, 6)},
+                tooltip="Applies the selected season (MPC snow/wetness + GlobalFoliageActor) to the active biome."),
         _heading("Change the biome in this level"),
         _note("", "txt_recipe"),
         _node("SizeBox", "", _node("EditorUtilityMultiLineEditableTextBox", "txt_change",
@@ -241,6 +261,9 @@ def _fab_tab() -> dict[str, Any]:
                 tooltip="Looks for free Fab assets this biome has no match for. Downloads nothing."),
         _button("btn_add_all", "Add These & Scatter", slot={"pad": (0, 2, 0, 4)},
                 tooltip="Downloads the listed assets in High quality, then rebuilds the scatter with them."),
+        _button("btn_reindex_resume", "Re-index & Resume Build", slot={"pad": (0, 2, 0, 4)},
+                tooltip="Scans newly downloaded assets into asset_catalog.json and resumes any paused scene build."),
+        _note("", "txt_pending"),
         _heading("Search Fab"),
         _field("Keywords", _node("EditorUtilityEditableTextBox", "txt_search", hint="fern, mossy boulder, birch")),
         _field("Source", _node("EditorUtilityComboBoxString", "cmb_fab_mode")),
@@ -310,9 +333,13 @@ def _sky_tab() -> dict[str, Any]:
         *sliders,
         _button("btn_sky_off", "Back to the Level's Own Lights", slot={"pad": (0, 6, 0, 4)},
                 tooltip="Takes Ultra Dynamic Sky out of this level and switches the original sun, sky and fog back on."),
+        _field("PBL lighting preset", _node("EditorUtilityComboBoxString", "cmb_light_preset")),
+        _button("btn_light_preset", "Apply PBL Preset", slot={"pad": (0, 2, 0, 6)},
+                tooltip="Applies calibrated Lux, Kelvin, source angle, fog, and EV100 exposure to the level's lights."),
         _heading("Flyover"),
         _note("No flight yet.", "txt_fly"),
         _field("Flight", _node("EditorUtilityComboBoxString", "cmb_fly_style")),
+        _field("Lens preset", _node("EditorUtilityComboBoxString", "cmb_fly_lens")),
         _field("Length (seconds)", _node("EditorUtilitySpinBox", "spin_fly_seconds", min=4.0, max=180.0, slider_min=5.0,
                                          slider_max=60.0, delta=1.0)),
         _field("Hours that pass on the way", _node("EditorUtilitySpinBox", "spin_fly_hours", min=0.0, max=24.0, slider_min=0.0,
@@ -820,6 +847,7 @@ class StudioUI:
             self._connect(find(f"btn_tab_{key}"), "on_clicked", lambda i=index: self.show_tab(i))
 
         self._fill_combo("cmb_preset", PRESETS, defaults["preset"])
+        self._fill_combo("cmb_season", SEASONS, defaults.get("season", "summer"))
         self._fill_combo("cmb_resolution", RESOLUTIONS, str(defaults["resolution"]))
         self._fill_combo("cmb_tier", TIERS, defaults["tier"])
         wp_sizes = _load_sibling("ue5_world_partition.py", "aibiome_wp_ui").WORLD_SIZES
@@ -843,8 +871,10 @@ class StudioUI:
                 self._connect(spin, "on_end_slider_movement", self.on_slider_released)
 
         self._fill_combo("cmb_sky_look", (PICK_LOOK, *self.sky_rules.LOOKS), PICK_LOOK)
+        self._fill_combo("cmb_light_preset", LIGHTING_PRESET_OPTIONS, defaults.get("lighting_preset", LIGHTING_PRESET_OPTIONS[0]))
         flights = self.session._flights().STYLES
         self._fill_combo("cmb_fly_style", flights, flights[0])
+        self._fill_combo("cmb_fly_lens", LENS_PRESET_OPTIONS, defaults.get("lens_preset", LENS_PRESET_OPTIONS[0]))
         qualities = self.session._quality().MODES
         self._fill_combo("cmb_quality", qualities, getattr(self.session, "quality_mode", qualities[0]))
         self._connect(find("cmb_quality"), "on_selection_changed", self.on_quality_changed)
@@ -888,7 +918,7 @@ class StudioUI:
         """Opening a level recreates the tab, so keep what was filled in. ``_api_key`` handles the key."""
         self.form = {name: str(self.widget(name).get_text()) for name in ("txt_prompt", "txt_change")}
         self.form.update({name: str(self.widget(name).get_selected_option())
-                          for name in ("cmb_preset", "cmb_resolution", "cmb_tier", "cmb_world_size", "cmb_place")})
+                          for name in ("cmb_preset", "cmb_season", "cmb_resolution", "cmb_tier", "cmb_world_size", "cmb_place")})
 
     def _restore_form(self) -> None:
         for name, value in self.form.items():
@@ -1162,6 +1192,12 @@ class StudioUI:
             self.suggested_for = slug
             self._render_results()
             self._refresh_buttons()
+            pending = self.session.get_pending_build_state()
+            if pending and pending.get("pending_slots"):
+                fab_pipe = _load_sibling("ue5_fab_pipeline.py", "aibiome_fab_pipeline_ui")
+                self._set_text("txt_pending", fab_pipe.format_pending_pause_markdown(pending))
+            else:
+                self._set_text("txt_pending", "")
             self.say(f"Fab search failed: {error}" if error else summarize_gaps(slug, gaps, self.results))
 
         self._later(lambda: self.session.find_missing(slug, self._guard(_done)))
@@ -1171,7 +1207,7 @@ class StudioUI:
             self.say("Press Find Missing Assets first.")
             return
         items, slug = list(self.results), self.suggested_for
-        new_ground = any(item["slot"] == "Ground" for item in items)
+        new_ground = any(item["slot"] in ("Ground", "terrain_materials") for item in items)
         self.adding = True
         self._drop_suggestions()
 
@@ -1437,17 +1473,60 @@ class StudioUI:
 
         self.session.add_sky_plugin(self.say, self._guard(_done))
 
+    def on_season_apply(self) -> None:
+        if self.scan is None:
+            self.say("Open a level with a biome first.")
+            return
+        season = str(self.widget("cmb_season").get_selected_option() or "summer")
+        res = self.session.apply_season(self.scan["slug"], season)
+        snow = float((res.get("plan") or {}).get("snow_mpc_scalars", {}).get("SnowAmount", 0.0))
+        self.say(f"Applied {season} season to {self.scan['slug']} (snow={snow:.2f}).")
+
+    def on_reindex_resume(self) -> None:
+        slug = self.scan["slug"] if self.scan is not None else self.session.slug
+        self.say("Re-indexing project assets into asset_catalog.json...")
+        res = self.session.reindex_and_resume(slug)
+        status = res.get("status", "unknown")
+        if status == "still_missing":
+            missing = ", ".join(res.get("remaining_missing") or [])
+            msg = f"Still missing slots after re-index: {missing}. Download them and press Re-index & Resume again."
+            self._set_text("txt_pending", msg)
+            self.say(msg)
+            return
+        self._set_text("txt_pending", "")
+        if res.get("resumed_slug"):
+            self._report_scatter(res["resumed_slug"], f"Re-indexed catalog and resumed {res['resumed_slug']}.")
+        else:
+            self.say(f"Re-indexed asset_catalog.json ({res.get('catalog_total', 0)} assets).")
+
+    def on_light_preset(self) -> None:
+        if self.scan is None:
+            self.say("Open a level with a biome first.")
+            return
+        preset = str(self.widget("cmb_light_preset").get_selected_option() or LIGHTING_PRESET_OPTIONS[0])
+        res = self.session.apply_pbl_lighting(self.scan["slug"], preset)
+        plan = res.get("plan") or {}
+        self.say(f"Applied PBL preset {preset} ({plan.get('sun_intensity_lux', 0):.0f} Lux, {plan.get('sun_temperature_k', 0):.0f}K).")
+
     def on_fly_make(self) -> None:
         if self.scan is None:
             self.say("Open a level with a biome first.")
             return
         style = str(self.widget("cmb_fly_style").get_selected_option())
-        result = self.session.make_flyover(self.scan["slug"], style, float(self.widget("spin_fly_seconds").get_value()),
-                                           float(self.widget("spin_fly_hours").get_value()))
+        lens_preset = str(self.widget("cmb_fly_lens").get_selected_option() or LENS_PRESET_OPTIONS[0])
+        result = self.session.make_flyover(
+            self.scan["slug"],
+            style,
+            float(self.widget("spin_fly_seconds").get_value()),
+            float(self.widget("spin_fly_hours").get_value()),
+            lens_preset=lens_preset,
+        )
         self._refresh_sky()
         passing = " Time passes on the way." if result["timelapse"] else ""
-        self._set_text("txt_fly", f"{style}, {result['seconds']:.0f} seconds. Edit it in {result['sequence'].rsplit('.', 1)[0]}.")
-        self.say(f"The flight is ready.{passing} Press Play to watch it.")
+        clr = result.get("clearance") or {}
+        clr_note = "Clearance OK" if clr.get("ok", True) else f"Clearance warnings: {clr.get('collisions', 0)} hits"
+        self._set_text("txt_fly", f"{style} ({lens_preset}), {result['seconds']:.0f}s | {clr_note}. Edit in {result['sequence'].rsplit('.', 1)[0]}.")
+        self.say(f"The flight is ready.{passing} {clr_note}. Press Play to watch it.")
 
     def on_fly_play(self) -> None:
         if self.scan is not None and not self.session.play_flyover(self.scan["slug"]):

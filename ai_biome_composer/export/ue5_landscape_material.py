@@ -51,7 +51,8 @@ DEFAULTS_FOLDER = f"{CONTENT_ROOT}/Defaults"
 MASTER_MATERIAL_NAME = "M_AIBiome_Landscape_Auto"
 ACTIVE_INSTANCE_NAME = "MI_AIBiome_Landscape_Active"
 GROUND_MATERIAL_NAME = "M_AIBiome_Ground"   # what biomes made in the Studio tab use; the one above stays as it is
-GROUND_BUILD_VERSION = "2"
+GROUND_BUILD_VERSION = "3"   # 3: optional Z-up snow/weather blend from MPC_AIBiome_SeasonSnow
+SEASON_MPC_PATH = f"{CONTENT_ROOT}/MPC_AIBiome_SeasonSnow"
 
 LAYERS = ("Ground", "Cliff", "Path", "Shoreline")
 LAYER_TEXTURE_SLOTS = ("BaseColor", "Normal", "ORM", "Height")
@@ -774,9 +775,39 @@ def covered(g: _Graph, f: dict[str, Any], color: Any, col: int) -> Any:
     return g.lerp(color, plants, share, col)
 
 
+def _mpc_param(g: _Graph, param_name: str) -> Any | None:
+    """Read a scalar parameter from MPC_AIBiome_SeasonSnow when the asset exists."""
+    key = ("mpc", param_name)
+    if key in g.cache:
+        return g.cache[key]
+    expr_cls = getattr(g.u, "MaterialExpressionCollectionParameter", None)
+    if expr_cls is None or not g.u.EditorAssetLibrary.does_asset_exist(SEASON_MPC_PATH):
+        g.cache[key] = None
+        return None
+    mpc = g.u.EditorAssetLibrary.load_asset(SEASON_MPC_PATH)
+    if mpc is None:
+        g.cache[key] = None
+        return None
+    try:
+        node = g.node("MaterialExpressionCollectionParameter", 0, collection=mpc, parameter_name=g.u.Name(param_name))
+        g.cache[key] = (node, "")
+    except Exception:
+        g.cache[key] = None
+    return g.cache[key]
+
+
 def weathered(g: _Graph, f: dict[str, Any], s: dict[str, Any], col: int, *, puddles: bool = True) -> dict[str, Any]:
     """Rain darkens and glosses, puddles fill level ground, snow settles on what faces up, dust dulls. ``s``: bc, n, r, spec."""
     wet, snow, dust, up = g.param("Wetness"), g.param("Snow"), g.param("Dust"), f["up"]
+    mpc_snow = _mpc_param(g, "SnowAmount")
+    mpc_wet = _mpc_param(g, "Wetness")
+    mpc_dust = _mpc_param(g, "DustAmount")
+    if mpc_snow is not None:
+        snow = g.max(snow, mpc_snow, 1)
+    if mpc_wet is not None:
+        wet = g.max(wet, mpc_wet, 1)
+    if mpc_dust is not None:
+        dust = g.max(dust, mpc_dust, 1)
     flat = g.const3((0.0, 0.0, 1.0), 2)
     out = dict(s)
     haze = g.mul(g.mul(dust, 0.75, 1), g.mul(g.sat(g.mul(g.sub(up, 0.35, 2), 1.8, 3), 4), g.lerp(0.5, 1.0, f["patch"], 2), 5), 6)

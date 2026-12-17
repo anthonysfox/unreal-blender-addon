@@ -19,7 +19,9 @@
 		{ "Name": "GeometryScripting", "Enabled": true },
 		{ "Name": "Fab", "Enabled": true, "Optional": true },
 		{ "Name": "ToolsetRegistry", "Enabled": true, "Optional": true },
-		{ "Name": "PerfToolset", "Enabled": true, "Optional": true }
+		{ "Name": "PerfToolset", "Enabled": true, "Optional": true },
+		{ "Name": "ProceduralVegetationEditor", "Enabled": true, "Optional": true },
+		{ "Name": "CineCameraRigs", "Enabled": true, "Optional": true }
 	],
 	"PythonRequirements": [
 		{

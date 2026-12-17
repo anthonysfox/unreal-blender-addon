@@ -80,6 +80,8 @@ CROWN_SHAPES = (
 
 WATER_TYPES = ("NONE", "WATER", "LAVA", "ICE")
 
+SEASONS = ("spring", "summer", "autumn", "winter")
+
 STYLE_MODES = ("PHOTOREAL", "STYLIZED")
 
 PERFORMANCE_TIERS = ("FAST", "BALANCED", "CINEMATIC")
@@ -645,6 +647,7 @@ class SurfaceStorySpec:
 class BiomeSpec:
     biome_name: str = "Procedural Biome"
     biome_id: str = ""
+    season: str = "summer"
     mood_summary: str = "Atmospheric procedural environment."
     art_direction_notes: str = ""
     style_mode: str = "PHOTOREAL"
@@ -685,12 +688,15 @@ class BiomeSpec:
                     zones_list.append(ZoneSpec.from_dict(item))
         biome_name = str(d.get("biome_name") or "AI Biome").strip()[:48]
         biome_id = str(d.get("biome_id") or "").strip()[:64]
+        raw_season = str(d.get("season") or "").strip().lower()
+        season = raw_season if raw_season in SEASONS else "summer"
         mood_summary = str(d.get("mood_summary") or "").strip()[:240]
         art_notes = str(d.get("art_direction_notes") or "").strip()[:420]
         cine_preset = str(d.get("cinematography_preset") or "").strip()[:48]
         return cls(
             biome_name=biome_name or "AI Biome",
             biome_id=biome_id,
+            season=season,
             mood_summary=mood_summary,
             art_direction_notes=art_notes,
             style_mode=_choose(d.get("style_mode"), STYLE_MODES, "PHOTOREAL"),
@@ -734,9 +740,14 @@ def get_biome_response_schema() -> dict[str, Any]:
                 "type": "STRING",
                 "description": "Canonical ecological biome ID from biome_rules_matrix.json (e.g. temperate_deciduous_forest, temperate_conifer_forest, boreal_taiga, tropical_rainforest, alpine_tundra, arid_desert, temperate_grassland_savanna, mediterranean_chaparral, coastal_cliffs, volcanic_highlands).",
             },
+            "season": {
+                "type": "STRING",
+                "enum": list(SEASONS),
+                "description": "Seasonal modifier (spring, summer, autumn, winter); gated deterministically by biome seasonal_profile.",
+            },
             "cinematography_preset": {
                 "type": "STRING",
-                "description": "Optional camera/lighting preset hint (e.g. establishing, ultra_wide, natural, telephoto).",
+                "description": "Optional full-frame lens preset hint (grounded_wide_establishing, low_hero_reveal, cinematic_aerial_standard, compressed_telephoto_vista).",
             },
             "mood_summary": {
                 "type": "STRING",

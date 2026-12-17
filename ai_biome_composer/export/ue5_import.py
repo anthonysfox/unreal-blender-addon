@@ -52,6 +52,7 @@ RIVER_MARGIN_CM = 392000.0
 RIVER_LANDFORMS = ("VALLEY_RIVER", "CANYON_PLATEAU")
 MATERIAL_MODULE_FILE = "ue5_landscape_material.py"
 LIGHTING_MODULE_FILE = "ue5_lighting.py"
+SEASON_MODULE_FILE = "ue5_season_engine.py"
 ENGINE_PLANE_MESH = "/Engine/BasicShapes/Plane"
 ENGINE_PLANE_SIZE_CM = 100.0
 ACTOR_TAG_PREFIX = "AIBiome:"
@@ -533,6 +534,14 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
                     unreal, l_plan, tag=plan["tag"], folder=plan["folder"],
                     label_prefix=f"AI_Biome_{plan['slug']}",
                 )
+        season_mod = load_optional_module(here, SEASON_MODULE_FILE)
+        if season_mod is not None:
+            report["season"] = season_mod.apply_season(
+                unreal,
+                plan["biome_spec"],
+                water_z_cm=report.get("water_z_cm"),
+                landscape_mi=instance,
+            )
 
     status = "OK" if report["landscape"]["location_ok"] else "CHECK LOCATION"
     _log(f"{status}: imported '{plan['biome_name']}' {spec['resolution']}x{spec['resolution']} at "

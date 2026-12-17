@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_BIOME_ID = "temperate_deciduous_forest"
+DEFAULT_SEASON = "summer"
+VALID_SEASONS: tuple[str, ...] = ("spring", "summer", "autumn", "winter")
 
 # Canonical ecology bucket for each bespoke layer role in biome_rules_matrix.json.
 ROLE_BUCKETS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -36,21 +38,17 @@ _BIOME_KEYWORDS: dict[str, tuple[str, ...]] = {
 _SAFE_FORBIDDEN_WORDS = {"tree", "trees", "forest", "shrub", "shrubs", "rock", "grass", "tall", "lush", "heavy", "continuous", "dense"}
 
 
-def _matrix_paths() -> tuple[Path, Path]:
-    here = Path(__file__).resolve()
-    return (
-        here.parent / "biome_rules_matrix.json",
-        here.parents[2] / "docs" / "research" / "biome_rules_matrix.json",
-    )
+def _matrix_path() -> Path:
+    return Path(__file__).resolve().parent / "biome_rules_matrix.json"
 
 
 @lru_cache(maxsize=1)
 def load_biome_matrix() -> dict[str, Any]:
-    """Load the scientific biome rules matrix (cached per process)."""
-    for candidate in _matrix_paths():
-        if candidate.is_file():
-            return json.loads(candidate.read_text(encoding="utf-8"))
-    raise FileNotFoundError("biome_rules_matrix.json not found in ai_biome_composer/core/ or docs/research/.")
+    """Load the canonical biome rules matrix from ai_biome_composer/core/biome_rules_matrix.json."""
+    path = _matrix_path()
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    raise FileNotFoundError(f"biome_rules_matrix.json not found at {path}.")
 
 
 def list_biome_ids() -> list[str]:
@@ -235,17 +233,107 @@ def is_archetype_forbidden(text: str, biome_id: str) -> bool:
     return False
 
 
-def biome_prompt_constraints(biome_id: str) -> str:
-    """Compact ecological rule summary injected into LLM generation prompts."""
+def normalize_season(season: str | None) -> str:
+    """Normalize a season string to spring | summer | autumn | winter (default summer)."""
+    clean = str(season or "").strip().lower()
+    if clean == "fall":
+        return "autumn"
+    return clean if clean in VALID_SEASONS else DEFAULT_SEASON
+
+
+def infer_season_from_text(text: str) -> str:
+    """Infer a canonical season from natural-language prompt/name text, defaulting to summer."""
+    tokens = set(re.findall(r"[a-z]+", str(text or "").lower()))
+    if tokens & {"winter", "snow", "snowy", "blizzard", "frost", "frozen", "ice", "icy", "glacier", "glacial"}:
+        return "winter"
+    if tokens & {"autumn", "fall", "foliage", "amber", "crimson"}:
+        return "autumn"
+    if tokens & {"spring", "bloom", "blossom", "budding", "thaw"}:
+        return "spring"
+    return DEFAULT_SEASON
+
+
+def get_seasonal_profile(biome_id: str) -> dict[str, Any]:
+    """Return the seasonal_profile dict for biome_id from biome_rules_matrix.json."""
+    rule = get_biome_rule(biome_id)
+    return dict(rule.get("seasonal_profile") or {})
+
+
+def resolve_season_modifiers(
+    biome_id: str,
+    season: str | None = None,
+    *,
+    base_wind_strength: float = 0.25,
+    snow_floor_z_cm: float = -1000000.0,
+) -> dict[str, Any]:
+    """Resolve deterministic biome-gated season parameters for Global Foliage, Z-up Snow MPC, and PVE."""
+    rule = get_biome_rule(biome_id)
+    canonical_id = str(rule.get("id") or DEFAULT_BIOME_ID)
+    norm_season = normalize_season(season)
+    profile = dict(rule.get("seasonal_profile") or {})
+    mode = str(profile.get("mode") or "four_season_deciduous")
+    supports_snow = bool(profile.get("supports_snow", True))
+    deciduous_leaf_drop = bool(profile.get("deciduous_leaf_drop", True))
+    entry = dict((profile.get("seasons") or {}).get(norm_season) or {})
+
+    snow_amount = float(entry.get("snow_amount", 0.0)) if supports_snow else 0.0
+    snow_slope = float(entry.get("snow_slope_threshold", 0.72 if supports_snow else 0.99))
+    wetness = max(0.0, min(1.0, float(entry.get("wetness", 0.15))))
+    dust_amount = max(0.0, min(1.0, float(entry.get("dust_amount", 0.0))))
+    foliage_density_mult = max(0.0, min(1.5, float(entry.get("foliage_density_mult", 1.0))))
+    bare_winter = bool(entry.get("bare_winter_broadleaf", False)) and (norm_season == "winter") and (mode in {"four_season_deciduous", "four_season_boreal"})
+    wind_mult = max(0.25, min(2.5, float(entry.get("wind_strength_mult", 1.0))))
+    tint_raw = entry.get("foliage_tint_rgb") or [1.0, 1.0, 1.0]
+    tint_rgb = [round(max(0.0, min(2.0, float(c))), 4) for c in list(tint_raw)[:3]]
+    desat = max(0.0, min(1.0, float(entry.get("foliage_desaturation", 0.0))))
+    palette_variant = str(entry.get("palette_variant") or norm_season)
+
+    eff_wind = round(max(0.05, min(2.0, float(base_wind_strength) * wind_mult)), 4)
+    return {
+        "biome_id": canonical_id,
+        "season": norm_season,
+        "effective_season_mode": mode,
+        "supports_snow": supports_snow,
+        "deciduous_leaf_drop": deciduous_leaf_drop,
+        "global_foliage": {
+            "wind_strength": eff_wind,
+            "wind_noise": round(max(0.1, min(1.5, 0.35 + eff_wind * 0.45)), 4),
+            "wind_speed": round(max(0.2, min(2.5, 0.75 + eff_wind * 0.65)), 4),
+            "foliage_tint_rgb": tint_rgb,
+            "foliage_desaturation": round(desat, 4),
+        },
+        "snow_mpc": {
+            "SnowAmount": round(max(0.0, min(1.0, snow_amount)), 4),
+            "SnowSlopeThreshold": round(max(0.2, min(0.99, snow_slope)), 4),
+            "SnowFloorZ": round(float(snow_floor_z_cm), 2),
+            "Wetness": round(wetness, 4),
+            "DustAmount": round(dust_amount, 4),
+            "FoliageDesaturation": round(desat, 4),
+            "SeasonFoliageTint": [*tint_rgb, 1.0],
+        },
+        "pve_modifiers": {
+            "foliage_density_mult": round(foliage_density_mult, 4),
+            "bare_winter_broadleaf": bare_winter,
+            "palette_variant": palette_variant,
+            "wind_lean_mult": round(wind_mult, 4),
+        },
+    }
+
+
+def biome_prompt_constraints(biome_id: str, season: str | None = None) -> str:
+    """Compact ecological and seasonal rule summary injected into LLM generation prompts."""
     rule = get_biome_rule(biome_id)
     cutoffs = (rule.get("terrain_and_blending") or {}).get("dominant_slope_cutoffs_deg") or {}
     manifest = rule.get("element_manifest") or {}
     water_types = [str(w.get("type")) for w in manifest.get("compatible_water") or [] if w.get("type")]
+    s_mod = resolve_season_modifiers(biome_id, season)
     lines = [
-        f"ECOLOGICAL RULES FOR `{rule['id']}` ({rule.get('display_name', rule['id'])}):",
+        f"ECOLOGICAL RULES FOR `{rule['id']}` ({rule.get('display_name', rule['id'])}), season=`{s_mod['season']}` (mode=`{s_mod['effective_season_mode']}`):",
         f"- Slope cutoffs (deg): canopy_max={cutoffs.get('canopy_max', 28)}, "
         f"shrub_max={cutoffs.get('shrub_max', 35)}, grass_max={cutoffs.get('grass_max', 38)}, "
         f"bedrock_expose_min={cutoffs.get('bedrock_expose_min', 42)}.",
+        f"- Seasonal gating: supports_snow={s_mod['supports_snow']}, snow_amount={s_mod['snow_mpc']['SnowAmount']}, "
+        f"bare_winter_broadleaf={s_mod['pve_modifiers']['bare_winter_broadleaf']}, wetness={s_mod['snow_mpc']['Wetness']}.",
         f"- Allowed trees: {', '.join(manifest.get('allowed_trees') or ['none'])}.",
         f"- Allowed shrubs/flora: {', '.join((manifest.get('allowed_shrubs_and_flora') or [])[:8])}.",
         f"- Allowed rocks/materials: {', '.join((manifest.get('allowed_rocks_and_materials') or [])[:6])}.",

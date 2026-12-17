@@ -11,7 +11,7 @@ import urllib.request
 from typing import Any
 
 from .biome_reference import format_biome_reference_context, match_biome_references
-from .biome_rules import biome_prompt_constraints, list_biome_ids, match_biome_id
+from .biome_rules import biome_prompt_constraints, infer_season_from_text, list_biome_ids, match_biome_id
 from .spec_validator import validate_and_repair_spec
 from .schema import (
     AtmosphereSpec,
@@ -82,7 +82,8 @@ Always strictly obey the provided ECOLOGICAL RULES (`allowed_trees`, `allowed_sh
 
 4. CINEMATIC LIGHTING & ATMOSPHERE:
 - Match sun elevation (cross-lighting pitch 8..28 deg during clear/golden hours; 60..120 deg cross azimuth across sightlines via `lighting_relation`), azimuth, sky tint, dust/aerosol density, and volumetric fog/haze faithfully to the requested time of day and weather (crisp directional sunlight for clear/golden-hour scenes, starry/moonlit low exposure for night, heavier dust/fog for storms/sandstorms/volcanic ash, soft diffused sky only when overcast/storm is requested).
-- Set `cinematography_preset` from `"establishing"` (24mm f/8), `"ultra_wide"` (21mm f/11), `"natural"` (35mm f/5.6), or `"telephoto"` (85mm f/4.5).
+- Set `season` to `"spring"`, `"summer"`, `"autumn"`, or `"winter"` matching the prompt (season behavior is biome-gated by `biome_rules_matrix.json`).
+- Set `cinematography_preset` from `"grounded_wide_establishing"` (24mm f/8), `"low_hero_reveal"` (21mm f/11), `"cinematic_aerial_standard"` (35mm f/5.6), or `"compressed_telephoto_vista"` (85mm f/4.5).
 - When selecting `assets.hdri_id` from the shortlist, match the prompt's time of day and weather cleanly (prefer directional sunlit/golden/twilight skies unless overcast/storm/night is requested).
 - Return ONLY valid JSON matching the required schema."""
 
@@ -513,9 +514,10 @@ def generate_biome_spec(
             f"\nSynthesize the {len(refs)} attached reference images coherently ({desc}) "
             "while staying faithful to the text prompt."
         )
+    hint_season = infer_season_from_text(prompt)
     try:
         hint_biome_id = match_biome_id(prompt)
-        user_prompt += "\n" + biome_prompt_constraints(hint_biome_id)
+        user_prompt += "\n" + biome_prompt_constraints(hint_biome_id, hint_season)
     except (OSError, ValueError):
         hint_biome_id = ""
     if use_biome_reference:

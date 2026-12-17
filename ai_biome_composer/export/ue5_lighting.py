@@ -20,43 +20,91 @@ DEFAULT_FOG_DENSITY = 0.012
 DEFAULT_FOG_FALLOFF = 0.25
 DEFAULT_EXPOSURE_BIAS = 0.0
 
-PBL_PRESETS: dict[str, dict[str, float]] = {
-    "bright_sunlight": {
-        "sun_lux": 100000.0,
-        "temperature_k": 5800.0,
-        "source_angle_deg": 0.53,
-        "fog_density": 0.008,
-        "fog_scattering": 0.42,
-    },
-    "golden_hour": {
-        "sun_lux": 28000.0,
-        "temperature_k": 3700.0,
-        "source_angle_deg": 0.85,
+# Canonical 5 PBL presets from docs/research/cinematography_and_flyovers.md.
+PBL_PRESETS: dict[str, dict[str, Any]] = {
+    "golden_hour_crosslit": {
+        "sun_lux": 25000.0,
+        "sun_pitch_deg": -13.0,
+        "temperature_k": 3500.0,
+        "source_angle_deg": 0.8,
         "fog_density": 0.014,
         "fog_scattering": 0.58,
+        "volumetric_fog": True,
+        "ev100_min": 9.5,
+        "ev100_max": 11.5,
     },
-    "overcast": {
-        "sun_lux": 15000.0,
-        "temperature_k": 6500.0,
-        "source_angle_deg": 2.2,
-        "fog_density": 0.018,
+    "crisp_morning": {
+        "sun_lux": 55000.0,
+        "sun_pitch_deg": -26.0,
+        "temperature_k": 4800.0,
+        "source_angle_deg": 0.535,
+        "fog_density": 0.010,
+        "fog_scattering": 0.48,
+        "volumetric_fog": True,
+        "ev100_min": 11.0,
+        "ev100_max": 13.0,
+    },
+    "clear_midday": {
+        "sun_lux": 110000.0,
+        "sun_pitch_deg": -55.0,
+        "temperature_k": 5800.0,
+        "source_angle_deg": 0.535,
+        "fog_density": 0.004,
         "fog_scattering": 0.35,
+        "volumetric_fog": False,
+        "ev100_min": 13.5,
+        "ev100_max": 15.5,
     },
-    "heavy_overcast": {
-        "sun_lux": 4500.0,
-        "temperature_k": 7200.0,
-        "source_angle_deg": 3.5,
+    "overcast_moody": {
+        "sun_lux": 12000.0,
+        "sun_pitch_deg": -40.0,
+        "temperature_k": 6800.0,
+        "source_angle_deg": 4.5,
         "fog_density": 0.025,
-        "fog_scattering": 0.30,
+        "fog_scattering": 0.32,
+        "volumetric_fog": True,
+        "ev100_min": 8.0,
+        "ev100_max": 10.0,
     },
-    "twilight": {
-        "sun_lux": 1500.0,
+    "blue_hour_twilight": {
+        "sun_lux": 1200.0,
+        "sun_pitch_deg": -1.0,
         "temperature_k": 7500.0,
-        "source_angle_deg": 1.4,
+        "source_angle_deg": 1.5,
         "fog_density": 0.020,
         "fog_scattering": 0.45,
+        "volumetric_fog": True,
+        "ev100_min": 4.5,
+        "ev100_max": 6.5,
     },
 }
+_PBL_PRESET_ALIASES: dict[str, str] = {
+    "bright_sunlight": "clear_midday",
+    "midday": "clear_midday",
+    "golden_hour": "golden_hour_crosslit",
+    "morning": "crisp_morning",
+    "overcast": "overcast_moody",
+    "heavy_overcast": "overcast_moody",
+    "twilight": "blue_hour_twilight",
+    "blue_hour": "blue_hour_twilight",
+}
+
+
+def resolve_pbl_preset(preset: str | None) -> str | None:
+    """Resolve a canonical or legacy PBL preset key, returning None if unrecognized."""
+    if not preset:
+        return None
+    clean = str(preset).strip().lower()
+    if clean in PBL_PRESETS:
+        return clean
+    return _PBL_PRESET_ALIASES.get(clean)
+
+
+def compute_cross_light_yaw(camera_look_yaw_deg: float, *, side: int = 1, offset_deg: float = 90.0) -> float:
+    """Compute a cross-lit sun yaw 60-120 degrees off the camera look vector to carve terrain relief."""
+    sign = 1.0 if int(side) >= 0 else -1.0
+    clamped_offset = max(60.0, min(120.0, abs(float(offset_deg))))
+    return round((float(camera_look_yaw_deg) + sign * clamped_offset) % 360.0, 2)
 
 
 def ev100_from_lux(lux: float) -> float:
@@ -66,21 +114,21 @@ def ev100_from_lux(lux: float) -> float:
 
 
 def select_pbl_preset(biome_spec: dict[str, Any] | None = None) -> str:
-    """Choose a cinematography_and_flyovers.md PBL lighting preset from atmosphere & mood hints."""
+    """Choose a canonical cinematography_and_flyovers.md PBL lighting preset from atmosphere & mood hints."""
     spec = biome_spec or {}
     atmosphere = spec.get("atmosphere") or {}
     text = f"{spec.get('biome_name', '')} {spec.get('mood_summary', '')}".lower()
     elev = _float(atmosphere.get("sun_elevation_deg"), DEFAULT_SUN_ELEVATION_DEG)
     fog = _float(atmosphere.get("fog_density"), 0.003)
-    if any(w in text for w in ("twilight", "dusk", "blue hour", "night", "moon")):
-        return "twilight"
-    if any(w in text for w in ("storm", "blizzard", "downpour", "heavy fog", "gloomy")):
-        return "heavy_overcast"
-    if any(w in text for w in ("overcast", "misty", "cloudy", "foggy")) or fog >= 0.015:
-        return "overcast"
+    if any(w in text for w in ("twilight", "dusk", "blue hour", "night", "moon")) or elev <= 4.0:
+        return "blue_hour_twilight"
+    if any(w in text for w in ("storm", "blizzard", "downpour", "heavy fog", "gloomy", "overcast", "misty", "cloudy", "foggy")) or fog >= 0.015:
+        return "overcast_moody"
     if any(w in text for w in ("golden hour", "sunset", "sunrise", "dawn")) or elev <= 16.0:
-        return "golden_hour"
-    return "bright_sunlight"
+        return "golden_hour_crosslit"
+    if any(w in text for w in ("morning", "crisp", "early")) or elev <= 32.0:
+        return "crisp_morning"
+    return "clear_midday"
 
 
 def _float(value: Any, default: float) -> float:
@@ -98,32 +146,56 @@ def _rgb(value: Any, default: tuple[float, float, float]) -> tuple[float, float,
         return default
 
 
-def lighting_plan(biome_spec: dict[str, Any] | None = None, *, biome_name: str = "", preset: str | None = None) -> dict[str, Any]:
-    """Derive PBL calibrated raking sunlight (Lux/Kelvin/EV100), volumetric fog, and exposure."""
+def lighting_plan(
+    biome_spec: dict[str, Any] | None = None,
+    *,
+    biome_name: str = "",
+    preset: str | None = None,
+    camera_look_yaw_deg: float | None = None,
+    cross_light_side: int = 1,
+) -> dict[str, Any]:
+    """Derive PBL calibrated sunlight (Lux/Kelvin/EV100), volumetric fog, and exposure."""
     atmosphere = (biome_spec or {}).get("atmosphere") or {}
-    chosen_preset = preset if preset in PBL_PRESETS else select_pbl_preset(biome_spec)
+    chosen_preset = resolve_pbl_preset(preset) or select_pbl_preset(biome_spec)
     pbl = PBL_PRESETS[chosen_preset]
 
-    elev = max(8.0, min(38.0, _float(atmosphere.get("sun_elevation_deg"), DEFAULT_SUN_ELEVATION_DEG)))
-    yaw = _float(atmosphere.get("sun_rotation_deg"), DEFAULT_SUN_ROTATION_DEG) % 360.0
-    if "sun_lux" in atmosphere:
-        raw_lux = _float(atmosphere.get("sun_lux"), pbl["sun_lux"])
-    elif "sun_energy" in atmosphere:
-        se = _float(atmosphere.get("sun_energy"), 1.0)
-        raw_lux = se if se >= 200.0 else pbl["sun_lux"] * max(0.35, min(1.5, se / 8.5))
-    elif "sun_intensity" in atmosphere:
-        raw_lux = pbl["sun_lux"] * max(0.35, min(1.5, _float(atmosphere.get("sun_intensity"), 1.0)))
+    if "sun_elevation_deg" in atmosphere and preset is None:
+        elev = max(-5.0, min(65.0, _float(atmosphere.get("sun_elevation_deg"), -float(pbl["sun_pitch_deg"]))))
+        sun_pitch_deg = round(-elev, 2)
     else:
-        raw_lux = pbl["sun_lux"]
+        sun_pitch_deg = round(float(pbl["sun_pitch_deg"]), 2)
+
+    if camera_look_yaw_deg is not None:
+        yaw = compute_cross_light_yaw(camera_look_yaw_deg, side=cross_light_side)
+    else:
+        yaw = _float(atmosphere.get("sun_rotation_deg"), DEFAULT_SUN_ROTATION_DEG) % 360.0
+
+    custom_lux = False
+    if "sun_lux" in atmosphere and preset is None:
+        raw_lux = _float(atmosphere.get("sun_lux"), float(pbl["sun_lux"]))
+        custom_lux = True
+    elif "sun_energy" in atmosphere and preset is None:
+        se = _float(atmosphere.get("sun_energy"), 1.0)
+        raw_lux = se if se >= 200.0 else float(pbl["sun_lux"]) * max(0.35, min(1.5, se / 8.5))
+        custom_lux = True
+    elif "sun_intensity" in atmosphere and preset is None:
+        raw_lux = float(pbl["sun_lux"]) * max(0.35, min(1.5, _float(atmosphere.get("sun_intensity"), 1.0)))
+        custom_lux = True
+    else:
+        raw_lux = float(pbl["sun_lux"])
     lux = round(max(1200.0, min(110000.0, raw_lux)), 1)
 
-    ev_center = ev100_from_lux(lux)
-    ev_min = round(max(4.5, ev_center - 1.5), 2)
-    ev_max = round(min(15.5, max(ev_min + 0.5, ev_center + 1.5)), 2)
+    if custom_lux:
+        ev_center = ev100_from_lux(lux)
+        ev_min = round(max(4.5, ev_center - 1.0), 2)
+        ev_max = round(min(15.5, max(ev_min + 0.5, ev_center + 1.0)), 2)
+    else:
+        ev_min = float(pbl["ev100_min"])
+        ev_max = float(pbl["ev100_max"])
 
     fog_src = atmosphere.get("fog_density")
-    if fog_src is None:
-        fog_density = pbl["fog_density"]
+    if fog_src is None or preset is not None:
+        fog_density = float(pbl["fog_density"])
     else:
         fog_density = round(max(0.004, min(0.035, _float(fog_src, 0.003) * 5.0)), 4)
 
@@ -137,15 +209,15 @@ def lighting_plan(biome_spec: dict[str, Any] | None = None, *, biome_name: str =
     return {
         "biome_name": str(biome_name or (biome_spec or {}).get("biome_name") or ""),
         "pbl_preset": chosen_preset,
-        "sun_pitch_deg": round(-elev, 2),
+        "sun_pitch_deg": sun_pitch_deg,
         "sun_yaw_deg": round(yaw, 2),
         "sun_intensity_lux": lux,
-        "sun_temperature_k": round(max(3500.0, min(7500.0, _float(atmosphere.get("sun_temperature_k"), pbl["temperature_k"]))), 1),
-        "sun_source_angle_deg": round(float(pbl["source_angle_deg"]), 2),
+        "sun_temperature_k": round(max(3500.0, min(7500.0, _float(atmosphere.get("sun_temperature_k"), float(pbl["temperature_k"])))), 1),
+        "sun_source_angle_deg": round(float(pbl["source_angle_deg"]), 3),
         "sun_color": _rgb(atmosphere.get("sun_color"), DEFAULT_SUN_COLOR),
         "sky_light_real_time_capture": True,
         "support_sky_atmosphere_affecting_height_fog": True,
-        "volumetric_fog": True,
+        "volumetric_fog": bool(pbl["volumetric_fog"]),
         "volumetric_fog_scattering_distribution": round(float(pbl["fog_scattering"]), 3),
         "fog_density": fog_density,
         "fog_height_falloff": fog_falloff,
