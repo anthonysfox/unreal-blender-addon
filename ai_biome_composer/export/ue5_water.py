@@ -15,8 +15,11 @@ CONTENT_ROOT = "/Game/AIBiome"
 MATERIAL_NAME = "M_AIBiome_LakeWater"
 TEXTURE_NAME = "T_AIBiome_WaterWaves_N"
 TEXTURE_FILE = "water_waves_normal.png"
-GRAPH_VERSION = "1"
+GRAPH_VERSION = "3"
 VERSION_TAG = "AIBiomeWaterGraph"
+DEFAULT_FLOW_SPEED_CM_S = 22.0
+DEFAULT_FOAM_STRENGTH = 0.28
+DEFAULT_FOAM_DEPTH_CM = 24.0
 
 # Light lost per cm of clear lake water (red goes first). "Opacity" scales it: higher is murkier.
 ABSORPTION_PER_CM = (0.0052, 0.0016, 0.0012)
@@ -96,6 +99,11 @@ def build_material(unreal: Any, source_dir: Path, *, force: bool = False) -> Any
     murk = node("ScalarParameter", -900, -450, parameter_name="Opacity", default_value=0.92)
     rough = node("ScalarParameter", -900, -100, parameter_name="Roughness", default_value=0.07)
     ripple = node("ScalarParameter", -900, 100, parameter_name="RippleStrength", default_value=0.14)
+    flow_x = node("ScalarParameter", -2250, 120, parameter_name="FlowDirX", default_value=0.0)
+    flow_y = node("ScalarParameter", -2250, 200, parameter_name="FlowDirY", default_value=1.0)
+    flow_speed = node("ScalarParameter", -2100, 240, parameter_name="FlowSpeed", default_value=DEFAULT_FLOW_SPEED_CM_S)
+    foam_strength = node("ScalarParameter", -900, -200, parameter_name="FoamStrength", default_value=DEFAULT_FOAM_STRENGTH)
+    foam_depth = node("ScalarParameter", -1250, -160, parameter_name="FoamDepthCm", default_value=DEFAULT_FOAM_DEPTH_CM)
 
     # Volume: what the water does to light on the way to the bottom and back.
     volume = node("SingleLayerWaterMaterialOutput", 0, -600)
@@ -103,19 +111,27 @@ def build_material(unreal: Any, source_dir: Path, *, force: bool = False) -> Any
     link(op("Multiply", -500, -450, const3(ABSORPTION_PER_CM, -700, -500), murk), volume, "AbsorptionCoefficients")
     link(const(0.0, -300, -350), volume, "PhaseG")
 
-    # Waves: world-space layers drifting in different directions, so the repeat never shows.
-    world = node("WorldPosition", -2100, 300)
-    flat = node("ComponentMask", -1900, 300, r=True, g=True, b=False, a=False)
+    # Waves: downstream flow offset + three world-space ripple layers drifting across each other.
+    world = node("WorldPosition", -2300, 340)
+    flat = node("ComponentMask", -2100, 340, r=True, g=True, b=False, a=False)
     link(world, flat, "")
+    flow_vec = node("AppendVector", -2080, 150)
+    link(flow_x, flow_vec, "A")
+    link(flow_y, flow_vec, "B")
+    flow_disp = op("Multiply", -1850, 160, op("Multiply", -1960, 160, flow_vec, flow_speed), node("Time", -2020, 260))
     total = None
+    foam_sample = None
     for i, (tile, vx, vy, weight) in enumerate(WAVE_LAYERS):
-        y = 300 + i * 260
-        uv = op("Divide", -1700, y, flat, const(tile, -1850, y + 80))
-        pan = node("Panner", -1550, y, speed_x=vx / tile, speed_y=vy / tile)
+        y = 320 + i * 260
+        moved = op("Subtract", -1820, y, flat, flow_disp)
+        uv = op("Divide", -1680, y, moved, const(tile, -1820, y + 80))
+        pan = node("Panner", -1530, y, speed_x=vx / tile, speed_y=vy / tile)
         link(uv, pan, "Coordinate")
         sample = node("TextureSample", -1350, y, texture=waves,
                       sampler_type=unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL)
         link(pan, sample, "UVs")
+        if foam_sample is None:
+            foam_sample = sample
         xy = node("ComponentMask", -1100, y, r=True, g=True, b=False, a=False)
         link(sample, xy, "", "RGB")
         layer = op("Multiply", -950, y, xy, const(weight, -1050, y + 80))
@@ -128,6 +144,24 @@ def build_material(unreal: Any, source_dir: Path, *, force: bool = False) -> Any
     unit = node("Normalize", -300, 300)
     link(normal, unit, "VectorInput")
 
+    # Subtle depth-based shoreline foam broken up by the drifting wave normal pattern.
+    depth_diff = op("Subtract", -1150, -280, node("SceneDepthWithoutWater", -1350, -320), node("PixelDepth", -1350, -240))
+    depth_norm = op("Divide", -980, -280, op("Max", -1050, -280, depth_diff, const(0.0, -1180, -200)),
+                    op("Max", -1180, -160, foam_depth, const(1.0, -1300, -120)))
+    depth_sat = node("Saturate", -860, -280)
+    link(depth_norm, depth_sat, "")
+    shallow_lin = op("Subtract", -740, -280, const(1.0, -860, -340), depth_sat)
+    shallow = op("Multiply", -640, -280, shallow_lin, shallow_lin)
+    foam_chan = node("ComponentMask", -1100, 120, r=True, g=False, b=False, a=False)
+    link(foam_sample, foam_chan, "", "RGB")
+    foam_breakup = op("Add", -860, 120, const(0.35, -1000, 80),
+                      op("Multiply", -1000, 160, foam_chan, const(0.95, -1140, 180)))
+    foam_sat_str = node("Saturate", -820, -200)
+    link(foam_strength, foam_sat_str, "")
+    foam_raw = op("Multiply", -540, -260, shallow, op("Multiply", -700, -200, foam_sat_str, foam_breakup))
+    foam_mask = node("Saturate", -450, -260)
+    link(foam_raw, foam_mask, "")
+
     # Far away the waves are smaller than a pixel: they read as a softer reflection, not as sparkle.
     far = node("Saturate", -600, 0)
     link(op("Divide", -750, 0, node("PixelDepth", -900, 20), const(FAR_DISTANCE_CM, -900, 60)), far, "")
@@ -136,11 +170,16 @@ def build_material(unreal: Any, source_dir: Path, *, force: bool = False) -> Any
     link(const(FAR_ROUGHNESS, -600, -50), blend, "B")
     link(far, blend, "Alpha")
 
-    output(const3((0.0, 0.0, 0.0), -300, -250), "MP_BASE_COLOR")
+    foam_rough = node("LinearInterpolate", -300, -80)
+    link(blend, foam_rough, "A")
+    link(const(0.35, -450, -20), foam_rough, "B")
+    link(foam_mask, foam_rough, "Alpha")
+
+    output(op("Multiply", -300, -250, const3((0.82, 0.88, 0.92), -450, -280), foam_mask), "MP_BASE_COLOR")
     output(const(0.255, -300, -180), "MP_SPECULAR")  # 2% reflectance head-on, as real water
-    output(blend, "MP_ROUGHNESS")
+    output(foam_rough, "MP_ROUGHNESS")
     output(unit, "MP_NORMAL")
-    output(const(0.0, -300, 120), "MP_OPACITY")  # in this shading model: how much foam/solid sits on top
+    output(foam_mask, "MP_OPACITY")  # in this shading model: how much foam/solid sits on top
     output(const(1.33, -300, 180), "MP_REFRACTION")
 
     mel.recompile_material(mat)

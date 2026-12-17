@@ -34,6 +34,10 @@ from typing import Any
 
 SCATTER_BUILD_VERSION = "18"
 SOLID_SLOTS = {"TreeMeshes", "CliffMeshes", "BoulderMeshes", "DeadwoodMeshes"}
+VALLEY_DETAIL_SLOTS = (
+    "ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes", "LitterMeshes", "DebrisMeshes",
+    "PebbleMeshes", "LeafMeshes", "FernMeshes", "PlantMeshes", "GrassMeshes",
+)
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 SLOTS_TAG = "AIBiome.ScatterSlots"   # what the graph was built from; seated rocks have no sampler to read it back from
 CONTENT_ROOT = "/Game/AIBiome"
@@ -126,12 +130,20 @@ def graph_name(slug: str) -> str:
     return f"PCG_{slug}_Scatter"
 
 
+def valley_graph_name(slug: str) -> str:
+    return f"PCG_{slug}_ValleyDetail"
+
+
 def graph_folder(slug: str) -> str:
     return f"{CONTENT_ROOT}/{slug}"
 
 
 def volume_label(slug: str) -> str:
     return f"AI_Biome_{slug}_PCG_Scatter"   # same naming/folder as ue5_import.py's actors
+
+
+def valley_volume_label(slug: str) -> str:
+    return f"AI_Biome_{slug}_PCG_ValleyDetail"
 
 
 def weighted_entries(groups: list[list[str]]) -> list[tuple[str, int]]:
@@ -400,6 +412,138 @@ def _vec(unreal: Any, xyz: Any) -> Any:
     return unreal.Vector(float(xyz[0]), float(xyz[1]), float(xyz[2]))
 
 
+def _wire_branch_pipeline(
+    unreal: Any,
+    g: _PCG,
+    surface_source: Any,
+    bounding_node: Any,
+    water_box: Any,
+    extra_diffs: tuple[Any, ...],
+    br: dict[str, Any],
+    materials: dict[str, Any],
+    row: float,
+    *,
+    unbounded: bool,
+) -> None:
+    """Wire one scatter branch from surface sampling through pruning and spawner."""
+    sampler, ss = g.node(
+        "PCGSurfaceSamplerSettings", 1, row,
+        points_per_squared_meter=float(br["density"]),
+        point_extents=_vec(unreal, (br["extent"], br["extent"], br["extent"])),
+        looseness=float(br.get("looseness", 1.0)),
+        unbounded=bool(unbounded),
+    )
+    ss.set_editor_property("seed", int(br["seed"]))
+    g.edge(surface_source, sampler, "Surface")
+    if bounding_node is not None:
+        g.edge(bounding_node, sampler, "Bounding Shape")
+    current = sampler
+    diffs = list(extra_diffs)
+    if water_box is not None and br["avoid_water"]:
+        diffs.append(water_box)
+    gap_layers = list(br.get("gap_layers") or ())
+    if not gap_layers and br.get("clearing_gaps"):
+        gap_layers = [(0.012, 220.0, 0.65, 1.55)]
+    for idx, (gap_dens, gap_ext, s_lo, s_hi) in enumerate(gap_layers):
+        # Multi-scale gap cutters carve bare-earth/leaf-litter pockets so plants form organic drifts and clusters.
+        gap_sampler, gss = g.node(
+            "PCGSurfaceSamplerSettings", 1, row + 1 + idx,
+            points_per_squared_meter=float(gap_dens),
+            point_extents=_vec(unreal, (gap_ext, gap_ext, 500.0)),
+            looseness=2.4,
+            unbounded=bool(unbounded),
+        )
+        gss.set_editor_property("seed", int(br.get("gap_seed", br["seed"])) + 777 + idx * 131)
+        g.edge(surface_source, gap_sampler, "Surface")
+        if bounding_node is not None:
+            g.edge(bounding_node, gap_sampler, "Bounding Shape")
+        gap_xform, _ = g.node(
+            "PCGTransformPointsSettings", 2, row + 1 + idx,
+            rotation_min=unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0),
+            rotation_max=unreal.Rotator(roll=0.0, pitch=0.0, yaw=360.0),
+            scale_min=unreal.Vector(float(s_lo), float(s_lo), 1.0),
+            scale_max=unreal.Vector(float(s_hi), float(s_hi), 1.0),
+            uniform_scale=False,
+        )
+        g.edge(gap_sampler, gap_xform, "In")
+        diffs.append(gap_xform)
+    if diffs:
+        diff, ds = g.node("PCGDifferenceSettings", 2, row)
+        try:
+            ds.set_editor_property("mode", _enum(unreal, "PCGDifferenceMode", "DISCRETE"))
+        except Exception:
+            pass
+        try:
+            ds.set_editor_property("keep_zero_density_points", False)
+        except Exception:
+            pass
+        ds.set_editor_property(
+            "density_function",
+            _enum(unreal, "PCGDifferenceDensityFunction", "CLAMPED_SUBSTRACTION", "CLAMPED_SUBTRACTION"),
+        )
+        g.edge(current, diff, "Source")
+        for d in diffs:
+            g.edge(d, diff, "Differences")
+        keep, _ = g.node("PCGDensityFilterSettings", 3, row, lower_bound=PATH_KEEP_THRESHOLD, upper_bound=1.0)
+        g.edge(diff, keep, "In")
+        current = keep
+    n2d, _ = g.node("PCGNormalToDensitySettings", 4, row, normal=unreal.Vector(0.0, 0.0, 1.0), offset=0.0,
+                    strength=1.0, density_mode=_enum(unreal, "PCGNormalToDensityMode", "SET"))
+    g.edge(current, n2d, "In")
+    lo, hi = br["normal_z"]
+    slope, _ = g.node("PCGDensityFilterSettings", 5, row, lower_bound=float(lo), upper_bound=float(hi))
+    g.edge(n2d, slope, "In")
+    (smin, smax), (zmin, zmax) = br["scale"], br["sink"]
+    tilt = float(br.get("tilt_deg", 0.0))
+    pitch = (80.0, 92.0) if br.get("lay") else (-tilt, tilt)  # a fallen branch lies on its side
+    xform, _ = g.node(
+        "PCGTransformPointsSettings", 6, row,
+        offset_min=unreal.Vector(0.0, 0.0, float(zmin)), offset_max=unreal.Vector(0.0, 0.0, float(zmax)),
+        rotation_min=unreal.Rotator(roll=-tilt, pitch=pitch[0], yaw=0.0),
+        rotation_max=unreal.Rotator(roll=tilt, pitch=pitch[1], yaw=360.0),
+        absolute_rotation=bool(br["upright"]),
+        scale_min=_vec(unreal, smin), scale_max=_vec(unreal, smax),
+        uniform_scale=not br["proxy"],
+    )
+    g.edge(slope, xform, "In")
+    spawner_src = xform
+    if br.get("self_prune", True):
+        prune, ps = g.node("PCGSelfPruningSettings", 7, row)
+        prune_type = _enum(unreal, "PCGSelfPruningType", "LARGE_TO_SMALL")
+        try:
+            params = ps.get_editor_property("parameters")
+            params.set_editor_property("pruning_type", prune_type)
+            params.set_editor_property("randomized_pruning", True)
+            ps.set_editor_property("parameters", params)
+        except Exception:
+            ps.set_editor_property("pruning_type", prune_type)
+            ps.set_editor_property("randomized_pruning", True)
+        g.edge(xform, prune, "In")
+        spawner_src = prune
+    _spawner(unreal, g, br, br["entries"], materials, spawner_src, row)
+
+
+def _water_exclusion_node(unreal: Any, g: _PCG, plan: dict[str, Any], row: float) -> Any:
+    if plan["water_z_cm"] is None:
+        return None
+    z_lo = min(plan["z_range_cm"][0], plan["water_z_cm"]) - 10000.0
+    z_hi = plan["water_z_cm"] + WATER_MARGIN_CM
+    point = unreal.PCGPoint()
+    point.set_editor_property("transform", unreal.Transform(unreal.Vector(0.0, 0.0, (z_lo + z_hi) / 2.0)))
+    point.set_editor_property("bounds_min", unreal.Vector(-1.0e7, -1.0e7, -(z_hi - z_lo) / 2.0))
+    point.set_editor_property("bounds_max", unreal.Vector(1.0e7, 1.0e7, (z_hi - z_lo) / 2.0))
+    point.set_editor_property("steepness", 1.0)
+    point.set_editor_property("density", 1.0)
+    water_box, ws = g.node("PCGCreatePointsSettings", 0, row)
+    _set_first_property(ws, ("points_to_create", "points"), [point])
+    try:
+        ws.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
+        ws.set_editor_property("cull_points_outside_volume", False)
+    except Exception as exc:
+        _log(f"PCG: water box coordinate space not set ({exc}).")
+    return water_box
+
+
 def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
     g = _PCG(unreal, graph)
     landscape, ls = g.node("PCGGetLandscapeSettings", 0, 0)
@@ -430,24 +574,7 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
             except Exception:
                 pass
 
-    water_box = None
-    if plan["water_z_cm"] is not None:
-        # One huge point whose box spans everything from below the landscape up to the water line.
-        z_lo = min(plan["z_range_cm"][0], plan["water_z_cm"]) - 10000.0
-        z_hi = plan["water_z_cm"] + WATER_MARGIN_CM
-        point = unreal.PCGPoint()
-        point.set_editor_property("transform", unreal.Transform(unreal.Vector(0.0, 0.0, (z_lo + z_hi) / 2.0)))
-        point.set_editor_property("bounds_min", unreal.Vector(-1.0e7, -1.0e7, -(z_hi - z_lo) / 2.0))
-        point.set_editor_property("bounds_max", unreal.Vector(1.0e7, 1.0e7, (z_hi - z_lo) / 2.0))
-        point.set_editor_property("steepness", 1.0)
-        point.set_editor_property("density", 1.0)
-        water_box, ws = g.node("PCGCreatePointsSettings", 0, 3)
-        _set_first_property(ws, ("points_to_create", "points"), [point])
-        try:
-            ws.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
-            ws.set_editor_property("cull_points_outside_volume", False)
-        except Exception as exc:
-            _log(f"PCG: water box coordinate space not set ({exc}).")
+    water_box = _water_exclusion_node(unreal, g, plan, 3)
 
     border = None
     if plan["border"]:
@@ -475,84 +602,9 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
                     _seated_branch(unreal, g, br, mesh, places, materials.get(mesh), path_tex, r + k * 0.5)
             spawned += 1
             continue
-        sampler, ss = g.node("PCGSurfaceSamplerSettings", 1, r, points_per_squared_meter=float(br["density"]),
-                             point_extents=_vec(unreal, (br["extent"], br["extent"], br["extent"])),
-                             looseness=float(br.get("looseness", 1.0)), unbounded=True)
-        ss.set_editor_property("seed", int(br["seed"]))
-        g.edge(landscape, sampler, "Surface")
-        current = sampler
-        diffs = [n for n, use in ((path_tex, br["avoid_path"]), (water_box, br["avoid_water"]),
-                                   (border, br["slot"] in THINNED_SLOTS)) if n is not None and use]
-        gap_layers = list(br.get("gap_layers") or ())
-        if not gap_layers and br.get("clearing_gaps"):
-            gap_layers = [(0.012, 220.0, 0.65, 1.55)]
-        for idx, (gap_dens, gap_ext, s_lo, s_hi) in enumerate(gap_layers):
-            # Multi-scale gap cutters carve bare-earth/leaf-litter pockets so plants form organic drifts and clusters.
-            gap_sampler, gss = g.node("PCGSurfaceSamplerSettings", 1, r + 1 + idx,
-                                      points_per_squared_meter=float(gap_dens),
-                                      point_extents=_vec(unreal, (gap_ext, gap_ext, 500.0)),
-                                      looseness=2.4, unbounded=True)
-            gss.set_editor_property("seed", int(br.get("gap_seed", br["seed"])) + 777 + idx * 131)
-            g.edge(landscape, gap_sampler, "Surface")
-            gap_xform, _ = g.node("PCGTransformPointsSettings", 2, r + 1 + idx,
-                                  rotation_min=unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0),
-                                  rotation_max=unreal.Rotator(roll=0.0, pitch=0.0, yaw=360.0),
-                                  scale_min=unreal.Vector(float(s_lo), float(s_lo), 1.0),
-                                  scale_max=unreal.Vector(float(s_hi), float(s_hi), 1.0),
-                                  uniform_scale=False)
-            g.edge(gap_sampler, gap_xform, "In")
-            diffs.append(gap_xform)
-        if diffs:
-            diff, ds = g.node("PCGDifferenceSettings", 2, r)
-            try:
-                ds.set_editor_property("mode", _enum(unreal, "PCGDifferenceMode", "DISCRETE"))
-            except Exception:
-                pass
-            try:
-                ds.set_editor_property("keep_zero_density_points", False)
-            except Exception:
-                pass
-            ds.set_editor_property("density_function",
-                                   _enum(unreal, "PCGDifferenceDensityFunction", "CLAMPED_SUBSTRACTION",
-                                         "CLAMPED_SUBTRACTION"))
-            g.edge(current, diff, "Source")
-            for d in diffs:
-                g.edge(d, diff, "Differences")
-            keep, _ = g.node("PCGDensityFilterSettings", 3, r, lower_bound=PATH_KEEP_THRESHOLD, upper_bound=1.0)
-            g.edge(diff, keep, "In")
-            current = keep
-        n2d, _ = g.node("PCGNormalToDensitySettings", 4, r, normal=unreal.Vector(0.0, 0.0, 1.0), offset=0.0,
-                        strength=1.0, density_mode=_enum(unreal, "PCGNormalToDensityMode", "SET"))
-        g.edge(current, n2d, "In")
-        lo, hi = br["normal_z"]
-        slope, _ = g.node("PCGDensityFilterSettings", 5, r, lower_bound=float(lo), upper_bound=float(hi))
-        g.edge(n2d, slope, "In")
-        (smin, smax), (zmin, zmax) = br["scale"], br["sink"]
-        tilt = float(br.get("tilt_deg", 0.0))
-        pitch = (80.0, 92.0) if br.get("lay") else (-tilt, tilt)  # a fallen branch lies on its side
-        xform, _ = g.node("PCGTransformPointsSettings", 6, r,
-                          offset_min=unreal.Vector(0.0, 0.0, float(zmin)), offset_max=unreal.Vector(0.0, 0.0, float(zmax)),
-                          rotation_min=unreal.Rotator(roll=-tilt, pitch=pitch[0], yaw=0.0),
-                          rotation_max=unreal.Rotator(roll=tilt, pitch=pitch[1], yaw=360.0),
-                          absolute_rotation=bool(br["upright"]),
-                          scale_min=_vec(unreal, smin), scale_max=_vec(unreal, smax),
-                          uniform_scale=not br["proxy"])
-        g.edge(slope, xform, "In")
-        spawner_src = xform
-        if br.get("self_prune", True):
-            prune, ps = g.node("PCGSelfPruningSettings", 7, r)
-            prune_type = _enum(unreal, "PCGSelfPruningType", "LARGE_TO_SMALL")
-            try:
-                params = ps.get_editor_property("parameters")
-                params.set_editor_property("pruning_type", prune_type)
-                params.set_editor_property("randomized_pruning", True)
-                ps.set_editor_property("parameters", params)
-            except Exception:
-                ps.set_editor_property("pruning_type", prune_type)
-                ps.set_editor_property("randomized_pruning", True)
-            g.edge(xform, prune, "In")
-            spawner_src = prune
-        _spawner(unreal, g, br, br["entries"], materials, spawner_src, r)
+        extra = tuple(n for n, use in ((path_tex, br["avoid_path"]), (border, br["slot"] in THINNED_SLOTS))
+                      if n is not None and use)
+        _wire_branch_pipeline(unreal, g, landscape, None, water_box, extra, br, materials, r, unbounded=True)
         spawned += 1
     return spawned
 
@@ -708,15 +760,16 @@ def find_tagged(unreal: Any, tag: str, cls: Any) -> list[Any]:
 
 
 def ensure_volume(unreal: Any, plan: dict[str, Any], graph: Any, bounds: tuple[Any, Any]) -> Any:
-    """Reuse or spawn the tagged PCG Volume covering the landscape and point it at the graph."""
-    vols = find_tagged(unreal, plan["tag"], unreal.PCGVolume)
+    """Reuse or spawn the hero PCG Volume covering the landscape and point it at the graph."""
+    target_label = volume_label(plan["slug"])
+    valley_label = valley_volume_label(plan["slug"])
+    vols = [v for v in find_tagged(unreal, plan["tag"], unreal.PCGVolume) if v.get_actor_label() != valley_label]
     (cx, cy, cz), (ex, ey, ez) = bounds
-    if vols:
-        vol = vols[0]
-    else:
+    vol = next((v for v in vols if v.get_actor_label() == target_label), vols[0] if vols else None)
+    if vol is None:
         actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
         vol = actor_sub.spawn_actor_from_class(unreal.PCGVolume, unreal.Vector(cx, cy, cz))
-        vol.set_actor_label(volume_label(plan["slug"]))
+        vol.set_actor_label(target_label)
         vol.set_editor_property("tags", [unreal.Name(plan["tag"])])
         vol.set_folder_path(f"AI_Biome/{plan['slug']}")
     vol.set_actor_location(unreal.Vector(cx, cy, cz), False, False)
@@ -763,3 +816,123 @@ def generate(unreal: Any, volume: Any) -> dict[str, Any]:
     result["instances"] = sum(counts.values())
     result["instances_by_mesh"] = counts
     return result
+
+
+def ensure_valley_detail(
+    unreal: Any,
+    slug: str,
+    plan: dict[str, Any],
+    *,
+    tile_bounds: tuple[Any, Any],
+    reach_cm: float = 22000.0,
+    z_range_cm: tuple[float, float] = (-1000.0, 14000.0),
+) -> dict[str, Any]:
+    """Partitioned PCG groundcover & floor detail across the surrounding terrain mesh (skipping the hero tile)."""
+    eal = unreal.EditorAssetLibrary
+    folder = graph_folder(slug)
+    name = valley_graph_name(slug)
+    graph_path = f"{folder}/{name}"
+    if eal.does_asset_exist(graph_path):
+        graph = eal.load_asset(graph_path)
+    else:
+        graph = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+            name, folder, unreal.PCGGraph, unreal.PCGGraphFactory()
+        )
+    graph.set_editor_property("use_hierarchical_generation", True)
+    graph.set_editor_property("use2d_grid", True)
+    graph.set_editor_property("hi_gen_grid_size", _enum(unreal, "PCGHiGenGrid", "GRID128"))
+
+    _clear_graph(graph)
+    g = _PCG(unreal, graph)
+    n_in = graph.get_input_node()
+    ray_node, ray_settings = g.node("PCGWorldRayHitSettings", 0, 0)
+    qp = ray_settings.get_editor_property("query_params")
+    qp.set_editor_property("actor_tag_filter", _enum(unreal, "PCGWorldQueryFilter", "INCLUDE"))
+    qp.set_editor_property("actor_tags_list", f"{ACTOR_TAG_PREFIX}{slug}")
+    qp.set_editor_property("select_landscape_hits", _enum(unreal, "PCGWorldQuerySelectLandscapeHits", "EXCLUDE"))
+    qp.set_editor_property("ignore_pcg_hits", True)
+    qp.set_editor_property("ignore_self_hits", True)
+    qp.set_editor_property("trace_complex", True)
+    ray_settings.set_editor_property("query_params", qp)
+
+    water_box = _water_exclusion_node(unreal, g, plan, 2)
+
+    (hx, hy, hz), (hex_x, hex_y, _hex_z) = tile_bounds
+    hero_pt = unreal.PCGPoint()
+    hero_pt.set_editor_property("transform", unreal.Transform(unreal.Vector(float(hx), float(hy), 0.0)))
+    hero_pt.set_editor_property("bounds_min", unreal.Vector(-max(100.0, float(hex_x) - 40.0), -max(100.0, float(hex_y) - 40.0), -1.0e5))
+    hero_pt.set_editor_property("bounds_max", unreal.Vector(max(100.0, float(hex_x) - 40.0), max(100.0, float(hex_y) - 40.0), 1.0e5))
+    hero_pt.set_editor_property("steepness", 1.0)
+    hero_pt.set_editor_property("density", 1.0)
+    hero_box, hb_s = g.node("PCGCreatePointsSettings", 0, 4)
+    _set_first_property(hb_s, ("points_to_create", "points"), [hero_pt])
+    hb_s.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
+    hb_s.set_editor_property("cull_points_outside_volume", False)
+
+    branches = 0
+    fine_slots = {"GrassMeshes", "LeafMeshes", "PebbleMeshes", "PlantMeshes", "FernMeshes"}
+    for row, br in enumerate(plan["branches"]):
+        if br["slot"] not in VALLEY_DETAIL_SLOTS or br["slot"] in plan.get("seated", {}):
+            continue
+        valley_br = dict(br)
+        if br["slot"] in fine_slots:
+            end_c = int((br.get("cull_distance") or (0, 0))[1])
+            valley_br["cull_distance"] = (4200, 7500) if end_c <= 9500 else (8000, 14000)
+        materials = {**plan["materials"], **valley_br.get("looks", {})}
+        _wire_branch_pipeline(
+            unreal, g, ray_node, n_in, water_box, (hero_box,), valley_br, materials, row * 2, unbounded=False
+        )
+        branches += 1
+    eal.set_metadata_tag(graph, SIGNATURE_TAG, f"valley:{plan['signature']}")
+    eal.save_loaded_asset(graph, False)
+
+    actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    vlabel = valley_volume_label(slug)
+    vol = next((a for a in actor_sub.get_all_level_actors()
+                if isinstance(a, unreal.PCGVolume) and a.get_actor_label() == vlabel), None)
+    if vol is None:
+        vol = actor_sub.spawn_actor_from_class(unreal.PCGVolume, unreal.Vector(float(hx), float(hy), 0.0))
+        vol.set_actor_label(vlabel)
+        vol.set_editor_property("tags", [unreal.Name(f"{ACTOR_TAG_PREFIX}{slug}")])
+        vol.set_folder_path(f"AI_Biome/{slug}")
+    z_mid = (float(z_range_cm[0]) + float(z_range_cm[1])) * 0.5
+    z_half = max(2500.0, (float(z_range_cm[1]) - float(z_range_cm[0])) * 0.5 + 1500.0)
+    vol.set_actor_location(unreal.Vector(float(hx), float(hy), z_mid), False, False)
+    vol.set_actor_scale3d(unreal.Vector(float(reach_cm) / 100.0, float(reach_cm) / 100.0, z_half / 100.0))
+
+    comp = vol.get_editor_property("pcg_component")
+    comp.cleanup(True)
+    comp.set_editor_property("is_component_partitioned", True)
+    comp.set_editor_property("generation_trigger", _enum(unreal, "PCGComponentGenerationTrigger", "GENERATE_ON_LOAD"))
+    comp.set_graph(graph)
+    res = generate(unreal, vol)
+    total_part = 0
+    for actor in actor_sub.get_all_level_actors():
+        if actor.__class__.__name__ == "PCGPartitionActor":
+            for c in actor.get_components_by_class(unreal.InstancedStaticMeshComponent):
+                total_part += int(c.get_instance_count())
+    if total_part == 0 and hasattr(unreal, "register_slate_post_tick_callback"):
+        pending = getattr(ensure_valley_detail, "_pending", [])
+        handle_box: list[Any] = []
+
+        def _deferred_exec(_delta: float) -> None:
+            try:
+                sub = unreal.get_editor_subsystem(unreal.PCGEditorSubsystem)
+                if sub is not None and comp is not None:
+                    sub.execute_graph_instance(comp)
+            except Exception:
+                pass
+            finally:
+                for h in handle_box:
+                    try:
+                        unreal.unregister_slate_post_tick_callback(h)
+                    except Exception:
+                        pass
+                    if h in pending:
+                        pending.remove(h)
+
+        handle = unreal.register_slate_post_tick_callback(_deferred_exec)
+        handle_box.append(handle)
+        pending.append(handle)
+        ensure_valley_detail._pending = pending
+    return {"graph": graph_path, "volume": vlabel, "branches": branches, "instances": total_part or res.get("instances", 0)}

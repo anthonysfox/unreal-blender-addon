@@ -36,7 +36,7 @@ import types
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-STUDIO_UI_VERSION = "7"
+STUDIO_UI_VERSION = "8"
 EUW_FOLDER = "/Game/AIBiome/UI"
 EUW_NAME = "EUW_AIBiomeComposer"
 EUW_ASSET_PATH = f"{EUW_FOLDER}/{EUW_NAME}"
@@ -309,6 +309,7 @@ def _sky_tab() -> dict[str, Any]:
               _button("btn_fly_render", "Render Video", slot={"fill": 1.0, "pad": (3, 0, 0, 0)},
                       tooltip="Renders the flight at 1920 x 1080 with Movie Render Queue."),
               slot={"pad": (0, 2, 0, 6)}),
+        _field("Quality", _node("EditorUtilityComboBoxString", "cmb_quality")),
         _button("btn_walk", "Walk This Biome", slot={"pad": (0, 2, 0, 10)},
                 tooltip="Enables full-map terrain and tree collision, places a dry PlayerStart, and starts walking."),
     )
@@ -743,6 +744,7 @@ class StudioUI:
             "on_clicked": lambda: guarded(),
             "on_value_committed": lambda value, commit_method: guarded(value, commit_method),
             "on_end_slider_movement": lambda value: guarded(value),
+            "on_selection_changed": lambda selected_item, selection_type: guarded(selected_item, selection_type),
         }
         delegate.clear()  # binding the same instance twice would run every click twice
         delegate.add_callable(handlers[event])
@@ -812,6 +814,9 @@ class StudioUI:
         self._fill_combo("cmb_sky_look", (PICK_LOOK, *self.sky_rules.LOOKS), PICK_LOOK)
         flights = self.session._flights().STYLES
         self._fill_combo("cmb_fly_style", flights, flights[0])
+        qualities = self.session._quality().MODES
+        self._fill_combo("cmb_quality", qualities, getattr(self.session, "quality_mode", qualities[0]))
+        self._connect(find("cmb_quality"), "on_selection_changed", self.on_quality_changed)
         find("spin_fly_seconds").set_value(FLIGHT_SECONDS)
         for key, *_ in SKY_SLIDERS:
             spin = find(f"sky_{key}")
@@ -1309,6 +1314,7 @@ class StudioUI:
         self.widget("btn_fly_play").set_is_enabled(made)
         self.widget("btn_fly_render").set_is_enabled(made and not self.rendering)
         self.widget("btn_walk").set_is_enabled(ready and not self.rendering)
+        self.widget("cmb_quality").set_is_enabled(not self.rendering)
         self.widget("spin_fly_hours").set_is_enabled(active)
 
     def _sky_now(self) -> dict[str, float]:
@@ -1421,6 +1427,11 @@ class StudioUI:
         self.rendering = True
         self._refresh_sky()
         self.say(f"Rendering into {folder}. A preview window opens; leave it open until it closes by itself.")
+
+    def on_quality_changed(self, selected_item: Any, _selection_type: Any = None) -> None:
+        slug = self.scan["slug"] if self.scan is not None else self.session.slug
+        info = self.session.set_quality_mode(str(selected_item), slug)
+        self.say(f"Quality set to {info['mode']} (detail radius {info['pcg_radius_cm'] / 100.0:.0f} m).")
 
     def on_walk(self) -> None:
         if self.scan is None:

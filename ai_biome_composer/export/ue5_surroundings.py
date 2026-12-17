@@ -100,9 +100,13 @@ def build_mesh(unreal: Any, pack: dict[str, Any], slug: str, material: Any) -> A
         raise RuntimeError("Unreal could not build the surroundings mesh.")
     stats = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
     nanite = stats.get_nanite_settings(mesh)
-    if not nanite.get_editor_property("enabled"):  # meshes made before the land had this much detail
-        nanite.set_editor_property("enabled", True)
-        stats.set_nanite_settings(mesh, nanite, apply_changes=True)
+    nanite.set_editor_property("enabled", True)
+    try:
+        nanite.set_editor_property("fallback_target", unreal.NaniteFallbackTarget.PERCENT_TRIANGLES)
+        nanite.set_editor_property("fallback_percent_triangles", 1.0)
+    except Exception:
+        pass
+    stats.set_nanite_settings(mesh, nanite, apply_changes=True)
     body_setup = mesh.get_editor_property("body_setup")
     if body_setup is not None:
         body_setup.set_editor_property("collision_trace_flag", unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE)
@@ -354,10 +358,10 @@ def match_ground(unreal: Any, mat_mod: Any, mi: Any, landscape_mi: Any) -> None:
 
 
 def _tree_species(path: str) -> str:
-    low = str(path).lower()
-    for sp in ("europeanbeech", "blackalder", "norwaymaple", "aspen", "hornbeam", "spruce", "pine", "birch", "english_oak"):
+    low = str(path).lower().replace("_", "")
+    for sp in ("europeanbeech", "blackalder", "norwaymaple", "aspen", "hornbeam", "spruce", "pine", "birch", "englishoak"):
         if sp in low:
-            return sp
+            return "english_oak" if sp == "englishoak" else sp
     parts = [p for p in str(path).split("/") if p]
     return parts[1].lower() if len(parts) > 1 else low
 
@@ -390,11 +394,18 @@ def pick_trees(candidates: list[tuple[str, float, float, int]], *,
         return []
     max_kinds = int(limit or (TREE_KINDS if nanite_flags is not None else min(5, TREE_KINDS)))
     rich_paths = any(
-        any(k in c[0].lower() for k in ("europeanbeech", "blackalder", "norwaymaple", "megaplants", "megascans"))
+        any(k in c[0].lower() for k in (
+            "europeanbeech", "blackalder", "norwaymaple", "norway_maple",
+            "european_aspen", "aspen", "hornbeam", "megaplants", "megascans",
+        ))
         for c in tall
     )
     if nanite_flags is None and not rich_paths:
         return [c[0] for c in sorted(tall, key=lambda c: (c[3] / max(c[1] * c[2], 1.0), c[0]))[:max_kinds]]
+    if nanite_flags is not None:
+        nanite_tall = [c for c in tall if nanite_flags.get(c[0], False)]
+        if len(nanite_tall) >= 3:
+            tall = nanite_tall
 
     def score(item: tuple[str, float, float, int]) -> tuple[Any, ...]:
         path, h, w, verts = item
@@ -537,13 +548,15 @@ WALK_COLLIDING_SLOTS = {"DeadwoodMeshes"}
 
 
 def near_spots(placement: Any, heights: Any, tile: float, slots: dict[str, dict[str, Any]], rules: dict[str, dict[str, Any]],
-               water_z: float | None, seed: int) -> dict[tuple[str, str], list[tuple[float, ...]]]:
+               water_z: float | None, seed: int, *, density_scale: float = 1.0) -> dict[tuple[str, str], list[tuple[float, ...]]]:
     """{(slot, mesh): [(x, y, z, yaw, scale)]} blending seamlessly past the tile and across the walkable valley."""
     inner_reach = tile + NEAR_REACH_CM
     walk_reach = tile + WALK_REACH_CM
     out: dict[tuple[str, str], list[tuple[float, ...]]] = {}
     shore_slots = {"PebbleMeshes", "FernMeshes", "PlantMeshes", "DeadwoodMeshes"}
+    scale_f = max(0.1, float(density_scale))
     for number, (slot, (density, kinds, cap)) in enumerate(NEAR_KINDS.items()):
+        cap = max(1, int(round(cap * scale_f)))
         info = slots.get(slot) or {}
         meshes = [m for m, _w in info.get("entries", [])]
         if not meshes or info.get("proxy"):
@@ -551,7 +564,7 @@ def near_spots(placement: Any, heights: Any, tile: float, slots: dict[str, dict[
         meshes = [meshes[i * len(meshes) // min(kinds, len(meshes))] for i in range(min(kinds, len(meshes)))]
         rng, rule = random.Random(seed + 101 * number), rules[slot]
         lowest = max(rule["normal_z"][0], 0.72)
-        slot_density = max(0.05, float(info.get("density", 1.0)))
+        slot_density = max(0.05, float(info.get("density", 1.0)) * scale_f)
         placed = 0
         bare = [(rng.uniform(-walk_reach, walk_reach), rng.uniform(-walk_reach, walk_reach), rng.uniform(300.0, 1200.0))
                 for _ in range(110)]

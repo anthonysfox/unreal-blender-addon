@@ -361,11 +361,15 @@ RENDER_STAGING_MAP = "/Engine/Maps/Entry"
 RENDER_CVARS: dict[str, float] = {
     "foliage.ForceLOD": 0.0,
     "r.ForceLOD": 0.0,
+    "r.ScreenPercentage": 100.0,
+    "r.Lumen.ScreenProbeGather.DownsampleFactor": 16.0,
+    "r.Lumen.Reflections.Allow": 1.0,
     "r.Nanite.MaxPixelsPerEdge": 0.25,
     "r.Nanite.ViewMeshLODBias.Offset": -1.0,
     "r.RayTracing.Nanite.Mode": 1.0,
     "r.RayTracing.Culling.Radius": 150000.0,
     "foliage.CullDistanceScale": 3.0,
+    "foliage.LODDistanceScale": 3.0,
     "foliage.MinimumScreenSize": 0.00001,
     "r.ViewDistanceScale": 2.5,
 }
@@ -388,9 +392,24 @@ def _sky_module() -> Any:
     return mod
 
 
+def _quality_module() -> Any:
+    name = "aibiome_quality_flyover"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent / "ue5_quality.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def render_cvar_map(overrides: dict[str, float] | None = None) -> dict[str, float]:
     """Console variables applied cleanly to Movie Render Queue renders."""
-    merged = dict(RENDER_CVARS)
+    try:
+        merged = {**_quality_module().CINEMATIC_CVARS, **RENDER_CVARS}
+    except Exception:
+        merged = dict(RENDER_CVARS)
     if overrides:
         for name, value in overrides.items():
             if value is not None:
@@ -526,6 +545,10 @@ def render(
         _stop_tick()
         try:
             _restore_level()
+            try:
+                _quality_module().apply_quality_mode(unreal, "Live Walk", slug)
+            except Exception:
+                pass
         finally:
             render.keep = None  # type: ignore[attr-defined]
             on_done(bool(success))
@@ -575,6 +598,19 @@ def render(
                     weather_overrides=weather_overrides,
                 )
                 state["weather"] = next(iter(sky_mod.find_actors_in_world(unreal, game_world, sky_mod.WEATHER_CLASS)), None)
+                try:
+                    qmod = _quality_module()
+                    qmod.apply_quality_mode(unreal, "Cinematic", slug, world=game_world)
+                except Exception:
+                    pass
+                try:
+                    gen_cls = getattr(unreal, "PCGGenSourceComponent", None)
+                    if gen_cls is not None:
+                        for cine in unreal.GameplayStatics.get_all_actors_of_class(game_world, unreal.CineCameraActor):
+                            if cine.get_component_by_class(gen_cls) is None and hasattr(cine, "add_component_by_class"):
+                                cine.add_component_by_class(gen_cls, False, unreal.Transform(), False)
+                except Exception:
+                    pass
                 if cull_distance_scale or min_cull_end_cm > 0.0:
                     _scale_world_cull_distances(unreal, game_world, cull_distance_scale or 1.0, min_cull_end_cm)
             sky_mod.follow_weather_camera(unreal, game_world, state["weather"])

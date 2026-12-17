@@ -326,6 +326,55 @@ class TestFlightWeatherAndSurroundings(unittest.TestCase):
         self.assertGreaterEqual(sx, 0.0)
         self.assertTrue(-180.0 <= yaw <= 180.0)
 
+    def test_quality_profiles_and_radii(self):
+        quality = load("ue5_quality")
+        live = quality.cvar_map("Live Walk")
+        cine = quality.cvar_map("Cinematic")
+        self.assertEqual(live["sg.GlobalIlluminationQuality"], 1.0)
+        self.assertEqual(live["r.Lumen.DiffuseIndirect.Allow"], 0.0)
+        self.assertEqual(live["r.ScreenPercentage"], 67.0)
+        self.assertEqual(cine["sg.GlobalIlluminationQuality"], 3.0)
+        self.assertEqual(cine["r.Lumen.DiffuseIndirect.Allow"], 1.0)
+        self.assertEqual(cine["r.ScreenPercentage"], 100.0)
+        self.assertGreater(quality.pcg_radius_cm("Cinematic"), quality.pcg_radius_cm("Live Walk"))
+        self.assertEqual(quality.cvar_map("unknown")["r.ScreenPercentage"], live["r.ScreenPercentage"])
+
+    def test_valley_detail_pcg_names_and_slots(self):
+        pcg = load("ue5_pcg_scatter")
+        self.assertEqual(pcg.valley_graph_name("autumn_river_valley"), "PCG_autumn_river_valley_ValleyDetail")
+        self.assertEqual(pcg.valley_volume_label("autumn_river_valley"), "AI_Biome_autumn_river_valley_PCG_ValleyDetail")
+        self.assertGreaterEqual(len(pcg.VALLEY_DETAIL_SLOTS), 4)
+        self.assertIn("FernMeshes", pcg.VALLEY_DETAIL_SLOTS)
+        self.assertIn("GrassMeshes", pcg.VALLEY_DETAIL_SLOTS)
+
+    def test_pick_trees_strict_nanite_filter_limit_six(self):
+        surr = load("ue5_surroundings")
+        candidates = [
+            ("/Game/Low/SM_English_Oak_01_A", 2000.0, 1200.0, 1700),
+            ("/Game/Low/SM_Sparse_Maple_01", 1900.0, 1100.0, 1900),
+            ("/Game/EuropeanBeech/SM_EuropeanBeech_Forest_05_PP", 2200.0, 1500.0, 95000),
+            ("/Game/EuropeanBeech/SM_EuropeanBeech_Forest_07_PP", 2100.0, 1400.0, 110000),
+            ("/Game/BlackAlder/SM_BlackAlder_Field_01_PP", 1900.0, 1200.0, 22000),
+            ("/Game/BlackAlder/SM_BlackAlder_Field_03_PP", 1950.0, 1250.0, 24000),
+            ("/Game/AIBiome/BakedTrees/SM_European_Aspen_01_A", 1455.0, 720.0, 180000),
+            ("/Game/AIBiome/BakedTrees/SM_Norway_Maple_Forest_01_B", 1523.0, 920.0, 210000),
+        ]
+        flags = {p: ("Low" not in p) for p, *_ in candidates}
+        picked = surr.pick_trees(candidates, nanite_flags=flags, limit=6)
+        self.assertEqual(len(picked), 6)
+        for p in picked:
+            self.assertTrue(flags[p], f"Non-Nanite tree leaked into limit=6 pick: {p}")
+
+    def test_water_graph_v3_and_ui_quality_combo(self):
+        water = load("ue5_water")
+        self.assertEqual(water.GRAPH_VERSION, "3")
+        self.assertGreater(water.DEFAULT_FLOW_SPEED_CM_S, 0.0)
+        self.assertGreater(water.DEFAULT_FOAM_STRENGTH, 0.0)
+        self.assertGreater(water.DEFAULT_FOAM_DEPTH_CM, 0.0)
+        ui = load("ue5_studio_ui")
+        layout = ui.build_layout()
+        self.assertIn("cmb_quality", str(layout))
+
 
 if __name__ == "__main__":
     unittest.main()

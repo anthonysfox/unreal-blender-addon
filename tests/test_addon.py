@@ -3773,7 +3773,7 @@ class _FakeWidget:
         self.delegates = weakref.WeakValueDictionary()
 
     def __getattr__(self, attr):
-        arity = {"on_clicked": 0, "on_value_committed": 2, "on_end_slider_movement": 1}.get(attr)
+        arity = {"on_clicked": 0, "on_value_committed": 2, "on_end_slider_movement": 1, "on_selection_changed": 2}.get(attr)
         if arity is not None:
             found = self.delegates.get(attr)
             if found is None:
@@ -3882,7 +3882,13 @@ class _FakeSession:
 
     _sky = staticmethod(lambda: _load_module("aibiome_test_sky", PKG_DIR / "export" / "ue5_sky.py"))
     _flights = staticmethod(lambda: _load_module("aibiome_test_flights", PKG_DIR / "export" / "ue5_flyover.py"))
-    sky_installed, sky, flight = True, None, None
+    _quality = staticmethod(lambda: _load_module("aibiome_test_quality", PKG_DIR / "export" / "ue5_quality.py"))
+    sky_installed, sky, flight, quality_mode = True, None, None, "Live Walk"
+
+    def set_quality_mode(self, mode, slug=None):
+        self.quality_mode = mode
+        self.calls.append(("quality", mode, slug))
+        return {"mode": mode, "pcg_radius_cm": self._quality().pcg_radius_cm(mode)}
 
     def sky_state(self):
         return {"installed": self.sky_installed, "active": self.sky is not None, "sky": self.sky}

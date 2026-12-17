@@ -109,9 +109,23 @@ def enable_level_collision(unreal: Any, slug: str) -> dict[str, int]:
     surr_mesh_path = f"/Game/AIBiome/{slug}/SM_{slug}_Surroundings"
     if eal.does_asset_exist(surr_mesh_path):
         sm = eal.load_asset(surr_mesh_path)
-        bs = sm.get_editor_property("body_setup") if sm else None
-        if bs is not None:
-            bs.set_editor_property("collision_trace_flag", unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE)
+        if sm is not None:
+            try:
+                stats = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+                ns = stats.get_nanite_settings(sm)
+                ns.set_editor_property("fallback_target", unreal.NaniteFallbackTarget.PERCENT_TRIANGLES)
+                ns.set_editor_property("fallback_percent_triangles", 1.0)
+                stats.set_nanite_settings(sm, ns, apply_changes=True)
+            except Exception:
+                pass
+            bs = sm.get_editor_property("body_setup")
+            if bs is not None:
+                bs.set_editor_property("collision_trace_flag", unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE)
+                try:
+                    bs.call_method("InvalidatePhysicsData")
+                    bs.call_method("CreatePhysicsMesh")
+                except Exception:
+                    pass
             eal.save_loaded_asset(sm, False)
 
     tag = unreal.Name(f"AIBiome:{slug}")
@@ -128,6 +142,10 @@ def enable_level_collision(unreal: Any, slug: str) -> dict[str, int]:
             comp.set_collision_enabled(unreal.CollisionEnabled.QUERY_AND_PHYSICS)
             comp.set_collision_profile_name("BlockAll")
             counts["terrain"] += 1
+        elif isinstance(actor, unreal.StaticMeshActor) and lbl == f"AI_Biome_{slug}_Water":
+            comp = actor.static_mesh_component
+            comp.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
+            comp.set_collision_profile_name("NoCollision")
         elif isinstance(actor, unreal.PCGVolume) and f"{slug}_PCG_Scatter" in lbl:
             for comp in actor.get_components_by_class(unreal.InstancedStaticMeshComponent):
                 mesh = comp.get_editor_property("static_mesh")
@@ -176,6 +194,43 @@ def ensure_walk_assets(unreal: Any) -> tuple[str, str]:
     return WALKER_BP, GAMEMODE_BP
 
 
+def ensure_ambient_audio(unreal: Any, slug: str, world: Any = None) -> bool:
+    """Attach a gentle wind/ambient SoundCue/SoundWave if present in the project; graceful no-op otherwise."""
+    if world is None:
+        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    if world is None:
+        return False
+    eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    label = f"AI_Biome_{slug}_AmbientAudio"
+    if any(a.get_actor_label() == label for a in eas.get_all_level_actors()):
+        return True
+    ar = unreal.AssetRegistryHelpers.get_asset_registry()
+    candidates = []
+    for cls_name in ("SoundCue", "SoundWave"):
+        flt = unreal.ARFilter(class_names=[cls_name], package_paths=["/Game", "/Engine/EngineSounds"], recursive_paths=True)
+        for d in ar.get_assets(flt):
+            low = str(d.package_name).lower()
+            if any(k in low for k in ("wind", "ambient", "forest", "nature")) and "explosion" not in low:
+                candidates.append(str(d.package_name))
+    if not candidates:
+        return False
+    sound = unreal.EditorAssetLibrary.load_asset(candidates[0])
+    if sound is None:
+        return False
+    actor = eas.spawn_actor_from_class(unreal.AmbientSound, unreal.Vector(0.0, 0.0, 0.0))
+    if actor is None:
+        return False
+    actor.set_actor_label(label)
+    actor.set_editor_property("tags", [unreal.Name(f"AIBiome:{slug}")])
+    actor.set_folder_path(f"AI_Biome/{slug}")
+    comp = actor.get_component_by_class(unreal.AudioComponent)
+    if comp is not None:
+        comp.set_sound(sound)
+        comp.set_volume_multiplier(0.35)
+        comp.b_auto_activate = True
+    return True
+
+
 def setup_walkable_biome(
     unreal: Any,
     slug: str,
@@ -210,11 +265,13 @@ def setup_walkable_biome(
     gm_cls = unreal.EditorAssetLibrary.load_blueprint_class(gm_path)
     if world is not None and gm_cls is not None:
         world.get_world_settings().set_editor_property("default_game_mode", gm_cls)
+    ambient = ensure_ambient_audio(unreal, slug, world)
 
     return {
         "spawn": loc_cm,
         "yaw_deg": yaw_deg,
         "collision": counts,
+        "ambient_audio": ambient,
         "walker_bp": bp_path,
         "gamemode_bp": gm_path,
     }

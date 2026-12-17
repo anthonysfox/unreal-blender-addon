@@ -191,6 +191,9 @@ def auto_classify_project_assets(
         if re.search(r"^branch_.*_dead_\d+$", stem_low) and "hanging" not in stem_low and size and max(size) >= 1.2:
             slots["DeadwoodMeshes"].append(raw)
             continue
+        if "fallen_tree" in low or "dead_tree" in low:
+            slots["DeadwoodMeshes"].append(raw)
+            continue
         if lod_re.search(stem_low):
             continue
         # Megascans plants: the folder says what it is, the mesh only has an id.
@@ -225,7 +228,9 @@ def auto_classify_project_assets(
             h_m = float(bounds[f"{raw}.{stem}"][0])
 
         # 1. Trees (deferred for PivotPainter deduplication & height filtering)
-        if any(k in low for k in ("blackalder", "europeanbeech", "norwaymaple", "english_oak", "/trees/", "spruce", "conifer")):
+        compact = low.replace("_", "")
+        if any(k in compact for k in ("blackalder", "europeanbeech", "europeanaspen", "norwaymaple", "hornbeam",
+                                       "englishoak", "spruce", "conifer", "birch")) or "/trees/" in low or "/bakedtrees/" in low:
             raw_trees.append(raw)
             continue
 
@@ -456,6 +461,7 @@ class StudioSession:
 
     def __init__(self, slug: str | None = None) -> None:
         self.slug = slug
+        self.quality_mode = "Live Walk"
         self.runner = ToolsetAsyncRunner()
         self._bg_done: list[tuple[Callable[[str, str], None], str, str]] = []
         self._bg_lock = threading.Lock()
@@ -643,7 +649,7 @@ class StudioSession:
         stats = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
         for asset_data in ar.get_assets(flt):
             pkg = str(asset_data.package_name)
-            if pkg.startswith("/Game/AIBiome") or pkg.startswith("/Game/__"):
+            if (pkg.startswith("/Game/AIBiome") and not pkg.startswith("/Game/AIBiome/BakedTrees/")) or pkg.startswith("/Game/__"):
                 continue
             mesh_paths.append(pkg)
             sm = eal.load_asset(pkg)
@@ -837,14 +843,19 @@ class StudioSession:
         res = fab_wirer.apply_fab_scene(unreal, plan, landscape_slug=slug, lighting=False)
 
         self._rebind_scatter(slug)
+        valley = self.rebuild_valley_detail(slug, density_scale=float(merged["density_scale"]))
         distant = self._plant_hills(slug)
         self.weather_on_ground(self.sky_state()["sky"])  # new materials start out dry
+        try:
+            self._apply_water_flow(slug)
+        except Exception:
+            pass
         try:
             self.make_walkable(slug)
         except Exception:
             pass
         return {"slug": slug, "slot_counts": {k: len(v) for k, v in classified.items()}, "result": res,
-                "skipped": skipped, "unsuited": unsuited, "distant_trees": distant}
+                "skipped": skipped, "unsuited": unsuited, "distant_trees": distant, "valley_detail": valley}
 
     def _choose_meshes(self, slug: str) -> tuple[dict[str, list[str]], dict[str, float], list[str], list[str], str | None, Any]:
         """(meshes per slot, amounts, slots without a match, slots left out, season, recipe) for this biome."""
@@ -972,13 +983,18 @@ class StudioSession:
         res = wirer.wire_scatter(unreal, scatter, mat_mod, {}, [], slug, float(merged["density_scale"]),
                                  slots_override=slots)
         self._rebind_scatter(slug)
+        valley = self.rebuild_valley_detail(slug, slots_override=slots, density_scale=float(merged["density_scale"]))
         distant = self._plant_hills(slug)
+        try:
+            self._apply_water_flow(slug)
+        except Exception:
+            pass
         try:
             self.make_walkable(slug)
         except Exception:
             pass
         return {"slug": slug, "slot_counts": {k: len(v["entries"]) for k, v in slots.items()}, "result": res,
-                "distant_trees": distant}
+                "distant_trees": distant, "valley_detail": valley}
 
     @staticmethod
     def _hills_file(slug: str) -> Path:
@@ -1029,10 +1045,15 @@ class StudioSession:
         import unreal
 
         placement = _load_sibling("ue5_rock_placement.py", "aibiome_placement_studio")
+        scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
         heights = hills.near_heights(placement, pack)
         if heights is None or not slots:
             return 0
-        spots = hills.near_spots(placement, heights, hills.tile_half_cm(pack), slots, rules, self._water_z(slug), sum(map(ord, slug)))
+        # Background mid/far HISM carpet complements the full-density partitioned ValleyDetail PCG volume.
+        has_valley = any(a.get_actor_label() == scatter.valley_volume_label(slug)
+                         for a in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors())
+        spots = hills.near_spots(placement, heights, hills.tile_half_cm(pack), slots, rules, self._water_z(slug),
+                                 sum(map(ord, slug)), density_scale=0.20 if has_valley else 1.0)
         looks = {mesh: made for info in slots.values() for mesh, made in (info.get("looks") or {}).items()}
         return hills.plant_near(unreal, slug, spots, rules, looks)
 
@@ -1045,11 +1066,47 @@ class StudioSession:
                 return float(actor.get_actor_location().z)
         return None
 
+    def _apply_water_flow(self, slug: str) -> bool:
+        """Align M_AIBiome_LakeWater flow UVs downstream on valley/canyon biomes, calm on ponds."""
+        import math
+        import unreal
+
+        _mi, wmi = self._biome_materials(slug)
+        if wmi is None:
+            return False
+        water_z = self._water_z(slug)
+        if water_z is None:
+            return False
+        spec = (self.read_recipe(slug) or {}).get("spec") or {}
+        landform = str((spec.get("terrain") or {}).get("landform_type") or "")
+        fx, fy, speed = 0.0, 1.0, 22.0
+        if landform and landform not in ("VALLEY_RIVER", "CANYON_PLATEAU") and "river" not in slug and "canyon" not in slug:
+            speed = 0.0
+        else:
+            try:
+                _tile, height, _land, half, reach, _pack = self._terrain_sampler(slug)
+                line = self._flights().valley_line(height, min(20000.0, max(half * 1.5, reach * 0.6)), water_z)
+                if len(line) >= 2:
+                    dx, dy = line[-1][0] - line[0][0], line[-1][1] - line[0][1]
+                    length = math.hypot(dx, dy)
+                    if length > 1.0:
+                        fx, fy = dx / length, dy / length
+            except Exception:
+                pass
+        mel = unreal.MaterialEditingLibrary
+        mel.set_material_instance_scalar_parameter_value(wmi, "FlowDirX", float(fx))
+        mel.set_material_instance_scalar_parameter_value(wmi, "FlowDirY", float(fy))
+        mel.set_material_instance_scalar_parameter_value(wmi, "FlowSpeed", float(speed))
+        mel.update_material_instance(wmi)
+        unreal.EditorAssetLibrary.save_loaded_asset(wmi, False)
+        return True
+
     def _plant_far_rocks(self, slug: str, hills: Any, pack: dict[str, Any], slots: dict[str, Any], wooded: bool) -> int:
         """Carry the biome's boulders and cliffs on past the edge of the tile."""
         import unreal
 
         placement = _load_sibling("ue5_rock_placement.py", "aibiome_placement_studio")
+        scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
         heights = hills.near_heights(placement, pack)
         rocks = {s: slots[s]["entries"] for s in ("BoulderMeshes", "CliffMeshes") if s in slots and not slots[s].get("proxy")}
         if heights is None or not rocks:
@@ -1401,10 +1458,23 @@ class StudioSession:
     def _walk() -> Any:
         return _load_sibling("ue5_walk.py", "aibiome_walk_studio")
 
+    @staticmethod
+    def _quality() -> Any:
+        return _load_sibling("ue5_quality.py", "aibiome_quality_studio")
+
+    def set_quality_mode(self, mode: str, slug: str | None = None) -> dict[str, Any]:
+        """Switch editor rendering and runtime PCG detail radius between Live Walk and Cinematic."""
+        import unreal
+
+        mod = self._quality()
+        self.quality_mode = mod.normalize_mode(mode)
+        return mod.apply_quality_mode(unreal, self.quality_mode, slug or self.slug)
+
     def _terrain_sampler(self, slug: str) -> tuple[Any, Callable[[float, float], float | None], Any, float, float, dict[str, Any]]:
         import unreal
 
         placement = _load_sibling("ue5_rock_placement.py", "aibiome_placement_studio")
+        scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
         hills = _load_sibling("ue5_surroundings.py", "aibiome_surroundings_studio")
         wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
         landscape, _slug = wirer.find_landscape(unreal, slug)
@@ -1421,14 +1491,45 @@ class StudioSession:
 
         return tile, height, land, half, reach, pack
 
+    def rebuild_valley_detail(self, slug: str, *, slots_override: dict[str, Any] | None = None,
+                              density_scale: float = 1.0) -> dict[str, Any]:
+        """Populate partitioned full-hero-density groundcover across the surrounding terrain around the tile."""
+        import unreal
+
+        scatter = _load_sibling("ue5_pcg_scatter.py", "aibiome_scatter_studio")
+        wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
+        hills = _load_sibling("ue5_surroundings.py", "aibiome_surroundings_studio")
+        landscape, _slug = wirer.find_landscape(unreal, slug)
+        slots = slots_override or scatter.read_scatter_slots(unreal, slug)
+        if not slots:
+            return {"instances": 0}
+        center, half_ext = wirer._landscape_world_bounds(unreal, landscape)
+        tile_bounds = ((center.x, center.y, center.z), (half_ext.x, half_ext.y, half_ext.z))
+        pack = hills.read_pack(self._hills_file(slug)) if self._hills_file(slug).is_file() else {}
+        near_z = (pack.get("near") or {}).get("z") or ()
+        if near_z:
+            z_range = (float(min(near_z)) - 500.0, float(max(near_z)) + 500.0)
+        else:
+            z_range = (float(center.z - half_ext.z - 500.0), float(center.z + half_ext.z + 4000.0))
+        reach = min(22000.0, float((pack.get("near") or {}).get("half") or 22000.0))
+        plan = scatter.scatter_plan(slug, slots, water_z_cm=self._water_z(slug), path_mask="",
+                                    projection=None, z_range_cm=z_range, density_scale=float(density_scale) * 0.60)
+        return scatter.ensure_valley_detail(unreal, slug, plan, tile_bounds=tile_bounds,
+                                            reach_cm=reach, z_range_cm=z_range)
+
     def rebuild_surroundings(self, slug: str) -> dict[str, Any]:
         """Re-plant distant trees and extended full-valley near detail for ``slug``."""
         import unreal
 
         walk = self._walk()
+        valley = self.rebuild_valley_detail(slug)
         distant = self._plant_hills(slug)
         collision = walk.enable_level_collision(unreal, slug)
-        return {"slug": slug, "distant_trees": distant, "collision": collision}
+        try:
+            self._apply_water_flow(slug)
+        except Exception:
+            pass
+        return {"slug": slug, "distant_trees": distant, "valley_detail": valley, "collision": collision}
 
     def make_walkable(self, slug: str, *, start_play: bool = False) -> dict[str, Any]:
         """Enable full-map collision, place a dry PlayerStart, set GameMode, and optionally enter PIE."""
@@ -1444,6 +1545,7 @@ class StudioSession:
         )
         result["started"] = False
         if start_play:
+            self.set_quality_mode(self.quality_mode, slug)
             unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).editor_request_begin_play()
             result["started"] = True
         return result
