@@ -242,12 +242,89 @@ class TestFlightWeatherAndSurroundings(unittest.TestCase):
         grass = spots[("GrassMeshes", "/Game/M/Grass")]
         inner = [p for p in grass if 5030.0 <= max(abs(p[0]), abs(p[1])) <= 8000.0]
         outer = [p for p in grass if max(abs(p[0]), abs(p[1])) >= 13000.0]
-        self.assertGreater(len(inner), len(outer))
+        inner_area = (8000.0 * 2.0) ** 2 - (5030.0 * 2.0) ** 2
+        outer_area = (30000.0 * 2.0) ** 2 - (13000.0 * 2.0) ** 2
+        self.assertGreater(len(inner) / inner_area, len(outer) / outer_area)
+        self.assertGreaterEqual(surr.WALK_REACH_CM, 50000.0)
+        self.assertTrue(outer)
 
     def test_it_still_works_with_only_the_tile(self):
         small = lambda x, y: 100.0 if max(abs(x), abs(y)) <= 7000 else None
         for style in fly.STYLES:
             self.assertTrue(fly.flyover(small, style, 8.0, reach=7000.0, tile=7000.0))
+
+    def test_follow_weather_camera_updates_udw_transform(self):
+        from types import SimpleNamespace
+
+        uds = load("ue5_sky")
+        props, calls = {}, []
+
+        class Weather:
+            def set_editor_property(self, name, value, _notify=None):
+                props[name] = value
+
+            def ef_update_custom_weather_particle_camera(self):
+                calls.append("updated")
+
+        class Rot:
+            def get_forward_vector(self):
+                return (0.8, 0.6, 0.0)
+
+        class CamMgr:
+            def get_camera_location(self):
+                return (12000.0, -4000.0, 2200.0)
+
+            def get_camera_rotation(self):
+                return Rot()
+
+        unreal = SimpleNamespace(
+            PropertyAccessChangeNotifyMode=SimpleNamespace(NEVER=0),
+            GameplayStatics=SimpleNamespace(get_player_camera_manager=lambda _w, _i: CamMgr()),
+        )
+        ok = uds.follow_weather_camera(unreal, object(), Weather())
+        self.assertTrue(ok)
+        self.assertTrue(props["ApplyCustomWeatherParticleCameraTransform"])
+        self.assertEqual(props["CustomWeatherParticleCameraLocation"], (12000.0, -4000.0, 2200.0))
+        self.assertEqual(props["CustomWeatherParticleCameraForwardVector"], (0.8, 0.6, 0.0))
+        self.assertEqual(calls, ["updated"])
+
+    def test_low_river_skim_stays_lower_than_valley_flight_and_clears_water(self):
+        self.assertIn("Low river skim", fly.STYLES)
+        def valley_height(x, y):
+            return 250.0 + ((abs(x) / 3500.0) ** 2) * 2400.0
+        high_keys = fly.flyover(valley_height, "Follow the valley", 16.0, reach=40000.0, tile=4500.0, water_z=450.0, wooded=True)
+        skim_keys = fly.flyover(valley_height, "Low river skim", 16.0, reach=40000.0, tile=4500.0, water_z=450.0, wooded=True)
+        high_mean_z = sum(k[1][2] for k in high_keys) / len(high_keys)
+        skim_mean_z = sum(k[1][2] for k in skim_keys) / len(skim_keys)
+        self.assertLess(skim_mean_z, high_mean_z)
+        self.assertTrue(all(k[1][2] > 450.0 + 700.0 for k in skim_keys))
+
+    def test_pick_trees_prefers_nanite_megascans_species(self):
+        surr = load("ue5_surroundings")
+        candidates = [
+            ("/Game/Low/SM_English_Oak_01_A", 2000.0, 1200.0, 1700),
+            ("/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Forest_06_PP", 2200.0, 1500.0, 90000),
+            ("/Game/EuropeanBeech/Geometry/PivotPainter/SM_EuropeanBeech_Forest_07_PP", 2100.0, 1400.0, 110000),
+            ("/Game/BlackAlder/Geometry/PivotPainter/SM_BlackAlder_Field_01_PP", 1900.0, 1200.0, 22000),
+        ]
+        flags = {p: ("Low" not in p) for p, *_ in candidates}
+        picked = surr.pick_trees(candidates, nanite_flags=flags, limit=2)
+        self.assertEqual(len(picked), 2)
+        self.assertNotIn("/Game/Low/SM_English_Oak_01_A", picked)
+        self.assertTrue(any("EuropeanBeech" in p for p in picked))
+        self.assertTrue(any("BlackAlder" in p for p in picked))
+
+    def test_walk_pick_spawn_point_and_ui_button(self):
+        walk = load("ue5_walk")
+        ui = load("ue5_studio_ui")
+        self.assertEqual(ui.BUTTON_HANDLERS.get("btn_walk"), "on_walk")
+        self.assertTrue(callable(getattr(ui.StudioUI, "on_walk", None)))
+        # Flood x < 0 below water_z=500, keep x >= 800 dry and gently sloped
+        height = lambda x, y: (300.0 if x < 0.0 else 720.0 + 0.04 * abs(y))
+        (sx, sy, sz), yaw = walk.pick_spawn_point(height, tile_half_cm=4500.0, water_z_cm=500.0)
+        self.assertGreaterEqual(sz, 500.0 + 150.0 + walk.SPAWN_CLEAR_Z)
+        self.assertGreaterEqual(sx, 0.0)
+        self.assertTrue(-180.0 <= yaw <= 180.0)
 
 
 if __name__ == "__main__":

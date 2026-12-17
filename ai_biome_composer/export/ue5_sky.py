@@ -314,6 +314,54 @@ def apply_flight_weather_in_world(unreal: Any, world: Any, *, sky_override: dict
     return True
 
 
+def follow_weather_camera(unreal: Any, world: Any, weather: Any = None) -> bool:
+    """Keep UDW falling snow/rain centered on the active PIE/Sequencer camera anywhere in the map."""
+    if world is None:
+        return False
+    if weather is None:
+        weather = next(iter(find_actors_in_world(unreal, world, WEATHER_CLASS)), None)
+    if weather is None:
+        return False
+
+    cam_loc = cam_fwd = None
+    try:
+        pcm = unreal.GameplayStatics.get_player_camera_manager(world, 0)
+        if pcm is not None:
+            cam_loc = pcm.get_camera_location()
+            rot = pcm.get_camera_rotation()
+            cam_fwd = rot.get_forward_vector() if hasattr(rot, "get_forward_vector") else unreal.MathLibrary.get_forward_vector(rot)
+    except Exception:
+        pass
+    if cam_loc is None:
+        try:
+            cines = unreal.GameplayStatics.get_all_actors_of_class(world, unreal.CineCameraActor)
+            if cines:
+                cam_loc = cines[0].get_actor_location()
+                cam_fwd = cines[0].get_actor_forward_vector()
+        except Exception:
+            pass
+    if cam_loc is None or cam_fwd is None:
+        return False
+
+    quiet = unreal.PropertyAccessChangeNotifyMode.NEVER
+    try:
+        weather.set_editor_property("ApplyCustomWeatherParticleCameraTransform", True, quiet)
+        weather.set_editor_property("CustomWeatherParticleCameraLocation", cam_loc, quiet)
+        weather.set_editor_property("CustomWeatherParticleCameraForwardVector", cam_fwd, quiet)
+    except Exception:
+        return False
+    for method in ("ef_update_custom_weather_particle_camera", "update_weather_particles_parent_location"):
+        try:
+            if hasattr(weather, method):
+                getattr(weather, method)()
+        except Exception:
+            try:
+                weather.call_method(method)
+            except Exception:
+                pass
+    return True
+
+
 def read(unreal: Any) -> dict[str, float] | None:
     """The sky in the level, or None when Ultra Dynamic Sky is not in it."""
     actors = _actors(unreal)

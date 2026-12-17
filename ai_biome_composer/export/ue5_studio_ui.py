@@ -36,7 +36,7 @@ import types
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-STUDIO_UI_VERSION = "6"
+STUDIO_UI_VERSION = "7"
 EUW_FOLDER = "/Game/AIBiome/UI"
 EUW_NAME = "EUW_AIBiomeComposer"
 EUW_ASSET_PATH = f"{EUW_FOLDER}/{EUW_NAME}"
@@ -124,6 +124,7 @@ BUTTON_HANDLERS = {
     "btn_fly_make": "on_fly_make",
     "btn_fly_play": "on_fly_play",
     "btn_fly_render": "on_fly_render",
+    "btn_walk": "on_walk",
 }
 
 
@@ -307,7 +308,9 @@ def _sky_tab() -> dict[str, Any]:
               _button("btn_fly_play", "Play", slot=half),
               _button("btn_fly_render", "Render Video", slot={"fill": 1.0, "pad": (3, 0, 0, 0)},
                       tooltip="Renders the flight at 1920 x 1080 with Movie Render Queue."),
-              slot={"pad": (0, 2, 0, 10)}),
+              slot={"pad": (0, 2, 0, 6)}),
+        _button("btn_walk", "Walk This Biome", slot={"pad": (0, 2, 0, 10)},
+                tooltip="Enables full-map terrain and tree collision, places a dry PlayerStart, and starts walking."),
     )
 
 
@@ -1305,6 +1308,7 @@ class StudioUI:
         self.widget("btn_fly_make").set_is_enabled(ready)
         self.widget("btn_fly_play").set_is_enabled(made)
         self.widget("btn_fly_render").set_is_enabled(made and not self.rendering)
+        self.widget("btn_walk").set_is_enabled(ready and not self.rendering)
         self.widget("spin_fly_hours").set_is_enabled(active)
 
     def _sky_now(self) -> dict[str, float]:
@@ -1417,6 +1421,17 @@ class StudioUI:
         self.rendering = True
         self._refresh_sky()
         self.say(f"Rendering into {folder}. A preview window opens; leave it open until it closes by itself.")
+
+    def on_walk(self) -> None:
+        if self.scan is None:
+            self.say("Open a level with a biome first.")
+            return
+        result = self.session.make_walkable(self.scan["slug"], start_play=True)
+        self.say(
+            f"Walking in {self.scan['slug']}: WASD/Arrows move, Shift sprints, Space jumps, mouse looks."
+            if result.get("started")
+            else f"Walk collision and PlayerStart updated for {self.scan['slug']}."
+        )
 
     def on_discover(self) -> None:
         if self.scan is None:

@@ -14,7 +14,7 @@ from typing import Any, Callable
 Height = Callable[[float, float], "float | None"]
 Key = tuple[float, tuple[float, float, float], tuple[float, float, float]]  # seconds, place, (roll, pitch, yaw)
 
-STYLES = ("Sweep in", "Orbit", "Follow the valley")
+STYLES = ("Sweep in", "Orbit", "Follow the valley", "Low river skim")
 FPS = 30
 KEY_SECONDS = 0.5
 CLEARANCE_CM = 1800.0  # above the ground, and above the trees where there are any
@@ -156,9 +156,10 @@ def flyover(height: Height, style: str, seconds: float, *, reach: float, tile: f
     a0 = math.radians(heading)
     line: list[tuple[float, float]] = []
     first, last = 0.0, 1.0
-    if style == "Follow the valley":
+    if style in ("Follow the valley", "Low river skim"):
         line = valley_line(height, far, floor)
-        first, last = _stretch(line, VALLEY_CM_PER_S * seconds)
+        speed = VALLEY_CM_PER_S * (0.85 if style == "Low river skim" else 1.0)
+        first, last = _stretch(line, speed * seconds)
     elif style == "Sweep in":
         ahead, side = (math.cos(a0), math.sin(a0)), (-math.sin(a0), math.cos(a0))
         line = [(ahead[0] * u * far + side[0] * v * far, ahead[1] * u * far + side[1] * v * far)
@@ -181,33 +182,44 @@ def flyover(height: Height, style: str, seconds: float, *, reach: float, tile: f
                 want.append(middle + tile * (2.3 * (1.0 - low) + 0.42 * low))
             else:
                 want.append(-1.0e9)  # as low as the ground allows
-    check_radius = 2600.0 if style == "Follow the valley" else 2200.0
-    need = [ground_below(height, x, y, check_radius, floor) + (clear if style != "Follow the valley" else clear * 0.85)
-            for x, y in flat]
+    if style == "Low river skim":
+        check_radius = 1400.0
+        need = []
+        for x, y in flat:
+            gz = ground_below(height, x, y, check_radius, floor)
+            over_water = water_z is not None and gz <= water_z + 280.0
+            skim_clear = 880.0 if over_water else max(1150.0, clear * 0.65)
+            need.append(gz + skim_clear)
+    else:
+        check_radius = 2600.0 if style == "Follow the valley" else 2200.0
+        need = [ground_below(height, x, y, check_radius, floor) + (clear if style != "Follow the valley" else clear * 0.85)
+                for x, y in flat]
     # Rise before a ridge rather than at it, then take the bumps out without dipping below what is needed.
     ahead_of = [max(need[max(0, i - 2):i + 4]) for i in range(len(need))]
     z = [max(w, n) for w, n in zip(want, ahead_of)]
     z = [max(s, n) for s, n in zip(_smooth(_smooth(z, 3), 2), need)]
-    # Gentle altitude drift (settled cleanly at ends), never dipping below terrain + tree clearance.
+    # Gentle altitude drift (settled cleanly at ends), never dipping below terrain + clearance.
+    bob_a, bob_b = (65.0, 32.0) if style == "Low river skim" else (140.0, 70.0)
     z = [max(need[k], z[k] + _ease(min(ts[k] / 0.18, (1.0 - ts[k]) / 0.18, 1.0)) * (
-        140.0 * math.sin(2.0 * math.pi * (ts[k] * 1.35 + 0.1))
-        + 70.0 * math.sin(2.0 * math.pi * (ts[k] * 2.6 + 0.4))
+        bob_a * math.sin(2.0 * math.pi * (ts[k] * 1.35 + 0.1))
+        + bob_b * math.sin(2.0 * math.pi * (ts[k] * 2.6 + 0.4))
     )) for k in range(len(flat))]
     z = [max(s, n) for s, n in zip(_smooth(z, 2), need)]
     place = [(x, y, h) for (x, y), h in zip(flat, z)]
 
     yaw, pitch = [], []
+    lead_a, lead_b = (3, 7) if style == "Low river skim" else (4, extra_ahead)
     for k, (x, y, h) in enumerate(place[:count]):
         t = k / (count - 1)
         envelope = _ease(min(t / 0.18, (1.0 - t) / 0.18, 1.0))
-        look_a = place[min(len(place) - 1, k + 4)]
-        look_b = place[min(len(place) - 1, k + extra_ahead)]
+        look_a = place[min(len(place) - 1, k + lead_a)]
+        look_b = place[min(len(place) - 1, k + lead_b)]
         dx = 0.45 * (look_a[0] - x) + 0.55 * (look_b[0] - x)
         dy = 0.45 * (look_a[1] - y) + 0.55 * (look_b[1] - y)
         step = math.hypot(dx, dy) or 1.0
         fx, fy = x + dx / step * 14000.0, y + dy / step * 14000.0
         gz = max(height(fx, fy) or middle, floor)
-        fz = 0.58 * gz + 0.42 * h
+        fz = (0.68 * gz + 0.32 * h) if style == "Low river skim" else (0.58 * gz + 0.42 * h)
         if style == "Orbit":
             mix = 1.0
         elif style == "Sweep in":
@@ -221,9 +233,10 @@ def flyover(height: Height, style: str, seconds: float, *, reach: float, tile: f
     for k in range(1, count):  # no jumps from 179 to -181
         yaw[k] = yaw[k - 1] + (yaw[k] - yaw[k - 1] + 180.0) % 360.0 - 180.0
     yaw, pitch = _smooth(_smooth(yaw, 2), 2), _smooth(_smooth(pitch, 2), 2)
+    bank_limit = 6.0 if style == "Low river skim" else 7.5
     raw_roll = [
         _ease(min((k / (count - 1)) / 0.16, (1.0 - k / (count - 1)) / 0.16, 1.0))
-        * max(-7.5, min(7.5, (yaw[min(count - 1, k + 1)] - yaw[max(0, k - 1)]) / (2 * KEY_SECONDS) * 0.30))
+        * max(-bank_limit, min(bank_limit, (yaw[min(count - 1, k + 1)] - yaw[max(0, k - 1)]) / (2 * KEY_SECONDS) * 0.30))
         if style != "Orbit" else 0.0
         for k in range(count)
     ]
@@ -349,8 +362,11 @@ RENDER_CVARS: dict[str, float] = {
     "foliage.ForceLOD": 0.0,
     "r.ForceLOD": 0.0,
     "r.Nanite.MaxPixelsPerEdge": 0.25,
+    "r.Nanite.ViewMeshLODBias.Offset": -1.0,
+    "r.RayTracing.Nanite.Mode": 1.0,
     "r.RayTracing.Culling.Radius": 150000.0,
     "foliage.CullDistanceScale": 3.0,
+    "foliage.MinimumScreenSize": 0.00001,
     "r.ViewDistanceScale": 2.5,
 }
 LIVE_VIEW_CVARS: dict[str, float] = {
@@ -477,7 +493,14 @@ def render(
         and original_pkg != RENDER_STAGING_MAP
         and unreal.EditorAssetLibrary.does_asset_exist(RENDER_STAGING_MAP)
     )
-    state: dict[str, Any] = {"done": False, "applied": False, "launched": False, "wait": 30 if switched else 0, "tick": None}
+    state: dict[str, Any] = {
+        "done": False,
+        "applied": False,
+        "launched": False,
+        "wait": 30 if switched else 0,
+        "tick": None,
+        "weather": None,
+    }
 
     def _stop_tick() -> None:
         if state["tick"] is not None:
@@ -499,6 +522,7 @@ def render(
         if state["done"]:
             return
         state["done"] = True
+        state["weather"] = None
         _stop_tick()
         try:
             _restore_level()
@@ -521,6 +545,7 @@ def render(
             queue_system.render_queue_with_executor_instance(executor)
         except Exception:
             state["done"] = True
+            state["weather"] = None
             _stop_tick()
             _restore_level()
             render.keep = None  # type: ignore[attr-defined]
@@ -537,23 +562,22 @@ def render(
                 return
             _launch_queue()
             return
-        if state["applied"]:
-            _stop_tick()
-            return
         try:
             game_world = editor_sub.get_game_world()
             if game_world is None:
                 return
-            state["applied"] = True
-            _stop_tick()
-            sky_mod.apply_flight_weather_in_world(
-                unreal,
-                game_world,
-                sky_override=live_sky,
-                weather_overrides=weather_overrides,
-            )
-            if cull_distance_scale or min_cull_end_cm > 0.0:
-                _scale_world_cull_distances(unreal, game_world, cull_distance_scale or 1.0, min_cull_end_cm)
+            if not state["applied"]:
+                state["applied"] = True
+                sky_mod.apply_flight_weather_in_world(
+                    unreal,
+                    game_world,
+                    sky_override=live_sky,
+                    weather_overrides=weather_overrides,
+                )
+                state["weather"] = next(iter(sky_mod.find_actors_in_world(unreal, game_world, sky_mod.WEATHER_CLASS)), None)
+                if cull_distance_scale or min_cull_end_cm > 0.0:
+                    _scale_world_cull_distances(unreal, game_world, cull_distance_scale or 1.0, min_cull_end_cm)
+            sky_mod.follow_weather_camera(unreal, game_world, state["weather"])
         except Exception:
             pass
 

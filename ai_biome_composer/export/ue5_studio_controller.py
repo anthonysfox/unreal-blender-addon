@@ -839,6 +839,10 @@ class StudioSession:
         self._rebind_scatter(slug)
         distant = self._plant_hills(slug)
         self.weather_on_ground(self.sky_state()["sky"])  # new materials start out dry
+        try:
+            self.make_walkable(slug)
+        except Exception:
+            pass
         return {"slug": slug, "slot_counts": {k: len(v) for k, v in classified.items()}, "result": res,
                 "skipped": skipped, "unsuited": unsuited, "distant_trees": distant}
 
@@ -969,6 +973,10 @@ class StudioSession:
                                  slots_override=slots)
         self._rebind_scatter(slug)
         distant = self._plant_hills(slug)
+        try:
+            self.make_walkable(slug)
+        except Exception:
+            pass
         return {"slug": slug, "slot_counts": {k: len(v["entries"]) for k, v in slots.items()}, "result": res,
                 "distant_trees": distant}
 
@@ -1383,17 +1391,20 @@ class StudioSession:
 
         self.search_fab(mod.LISTING_TITLE, "my_library", _found)
 
-    # -- flyover --
+    # -- flyover & walking --
 
     @staticmethod
     def _flights() -> Any:
         return _load_sibling("ue5_flyover.py", "aibiome_flyover_studio")
 
-    def make_flyover(self, slug: str, style: str, seconds: float, hours_passing: float = 0.0) -> dict[str, Any]:
-        """Plan a camera flight over this biome and save it as a Level Sequence."""
+    @staticmethod
+    def _walk() -> Any:
+        return _load_sibling("ue5_walk.py", "aibiome_walk_studio")
+
+    def _terrain_sampler(self, slug: str) -> tuple[Any, Callable[[float, float], float | None], Any, float, float, dict[str, Any]]:
         import unreal
 
-        fly, placement = self._flights(), _load_sibling("ue5_rock_placement.py", "aibiome_placement_studio")
+        placement = _load_sibling("ue5_rock_placement.py", "aibiome_placement_studio")
         hills = _load_sibling("ue5_surroundings.py", "aibiome_surroundings_studio")
         wirer = _load_sibling("ue5_catalog_wirer.py", "aibiome_wirer_studio")
         landscape, _slug = wirer.find_landscape(unreal, slug)
@@ -1408,11 +1419,44 @@ class StudioSession:
             z = tile(x, y)
             return z if z is not None or land is None else land(x, y)
 
-        water = [a for a in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
-                 if a.get_actor_label() == f"AI_Biome_{slug}_Water"]
+        return tile, height, land, half, reach, pack
+
+    def rebuild_surroundings(self, slug: str) -> dict[str, Any]:
+        """Re-plant distant trees and extended full-valley near detail for ``slug``."""
+        import unreal
+
+        walk = self._walk()
+        distant = self._plant_hills(slug)
+        collision = walk.enable_level_collision(unreal, slug)
+        return {"slug": slug, "distant_trees": distant, "collision": collision}
+
+    def make_walkable(self, slug: str, *, start_play: bool = False) -> dict[str, Any]:
+        """Enable full-map collision, place a dry PlayerStart, set GameMode, and optionally enter PIE."""
+        import unreal
+
+        _tile, height, _land, half, _reach, _pack = self._terrain_sampler(slug)
+        result = self._walk().setup_walkable_biome(
+            unreal,
+            slug,
+            height,
+            tile_half_cm=half,
+            water_z_cm=self._water_z(slug),
+        )
+        result["started"] = False
+        if start_play:
+            unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).editor_request_begin_play()
+            result["started"] = True
+        return result
+
+    def make_flyover(self, slug: str, style: str, seconds: float, hours_passing: float = 0.0) -> dict[str, Any]:
+        """Plan a camera flight over this biome and save it as a Level Sequence."""
+        import unreal
+
+        fly = self._flights()
+        _tile, height, _land, half, reach, pack = self._terrain_sampler(slug)
         sky = self.sky_state()["sky"]
         keys = fly.flyover(height, style, seconds, reach=reach, tile=half, wooded=bool(pack.get("trees")),
-                           water_z=water[0].get_actor_location().z if water else None,
+                           water_z=self._water_z(slug),
                            heading=(sky["sun_yaw"] + 55.0) if sky else 45.0)
         hours = (sky["hour"], sky["hour"] + hours_passing) if sky and hours_passing > 0.0 else None
         mod = self._sky()

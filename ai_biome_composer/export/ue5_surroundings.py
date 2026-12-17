@@ -14,7 +14,7 @@ CONTENT_ROOT = "/Game/AIBiome"
 MATERIAL_NAME = "M_AIBiome_Surroundings"
 GRAPH_VERSION = "8"
 VERSION_TAG = "AIBiomeSurroundingsGraph"
-TREE_KINDS = 5
+TREE_KINDS = 6
 TREE_MIN_HEIGHT_CM = 900.0
 LABEL_END = "_Surroundings"
 PACK_MAGIC = b"AIH2"
@@ -93,7 +93,7 @@ def build_mesh(unreal: Any, pack: dict[str, Any], slug: str, material: Any) -> A
         options.set_editor_property("enable_recompute_normals", False)
         options.set_editor_property("enable_recompute_tangents", True)
         options.set_editor_property("enable_nanite", True)
-        options.set_editor_property("enable_collision", False)
+        options.set_editor_property("enable_collision", True)
         mesh = unreal.GeometryScript_NewAssetUtils.create_new_static_mesh_asset_from_mesh(dynamic, asset, options)
         mesh = mesh[0] if isinstance(mesh, tuple) else mesh
     if mesh is None:
@@ -103,6 +103,9 @@ def build_mesh(unreal: Any, pack: dict[str, Any], slug: str, material: Any) -> A
     if not nanite.get_editor_property("enabled"):  # meshes made before the land had this much detail
         nanite.set_editor_property("enabled", True)
         stats.set_nanite_settings(mesh, nanite, apply_changes=True)
+    body_setup = mesh.get_editor_property("body_setup")
+    if body_setup is not None:
+        body_setup.set_editor_property("collision_trace_flag", unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE)
     mesh.set_material(0, material)
     eal.save_loaded_asset(mesh, False)
     return mesh
@@ -120,7 +123,8 @@ def spawn(unreal: Any, mesh: Any, plan: dict[str, Any]) -> Any:
         unreal.StaticMeshActor, unreal.Vector(0.0, 0.0, 0.0))
     comp = actor.static_mesh_component
     comp.set_static_mesh(mesh)
-    comp.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
+    comp.set_collision_enabled(unreal.CollisionEnabled.QUERY_AND_PHYSICS)
+    comp.set_collision_profile_name("BlockAll")
     let_light_through(comp)
     actor.set_actor_label(f"AI_Biome_{plan['slug']}{LABEL_END}")
     actor.set_editor_property("tags", [unreal.Name(plan["tag"])])
@@ -349,10 +353,74 @@ def match_ground(unreal: Any, mat_mod: Any, mi: Any, landscape_mi: Any) -> None:
 # -- trees and rocks --
 
 
-def pick_trees(candidates: list[tuple[str, float, float, int]]) -> list[str]:
-    """The few full-size trees that cover most ground per vertex, from (path, height cm, width cm, vertices)."""
+def _tree_species(path: str) -> str:
+    low = str(path).lower()
+    for sp in ("europeanbeech", "blackalder", "norwaymaple", "aspen", "hornbeam", "spruce", "pine", "birch", "english_oak"):
+        if sp in low:
+            return sp
+    parts = [p for p in str(path).split("/") if p]
+    return parts[1].lower() if len(parts) > 1 else low
+
+
+def _set_foliage_collision(unreal: Any, kind: Any, solid: bool) -> None:
+    try:
+        bi = kind.get_editor_property("body_instance")
+        if bi is None:
+            return
+        bi.set_editor_property("collision_profile_name", "BlockAll" if solid else "NoCollision")
+        bi.set_editor_property(
+            "collision_enabled",
+            unreal.CollisionEnabled.QUERY_AND_PHYSICS if solid else unreal.CollisionEnabled.NO_COLLISION,
+        )
+        kind.set_editor_property("body_instance", bi)
+    except Exception:
+        pass
+
+
+def pick_trees(candidates: list[tuple[str, float, float, int]], *,
+               nanite_flags: dict[str, bool] | None = None, limit: int | None = None) -> list[str]:
+    """Choose tall valley trees.
+
+    Prefers full-canopy Nanite Megascans/Megaplants trees diversified across species so distant hills do not
+    fall back to sparse low-poly trunks. When called without ``nanite_flags`` on generic non-Megascans paths,
+    keeps the legacy cover-per-vertex ordering.
+    """
     tall = [c for c in candidates if c[1] >= TREE_MIN_HEIGHT_CM]
-    return [c[0] for c in sorted(tall, key=lambda c: (c[3] / max(c[1] * c[2], 1.0), c[0]))[:TREE_KINDS]]
+    if not tall:
+        return []
+    max_kinds = int(limit or (TREE_KINDS if nanite_flags is not None else min(5, TREE_KINDS)))
+    rich_paths = any(
+        any(k in c[0].lower() for k in ("europeanbeech", "blackalder", "norwaymaple", "megaplants", "megascans"))
+        for c in tall
+    )
+    if nanite_flags is None and not rich_paths:
+        return [c[0] for c in sorted(tall, key=lambda c: (c[3] / max(c[1] * c[2], 1.0), c[0]))[:max_kinds]]
+
+    def score(item: tuple[str, float, float, int]) -> tuple[Any, ...]:
+        path, h, w, verts = item
+        low = path.lower()
+        is_nanite = bool((nanite_flags or {}).get(path, True))
+        is_rich = verts >= 8000 or any(k in low for k in ("europeanbeech", "blackalder", "norwaymaple", "megaplants"))
+        sweet_budget = 0 if verts <= 600000 else 1  # Nanite streams clusters, but moderate counts keep VRAM lean
+        crown_ratio = w / max(h, 1.0)
+        return (0 if is_nanite else 1, 0 if is_rich else 1, sweet_budget, -round(crown_ratio * 100.0 + h / 120.0, 2), verts, path)
+
+    buckets: dict[str, list[tuple[str, float, float, int]]] = {}
+    for item in sorted(tall, key=score):
+        buckets.setdefault(_tree_species(item[0]), []).append(item)
+
+    picks: list[str] = []
+    # Prefer rich Megascans species buckets before generic singletons
+    order = sorted(buckets.keys(), key=lambda sp: score(buckets[sp][0]))
+    while len(picks) < max_kinds:
+        progressed = False
+        for sp in order:
+            if buckets[sp] and len(picks) < max_kinds:
+                picks.append(buckets[sp].pop(0)[0])
+                progressed = True
+        if not progressed:
+            break
+    return picks
 
 
 def _foliage_folder(slug: str) -> str:
@@ -370,17 +438,22 @@ def clear_trees(unreal: Any, slug: str) -> None:
 
 def plant_trees(unreal: Any, slug: str, spots: list[tuple[float, ...]], tree_paths: list[str],
                 looks: dict[str, list[str]] | None = None) -> int:
-    """Plant the hills with the biome's own trees as ordinary foliage instances."""
+    """Plant the hills with the biome's own trees as solid foliage instances."""
     clear_trees(unreal, slug)
     eal = unreal.EditorAssetLibrary
     candidates = []
+    nanite_flags: dict[str, bool] = {}
     stats = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
     for path in tree_paths:
         mesh = eal.load_asset(path)
         if isinstance(mesh, unreal.StaticMesh):
             size = mesh.get_bounds().box_extent
             candidates.append((path, size.z * 2.0, size.x + size.y, stats.get_number_verts(mesh, 0)))
-    kinds = pick_trees(candidates)
+            try:
+                nanite_flags[path] = bool(stats.get_nanite_settings(mesh).get_editor_property("enabled"))
+            except Exception:
+                nanite_flags[path] = False
+    kinds = pick_trees(candidates, nanite_flags=nanite_flags)
     if not kinds or not spots:
         return 0
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
@@ -389,16 +462,23 @@ def plant_trees(unreal: Any, slug: str, spots: list[tuple[float, ...]], tree_pat
         groups[min(int(pick * len(kinds)), len(kinds) - 1)].append(unreal.Transform(
             unreal.Vector(x, y, z), unreal.Rotator(roll=0.0, pitch=0.0, yaw=yaw), unreal.Vector(scale, scale, scale)))
     for i, (path, transforms) in enumerate(zip(kinds, groups)):
+        if not transforms:
+            continue
         name = f"FT_{slug}_Tree_{i}"
         asset = f"{_foliage_folder(slug)}/{name}"
         kind = eal.load_asset(asset) if eal.does_asset_exist(asset) else \
             unreal.AssetToolsHelpers.get_asset_tools().create_asset(
                 name, _foliage_folder(slug), unreal.FoliageType_InstancedStaticMesh, None)
         kind.set_editor_property("mesh", eal.load_asset(path))
-        kind.set_editor_property("world_position_offset_disable_distance", 4000)
+        cull = unreal.Int32Interval()
+        cull.set_editor_property("min", 0)
+        cull.set_editor_property("max", 0)
+        kind.set_editor_property("cull_distance", cull)
+        kind.set_editor_property("world_position_offset_disable_distance", 5000)
         # Swaying trees redraw their shadows every frame. Out here nobody sees that, and it cost 5 ms.
         kind.set_editor_property("shadow_cache_invalidation_behavior", unreal.ShadowCacheInvalidationBehavior.STATIC)
         kind.set_editor_property("override_materials", [eal.load_asset(m) if m else None for m in (looks or {}).get(path, [])])
+        _set_foliage_collision(unreal, kind, True)
         eal.save_loaded_asset(kind, False)
         unreal.InstancedFoliageActor.add_instances(world, kind, transforms)
     return len(spots)
@@ -440,74 +520,158 @@ def rock_spots(placement: Any, heights: Any, tile: float, shapes: dict[str, dict
     return out
 
 
-NEAR_REACH_CM = 12000.0  # small plants thin out over this distance beyond the tile
-NEAR_KINDS: dict[str, tuple[float, int]] = {  # plants per m^2 right at the tile, and how many kinds of them
-    "GrassMeshes": (2.2, 8), "FernMeshes": (0.42, 5), "PlantMeshes": (0.38, 6), "PebbleMeshes": (0.32, 4),
-    "LeafMeshes": (0.12, 3), "ShrubMeshes": (0.04, 6), "ScrubMeshes": (0.03, 3), "DeadwoodMeshes": (0.008, 3),
+NEAR_REACH_CM = 12000.0  # inner transition band right outside the hero tile
+WALK_REACH_CM = 55000.0  # full walkable surroundings groundcover & props reach (~1.3 km across)
+NEAR_KINDS: dict[str, tuple[float, int, int]] = {  # (per m^2 near edge, kind count, max instances across valley)
+    "GrassMeshes": (2.2, 8, 55000),
+    "FernMeshes": (0.42, 5, 22000),
+    "PlantMeshes": (0.38, 6, 20000),
+    "PebbleMeshes": (0.34, 4, 16000),
+    "LeafMeshes": (0.14, 3, 10000),
+    "ShrubMeshes": (0.04, 6, 4200),
+    "ScrubMeshes": (0.03, 3, 3000),
+    "DeadwoodMeshes": (0.01, 3, 2000),
+    "LitterMeshes": (0.016, 3, 2200),
 }
+WALK_COLLIDING_SLOTS = {"DeadwoodMeshes"}
 
 
 def near_spots(placement: Any, heights: Any, tile: float, slots: dict[str, dict[str, Any]], rules: dict[str, dict[str, Any]],
                water_z: float | None, seed: int) -> dict[tuple[str, str], list[tuple[float, ...]]]:
-    """{(slot, mesh): [(x, y, z, yaw, scale)]} in a band around the tile, thinning outwards, so its edge does not show."""
-    reach, out = tile + NEAR_REACH_CM, {}
-    for number, (slot, (density, kinds)) in enumerate(NEAR_KINDS.items()):
+    """{(slot, mesh): [(x, y, z, yaw, scale)]} blending seamlessly past the tile and across the walkable valley."""
+    inner_reach = tile + NEAR_REACH_CM
+    walk_reach = tile + WALK_REACH_CM
+    out: dict[tuple[str, str], list[tuple[float, ...]]] = {}
+    shore_slots = {"PebbleMeshes", "FernMeshes", "PlantMeshes", "DeadwoodMeshes"}
+    for number, (slot, (density, kinds, cap)) in enumerate(NEAR_KINDS.items()):
         info = slots.get(slot) or {}
         meshes = [m for m, _w in info.get("entries", [])]
         if not meshes or info.get("proxy"):
             continue
         meshes = [meshes[i * len(meshes) // min(kinds, len(meshes))] for i in range(min(kinds, len(meshes)))]
         rng, rule = random.Random(seed + 101 * number), rules[slot]
-        lowest = max(rule["normal_z"][0], 0.74)
-        bare = [(rng.uniform(-reach, reach), rng.uniform(-reach, reach), rng.uniform(250.0, 900.0)) for _ in range(70)]
-        for _ in range(int((2.0 * reach / 100.0) ** 2 * density * float(info.get("density", 1.0)))):
-            x, y = rng.uniform(-reach, reach), rng.uniform(-reach, reach)
+        lowest = max(rule["normal_z"][0], 0.72)
+        slot_density = max(0.05, float(info.get("density", 1.0)))
+        placed = 0
+        bare = [(rng.uniform(-walk_reach, walk_reach), rng.uniform(-walk_reach, walk_reach), rng.uniform(300.0, 1200.0))
+                for _ in range(110)]
+
+        def _try_point(x: float, y: float, outer: bool) -> bool:
+            nonlocal placed
+            if placed >= cap:
+                return False
             beyond = max(abs(x), abs(y)) - tile
-            keep_prob = (1.0 - max(0.0, min(1.0, beyond / NEAR_REACH_CM))) ** 1.65
-            if beyond < 30.0 or rng.random() > keep_prob or any((x - a) ** 2 + (y - b) ** 2 < r * r for a, b, r in bare):
-                continue
+            if beyond < 30.0:
+                return False
+            if not outer:
+                keep_prob = (1.0 - max(0.0, min(1.0, beyond / NEAR_REACH_CM))) ** 1.5
+                if rng.random() > keep_prob:
+                    return False
+            if any((x - a) ** 2 + (y - b) ** 2 < r * r for a, b, r in bare):
+                return False
             z, east, north = heights(x, y), heights(x + 60.0, y), heights(x, y + 60.0)
-            if z is None or east is None or north is None or (water_z is not None and z < water_z + 15.0):
-                continue
-            if 1.0 / math.sqrt(1.0 + ((east - z) / 60.0) ** 2 + ((north - z) / 60.0) ** 2) < lowest:
-                continue
+            if z is None or east is None or north is None or (water_z is not None and z < water_z + 12.0):
+                return False
+            nz = 1.0 / math.sqrt(1.0 + ((east - z) / 60.0) ** 2 + ((north - z) / 60.0) ** 2)
+            if nz < lowest:
+                return False
+            if outer:
+                # Riverbanks and low valley flats stay richly detailed; upper hills carry natural glades/clusters.
+                glade = 0.5 + 0.5 * math.sin(x * 0.00055 + seed) * math.cos(y * 0.00062 - seed * 0.5)
+                near_shore = water_z is not None and z <= water_z + 320.0
+                in_valley = water_z is None or z <= water_z + 2200.0
+                p_keep = (0.95 if (near_shore and slot in shore_slots) else 0.72 if in_valley else 0.38) * (0.45 + 0.55 * glade)
+                if rng.random() > p_keep:
+                    return False
+            scale = rng.uniform(*(info.get("scale") or rule["scale"]))
+            if outer and water_z is not None and slot in shore_slots and z <= water_z + 220.0:
+                scale *= rng.uniform(0.95, 1.25)
             out.setdefault((slot, meshes[int(rng.random() * len(meshes))]), []).append(
-                (x, y, z + rng.uniform(*rule["sink"]), rng.uniform(0.0, 360.0), rng.uniform(*(info.get("scale") or rule["scale"]))))
+                (x, y, z + rng.uniform(*rule["sink"]), rng.uniform(0.0, 360.0), scale))
+            placed += 1
+            return True
+
+        # Pass 1: seamless transition band right outside the hero tile
+        inner_cap = int(cap * 0.45)
+        inner_tries = min(inner_cap * 4, int((2.0 * inner_reach / 100.0) ** 2 * density * slot_density))
+        for _ in range(inner_tries):
+            if placed >= inner_cap:
+                break
+            _try_point(rng.uniform(-inner_reach, inner_reach), rng.uniform(-inner_reach, inner_reach), False)
+
+        # Pass 2: extended walkable valley floor, riverbanks, and forested hillsides
+        outer_tries = min((cap - placed) * 5, max(2000, int((2.0 * walk_reach / 100.0) ** 2 * density * 0.08 * slot_density)))
+        for _ in range(outer_tries):
+            if placed >= cap:
+                break
+            x, y = rng.uniform(-walk_reach, walk_reach), rng.uniform(-walk_reach, walk_reach)
+            if max(abs(x), abs(y)) <= inner_reach * 0.92:
+                continue
+            _try_point(x, y, True)
     return out
 
 
 def plant_near(unreal: Any, slug: str, spots: dict[tuple[str, str], list[tuple[float, ...]]], rules: dict[str, dict[str, Any]],
                looks: dict[str, Any]) -> int:
-    """Add the band of small plants as foliage (``clear_trees`` removes it with the rest)."""
+    """Add full-valley small plants & shrubs as HISM foliage (``clear_trees`` removes it with the rest)."""
     eal, total = unreal.EditorAssetLibrary, 0
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    tiered_slots = {"GrassMeshes", "FernMeshes", "PlantMeshes", "PebbleMeshes"}
     for i, ((slot, path), places) in enumerate(sorted(spots.items())):
-        rule, name = rules[slot], f"FT_{slug}_Near_{i}"
-        asset = f"{_foliage_folder(slug)}/{name}"
-        kind = eal.load_asset(asset) if eal.does_asset_exist(asset) else \
-            unreal.AssetToolsHelpers.get_asset_tools().create_asset(
-                name, _foliage_folder(slug), unreal.FoliageType_InstancedStaticMesh, None)
-        start, end = max(((a, b) for _part, a, b in rule.get("tiers", ())), default=rule["cull_distance"])
-        cull = unreal.Int32Interval()
-        cull.set_editor_property("min", int(start))
-        cull.set_editor_property("max", int(end))
+        if not places:
+            continue
+        rule = rules[slot]
+        solid = slot in WALK_COLLIDING_SLOTS
         wanted = looks.get(path) or []
-        for key, value in {"mesh": eal.load_asset(path), "cull_distance": cull, "cast_shadow": bool(rule["cast_shadow"]),
-                           "world_position_offset_disable_distance": int(rule["wpo_disable_distance"]),
-                           "override_materials": [eal.load_asset(m) if m else None for m in
-                                                  ([wanted] if isinstance(wanted, str) else wanted)]}.items():
-            kind.set_editor_property(key, value)
-        eal.save_loaded_asset(kind, False)
+        mats = [eal.load_asset(m) if m else None for m in ([wanted] if isinstance(wanted, str) else wanted)]
+        mesh = eal.load_asset(path)
         pitch = 86.0 if rule.get("lay") else 0.0
-        unreal.InstancedFoliageActor.add_instances(world, kind, [unreal.Transform(
-            unreal.Vector(x, y, z), unreal.Rotator(roll=0.0, pitch=pitch, yaw=yaw), unreal.Vector(scale, scale, scale))
-            for x, y, z, yaw, scale in places])
-        total += len(places)
+
+        # Split dense groundcover into near-detail and mid-carpet cull tiers so walking runs fast and renders reach far.
+        if slot in tiered_slots and len(places) >= 20:
+            split = int(len(places) * 0.55)
+            chunks = (
+                (f"FT_{slug}_Near_{i}", (5500, 10500), places[:split]),
+                (f"FT_{slug}_Near_{i}_Far", (11000, 20000), places[split:]),
+            )
+        else:
+            start, end = max(((a, b) for _part, a, b in rule.get("tiers", ())), default=rule["cull_distance"])
+            chunks = ((f"FT_{slug}_Near_{i}", (start, max(end, 22000 if solid else end)), places),)
+
+        for name, (start, end), chunk in chunks:
+            if not chunk:
+                continue
+            asset = f"{_foliage_folder(slug)}/{name}"
+            kind = eal.load_asset(asset) if eal.does_asset_exist(asset) else \
+                unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+                    name, _foliage_folder(slug), unreal.FoliageType_InstancedStaticMesh, None)
+            cull = unreal.Int32Interval()
+            cull.set_editor_property("min", int(start))
+            cull.set_editor_property("max", int(end))
+            for key, value in {
+                "mesh": mesh,
+                "cull_distance": cull,
+                "cast_shadow": bool(rule["cast_shadow"]),
+                "world_position_offset_disable_distance": int(rule["wpo_disable_distance"]),
+                "override_materials": mats,
+            }.items():
+                kind.set_editor_property(key, value)
+            if rule["cast_shadow"]:
+                try:
+                    kind.set_editor_property("shadow_cache_invalidation_behavior", unreal.ShadowCacheInvalidationBehavior.STATIC)
+                except Exception:
+                    pass
+            _set_foliage_collision(unreal, kind, solid)
+            eal.save_loaded_asset(kind, False)
+            unreal.InstancedFoliageActor.add_instances(world, kind, [unreal.Transform(
+                unreal.Vector(x, y, z), unreal.Rotator(roll=0.0, pitch=pitch, yaw=yaw), unreal.Vector(scale, scale, scale))
+                for x, y, z, yaw, scale in chunk])
+            total += len(chunk)
     return total
 
 
 def plant_rocks(unreal: Any, slug: str, spots: dict[str, list[Any]], materials: dict[str, str]) -> int:
-    """Add seated rocks as foliage, next to the trees (``clear_trees`` removes both)."""
+    """Add seated rocks as solid foliage, next to the trees (``clear_trees`` removes both)."""
     eal, total = unreal.EditorAssetLibrary, 0
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
     for i, (path, places) in enumerate(sorted(spots.items())):
@@ -520,6 +684,7 @@ def plant_rocks(unreal: Any, slug: str, spots: dict[str, list[Any]], materials: 
                 name, _foliage_folder(slug), unreal.FoliageType_InstancedStaticMesh, None)
         kind.set_editor_property("mesh", eal.load_asset(path))
         kind.set_editor_property("override_materials", [eal.load_asset(materials[path])] if materials.get(path) else [])
+        _set_foliage_collision(unreal, kind, True)
         eal.save_loaded_asset(kind, False)
         unreal.InstancedFoliageActor.add_instances(world, kind, [unreal.Transform(
             unreal.Vector(*p["at"]), unreal.MathLibrary.make_rot_from_zx(unreal.Vector(*p["z"]), unreal.Vector(*p["x"])),

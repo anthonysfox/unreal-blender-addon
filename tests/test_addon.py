@@ -3101,7 +3101,10 @@ class TestUE5CatalogWirer(unittest.TestCase):
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", *["GrassMeshes"] * 3])   # empty slots dropped
         tree, grass, *farther = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "17")
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "18")
+        self.assertTrue({"TreeMeshes", "CliffMeshes", "BoulderMeshes", "DeadwoodMeshes"}.issubset(sc.SOLID_SLOTS))
+        self.assertTrue(tree["collision"])
+        self.assertFalse(grass.get("collision"))
         self.assertEqual((tree["proxy"], tree["scale"], tree["upright"]), (True, sc.TREE_PROXY_SCALE, True))
         self.assertEqual(grass["scale"], ((1.05, 1.05, 1.05), (1.55, 1.55, 1.55)))
         self.assertFalse(grass["self_prune"])

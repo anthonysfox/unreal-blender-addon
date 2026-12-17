@@ -32,7 +32,8 @@ import math
 import random
 from typing import Any
 
-SCATTER_BUILD_VERSION = "17"
+SCATTER_BUILD_VERSION = "18"
+SOLID_SLOTS = {"TreeMeshes", "CliffMeshes", "BoulderMeshes", "DeadwoodMeshes"}
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 SLOTS_TAG = "AIBiome.ScatterSlots"   # what the graph was built from; seated rocks have no sampler to read it back from
 CONTENT_ROOT = "/Game/AIBiome"
@@ -54,19 +55,19 @@ SLOT_RULES: dict[str, dict[str, Any]] = {
                    "sink": (-25.0, -8.0), "looseness": 1.1, "self_prune": True, "tilt_deg": 0.0,
                    "cull_distance": (0, 0), "cast_shadow": True, "affect_distance_field": True,
                    "wpo_disable_distance": 6000, "visible_in_ray_tracing": True,
-                   "affect_dynamic_indirect_lighting": True, "upright": True, "avoid_path": True,
-                   "avoid_water": True, "seed": 1101},
+                   "affect_dynamic_indirect_lighting": True, "collision": True,
+                   "upright": True, "avoid_path": True, "avoid_water": True, "seed": 1101},
     "CliffMeshes": {"density": 0.0022, "normal_z": (0.0, 0.72), "extent": 420.0, "scale": (0.5, 1.0),
                     "sink": (-180.0, -80.0), "looseness": 1.2, "self_prune": True, "tilt_deg": 8.0,
                     "cull_distance": (0, 0), "cast_shadow": True, "affect_distance_field": True,
                     "wpo_disable_distance": 0, "visible_in_ray_tracing": True,
-                    "affect_dynamic_indirect_lighting": True, "upright": False, "avoid_path": True,
-                    "avoid_water": False, "seed": 2203},
+                    "affect_dynamic_indirect_lighting": True, "collision": True,
+                    "upright": False, "avoid_path": True, "avoid_water": False, "seed": 2203},
     "BoulderMeshes": {"density": 0.032, "normal_z": (0.68, 1.0), "extent": 85.0, "scale": (0.55, 1.85),
                       "sink": (-45.0, -15.0), "looseness": 1.6, "self_prune": True, "tilt_deg": 14.0,
                       "cull_distance": (0, 0), "cast_shadow": True, "affect_distance_field": True,
                       "wpo_disable_distance": 0, "visible_in_ray_tracing": True,
-                      "affect_dynamic_indirect_lighting": True,
+                      "affect_dynamic_indirect_lighting": True, "collision": True,
                       "gap_layers": ((0.008, 450.0, 0.8, 1.6),),
                       "upright": False, "avoid_path": True, "avoid_water": False, "seed": 3307},
     "DebrisMeshes": {"density": 0.35, "normal_z": (0.93, 1.0), "extent": 38.0, "scale": (0.75, 1.35),
@@ -108,7 +109,7 @@ SLOT_RULES.update({
                           gap_layers=((0.005, 500.0, 0.7, 1.5),)),
     "ScrubMeshes": _small(0.035, (0.80, 1.0), 80.0, (0.35, 0.95), (-12.0, -4.0), (15000, 22000), 1709, upright=True, cast_shadow=True,
                           gap_layers=((0.005, 600.0, 0.7, 1.6),)),
-    "DeadwoodMeshes": _small(0.014, (0.84, 1.0), 130.0, (0.7, 1.35), (12.0, 26.0), (12000, 18000), 1811, lay=True, cast_shadow=True),
+    "DeadwoodMeshes": _small(0.014, (0.84, 1.0), 130.0, (0.7, 1.35), (12.0, 26.0), (12000, 18000), 1811, lay=True, cast_shadow=True, collision=True),
     "LitterMeshes": _small(0.016, (0.90, 1.0), 150.0, (0.7, 1.2), (-10.0, -5.0), (12000, 18000), 1907),
     "PebbleMeshes": _small(0.9, (0.74, 1.0), 9.0, (0.10, 0.34), (-4.0, -1.0), (6000, 9000), 4201, self_prune=False, tilt_deg=25.0,
                            avoid_water=False, tiers=((0.6, 4500, 7500), (0.4, 10000, 15000)), gap_layers=((0.006, 320.0, 0.7, 1.6),)),
@@ -602,6 +603,7 @@ def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, i
         ("visible_in_ray_tracing", bool(br.get("visible_in_ray_tracing", True))),
         ("affect_dynamic_indirect_lighting", bool(br.get("affect_dynamic_indirect_lighting", True))),
     )
+    solid = bool(br.get("collision") or br.get("slot") in SOLID_SLOTS)
     entries = []
     for mesh_path, weight in meshes:
         mesh = unreal.EditorAssetLibrary.load_asset(mesh_path)
@@ -616,6 +618,17 @@ def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, i
                 desc.set_editor_property(prop, val)
             except Exception:
                 pass
+        try:
+            desc.set_editor_property("use_default_collision", False)
+            bi = desc.get_editor_property("body_instance")
+            bi.set_editor_property("collision_profile_name", "BlockAll" if solid else "NoCollision")
+            bi.set_editor_property(
+                "collision_enabled",
+                unreal.CollisionEnabled.QUERY_AND_PHYSICS if solid else unreal.CollisionEnabled.NO_COLLISION,
+            )
+            desc.set_editor_property("body_instance", bi)
+        except Exception:
+            pass
         if materials.get(mesh_path):
             wanted = materials[mesh_path] if isinstance(materials[mesh_path], (list, tuple)) else [materials[mesh_path]]
             desc.set_editor_property("override_materials", [unreal.EditorAssetLibrary.load_asset(m) if m else None for m in wanted])
