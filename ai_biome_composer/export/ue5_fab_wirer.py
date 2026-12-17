@@ -167,11 +167,18 @@ def apply_fab_scene(
 
     wired_layers = wire_surfaces(unreal, plan, mi)
 
-    # Disable Nanite on alpha-masked Grass/Fern meshes to prevent masked overdraw from afar
+    # Disable Nanite on non-copied masked grass/fern cards unless the asset lives under NaniteFoliage/Baked*
     foliage_nanite_disabled: list[str] = []
     if plan["disable_foliage_nanite"]:
         for slot in ("GrassMeshes", "FernMeshes"):
             for mesh_path in plan["slots"].get(slot, []):
+                if str(mesh_path).startswith((
+                    "/Game/AIBiome/NaniteFoliage/",
+                    "/Game/AIBiome/BakedPlants/",
+                    "/Game/AIBiome/BakedTrees/",
+                    "/Game/Fab/",
+                )):
+                    continue
                 mesh = eal.load_asset(mesh_path)
                 if mesh is None:
                     continue

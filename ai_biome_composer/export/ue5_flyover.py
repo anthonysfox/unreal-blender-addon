@@ -183,12 +183,12 @@ def flyover(height: Height, style: str, seconds: float, *, reach: float, tile: f
             else:
                 want.append(-1.0e9)  # as low as the ground allows
     if style == "Low river skim":
-        check_radius = 1400.0
+        check_radius = 1800.0
         need = []
         for x, y in flat:
             gz = ground_below(height, x, y, check_radius, floor)
             over_water = water_z is not None and gz <= water_z + 280.0
-            skim_clear = 880.0 if over_water else max(1150.0, clear * 0.65)
+            skim_clear = 880.0 if over_water else max(1300.0, clear * 0.70)
             need.append(gz + skim_clear)
     else:
         check_radius = 2600.0 if style == "Follow the valley" else 2200.0
@@ -254,7 +254,8 @@ def sequence_path(slug: str) -> str:
 
 
 def build_sequence(unreal: Any, slug: str, keys: list[Key], *, sky_actor: Any = None,
-                   hours: tuple[float, float] | None = None) -> Any:
+                   hours: tuple[float, float] | None = None, dof: bool = True,
+                   focus_distance_cm: float = 6500.0, aperture_fstop: float = 8.0) -> Any:
     """Create (or refill) the biome's flyover sequence: a camera, its moves, and optionally a passing day."""
     eal, path = unreal.EditorAssetLibrary, sequence_path(slug)
     folder, name = path.rsplit("/", 1)
@@ -278,7 +279,15 @@ def build_sequence(unreal: Any, slug: str, keys: list[Key], *, sky_actor: Any = 
     lens = camera.get_object_template().get_editor_property("camera_component")
     lens.set_editor_property("current_focal_length", FOCAL_MM)
     focus = lens.get_editor_property("focus_settings")
-    focus.set_editor_property("focus_method", unreal.CameraFocusMethod.DISABLE)
+    if dof and hasattr(getattr(unreal, "CameraFocusMethod", None), "MANUAL"):
+        focus.set_editor_property("focus_method", unreal.CameraFocusMethod.MANUAL)
+        focus.set_editor_property("manual_focus_distance", float(focus_distance_cm))
+        try:
+            lens.set_editor_property("current_aperture", float(aperture_fstop))
+        except Exception:
+            pass
+    else:
+        focus.set_editor_property("focus_method", unreal.CameraFocusMethod.DISABLE)
     lens.set_editor_property("focus_settings", focus)
     section = camera.add_track(unreal.MovieScene3DTransformTrack).add_section()
     section.set_range(0, end)

@@ -3101,7 +3101,7 @@ class TestUE5CatalogWirer(unittest.TestCase):
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", *["GrassMeshes"] * 3])   # empty slots dropped
         tree, grass, *farther = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "18")
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "19")
         self.assertTrue({"TreeMeshes", "CliffMeshes", "BoulderMeshes", "DeadwoodMeshes"}.issubset(sc.SOLID_SLOTS))
         self.assertTrue(tree["collision"])
         self.assertFalse(grass.get("collision"))
@@ -3814,6 +3814,10 @@ class _FakeSession:
     def level_biomes(self): return self.biomes
     def read_recipe(self, slug): return self.recipe
     def write_spec_file(self, slug, spec): return f"{slug}.json"
+
+    def critique_and_refine(self, slug, api_key):
+        self.calls.append(("critique", slug, bool(api_key)))
+        return {"summary": "Darkened sky slightly.", "sky": {"clouds": 4.0}, "lookdev": {}}
 
     def import_new(self, pack, **kwargs):
         self.calls.append(("import_new", pack, kwargs))

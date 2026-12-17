@@ -12,9 +12,9 @@ from typing import Any
 
 CONTENT_ROOT = "/Game/AIBiome"
 MATERIAL_NAME = "M_AIBiome_Surroundings"
-GRAPH_VERSION = "8"
+GRAPH_VERSION = "9"
 VERSION_TAG = "AIBiomeSurroundingsGraph"
-TREE_KINDS = 6
+TREE_KINDS = 8
 TREE_MIN_HEIGHT_CM = 900.0
 LABEL_END = "_Surroundings"
 PACK_MAGIC = b"AIH2"
@@ -202,17 +202,26 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any) -> None:
     # Two sizes that do not line up, each cut into shifted patches, so the repeat never shows as a grid.
     cuts = {0.31: g.cut(xyz, 0.00016), 0.043: wide_cut}
 
-    def side(axis: str, size: float) -> Any:
+    def side(axis: str, size: float, param: str = "Cliff_BaseColor", out_pin: str = "RGB") -> Any:
         steep_uv = g.mul(g.param("Cliff_Tiling"), size, 2)
         at = g.op("MaterialExpressionAppendVector", 4, {"A": g.mul(g.mask((world, ""), axis, 1), steep_uv, 3),
                                                         "B": g.mul(height, steep_uv, 3)})
-        return g.dot(g.free_tex("Cliff_BaseColor", at, cuts[size], "RGB", 5), luma, 7)
+        return g.free_tex(param, at, cuts[size], out_pin, 5)
+
+    def side_luma(axis: str, size: float) -> Any:
+        return g.dot(side(axis, size, "Cliff_BaseColor", "RGB"), luma, 7)
 
     turn = g.op("MaterialExpressionAbs", 2, {"Input": g.mask(facing, "r", 1)})
     other = g.op("MaterialExpressionAbs", 2, {"Input": g.mask(facing, "g", 1)})
     facing_t = g.sat(g.add(g.mul(g.sub(turn, other, 3), 4.0, 4), 0.5, 5), 6)
-    small, large = (g.lerp(side("r", size), side("g", size), facing_t, 7) for size in (0.31, 0.043))
+    small, large = (g.lerp(side_luma("r", size), side_luma("g", size), facing_t, 7) for size in (0.31, 0.043))
     grain = g.lerp(small, large, g.sat(g.add(g.mul(distant, 0.5, 4), g.mul(middle, 0.7, 4), 5), 6), 8)
+    cliff_n_small = g.lerp(side("r", 0.31, "Cliff_Normal", "RGB"), side("g", 0.31, "Cliff_Normal", "RGB"), facing_t, 7)
+    cliff_n_large = g.lerp(side("r", 0.043, "Cliff_Normal", "RGB"), side("g", 0.043, "Cliff_Normal", "RGB"), facing_t, 7)
+    cliff_n = g.lerp(cliff_n_small, cliff_n_large, g.sat(g.add(g.mul(distant, 0.5, 4), g.mul(middle, 0.7, 4), 5), 6), 8)
+    cliff_r_small = g.lerp(side("r", 0.31, "Cliff_ORM", "G"), side("g", 0.31, "Cliff_ORM", "G"), facing_t, 7)
+    cliff_r_large = g.lerp(side("r", 0.043, "Cliff_ORM", "G"), side("g", 0.043, "Cliff_ORM", "G"), facing_t, 7)
+    cliff_r = g.max(g.lerp(cliff_r_small, cliff_r_large, g.sat(g.mul(distant, 0.7, 4), 5), 8), g.param("DryRoughnessMin"), 9)
     slot = g.params["Cliff_BaseColor"]["slot"]
     average = (g.node("MaterialExpressionTextureSampleParameter2D", 4, parameter_name="Cliff_BaseColor",
                       texture=g.defaults[slot], mip_value_mode=unreal.TextureMipValueMode.TMVM_MIP_LEVEL, const_mip_value=11,
@@ -254,9 +263,33 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any) -> None:
     peak = g.mul(high, g.sat(g.mul(g.sub(hold, g.lerp(0.50, 0.16, hollow, 2), 7), 4.0, 8), 9), 10)
     color = g.lerp(color, vector("Peak", (0.5, 0.5, 0.5)), peak, 14)
 
-    flat = g.max(g.mul(distant, 0.7, 4), g.max(g.mul(bare_t, 0.8, 8), peak, 9), 10)
-    s = mat_mod.weathered(g, f, {"bc": color, "n": g.lerp(near["n"], g.const3((0.0, 0.0, 1.0), 4), flat, 11),
-                                 "r": g.lerp(g.lerp(sheen, 0.92, g.max(fade, bare_t, 8), 9), 0.7, peak, 11)}, 15)
+    # World-Z wet river/lake cobble & mud shoreline band so outer banks match the hero shoreline seamlessly.
+    shore_uv = g.mul(xy, g.param("Shoreline_Tiling"), 2)
+    shore_uv_far = g.mul(shore_uv, 0.16, 3)
+    shore_bc_near = g.free_tex("Shoreline_BaseColor", shore_uv, f["cut_mid"], "RGB", 4)
+    shore_bc_far = g.free_tex("Shoreline_BaseColor", shore_uv_far, wide_cut, "RGB", 4)
+    shore_bc = g.mul(g.lerp(shore_bc_near, shore_bc_far, g.mul(off, 0.7, 3), 5), mat_mod.tinted(g, "Shoreline"), 8)
+    shore_n = g.free_tex("Shoreline_Normal", shore_uv, f["cut_mid"], "RGB", 5)
+    shore_r = g.max(g.free_tex("Shoreline_ORM", shore_uv, f["cut_mid"], "G", 5), g.param("DryRoughnessMin"), 7)
+    water_z = scalar("WaterLevelZ", -100000.0)
+    above_w = g.sub(height, water_z, 5)
+    shore_band = g.max(scalar("ShorelineBandCm", 95.0), 10.0, 3)
+    shore_hi = g.sat(g.sub(1.0, g.div(g.sub(above_w, g.mul(g.sub(fine, 0.5, 2), 45.0, 3), 6), shore_band, 7), 8), 9)
+    shore_lo = g.sat(g.div(g.add(above_w, 160.0, 6), 45.0, 7), 8)
+    shore_t = g.mul(g.mul(shore_hi, shore_lo, 9), g.sat(g.mul(g.sub(up, 0.45, 3), 3.5, 4), 6), 10)
+    wet_edge = g.sat(g.sub(1.0, g.div(above_w, 38.0, 6), 7), 8)
+    wet_edge = g.mul(wet_edge, shore_lo, 9)
+    shore_bc = g.mul(shore_bc, g.lerp(1.0, 0.52, g.mul(wet_edge, g.param("ShorelineWetness"), 8), 9), 10)
+    shore_r = g.lerp(shore_r, 0.18, g.mul(wet_edge, g.param("ShorelineWetness"), 8), 10)
+    color = g.lerp(color, shore_bc, shore_t, 14)
+
+    surf_n = g.lerp(near["n"], cliff_n, g.mul(bare_t, g.sub(1.0, g.mul(distant, 0.65, 3), 4), 9), 11)
+    surf_n = g.lerp(surf_n, shore_n, shore_t, 12)
+    surf_n = g.lerp(surf_n, g.const3((0.0, 0.0, 1.0), 4), g.max(g.mul(distant, 0.7, 4), peak, 9), 13)
+    surf_r = g.lerp(g.lerp(sheen, cliff_r, bare_t, 8), 0.92, g.mul(fade, g.sub(1.0, bare_t, 4), 7), 9)
+    surf_r = g.lerp(surf_r, shore_r, shore_t, 10)
+    surf_r = g.lerp(surf_r, 0.7, peak, 11)
+    s = mat_mod.weathered(g, f, {"bc": color, "n": surf_n, "r": surf_r}, 15)
     g.output(s["bc"], "MP_BASE_COLOR")
     g.output(s["n"], "MP_NORMAL")
     g.output(s["r"], "MP_ROUGHNESS")
@@ -338,18 +371,31 @@ def set_far_colors(unreal: Any, mi: Any, spec: dict[str, Any], pack: dict[str, A
     unreal.EditorAssetLibrary.save_loaded_asset(mi, False)
 
 
-def match_ground(unreal: Any, mat_mod: Any, mi: Any, landscape_mi: Any) -> None:
-    """Copy the tile's ground texture and tint, so the two meet without a visible line."""
+def match_ground(unreal: Any, mat_mod: Any, mi: Any, landscape_mi: Any, *,
+                 water_z_cm: float | None = None) -> None:
+    """Copy the tile's ground, cliff and shoreline textures/tints so the two meet without a visible line."""
     mel = unreal.MaterialEditingLibrary
     if landscape_mi is not None:
         mat_mod.copy_ground(unreal, landscape_mi, mi)
-        tex = mel.get_material_instance_texture_parameter_value(landscape_mi, "Cliff_BaseColor")
-        if tex is not None:
-            mel.set_material_instance_texture_parameter_value(mi, "Cliff_BaseColor", tex)
-        mel.set_material_instance_scalar_parameter_value(
-            mi, "Cliff_Tiling", mel.get_material_instance_scalar_parameter_value(landscape_mi, "Cliff_Tiling"))
-        mel.set_material_instance_vector_parameter_value(
-            mi, "Cliff_Tint", mel.get_material_instance_vector_parameter_value(landscape_mi, "Cliff_Tint"))
+        for tex_param in ("Cliff_BaseColor", "Cliff_Normal", "Cliff_ORM",
+                          "Shoreline_BaseColor", "Shoreline_Normal", "Shoreline_ORM"):
+            tex = mel.get_material_instance_texture_parameter_value(landscape_mi, tex_param)
+            if tex is not None:
+                mel.set_material_instance_texture_parameter_value(mi, tex_param, tex)
+        for sc_param in ("Cliff_Tiling", "Shoreline_Tiling", "ShorelineWetness"):
+            try:
+                mel.set_material_instance_scalar_parameter_value(
+                    mi, sc_param, mel.get_material_instance_scalar_parameter_value(landscape_mi, sc_param))
+            except Exception:
+                pass
+        for vec_param in ("Cliff_Tint", "Shoreline_Tint"):
+            try:
+                mel.set_material_instance_vector_parameter_value(
+                    mi, vec_param, mel.get_material_instance_vector_parameter_value(landscape_mi, vec_param))
+            except Exception:
+                pass
+    if water_z_cm is not None:
+        mel.set_material_instance_scalar_parameter_value(mi, "WaterLevelZ", float(water_z_cm))
     mel.update_material_instance(mi)
     unreal.EditorAssetLibrary.save_loaded_asset(mi, False)
 
@@ -407,11 +453,17 @@ def pick_trees(candidates: list[tuple[str, float, float, int]], *,
         if len(nanite_tall) >= 3:
             tall = nanite_tall
 
+    def _is_conifer_path(path: str) -> bool:
+        return any(k in path.lower() for k in ("spruce", "pine", "fir", "conifer", "cedar"))
+
     def score(item: tuple[str, float, float, int]) -> tuple[Any, ...]:
         path, h, w, verts = item
         low = path.lower()
         is_nanite = bool((nanite_flags or {}).get(path, True))
-        is_rich = verts >= 8000 or any(k in low for k in ("europeanbeech", "blackalder", "norwaymaple", "megaplants"))
+        is_rich = verts >= 8000 or any(k in low for k in (
+            "europeanbeech", "blackalder", "norwaymaple", "norway_maple",
+            "norway_spruce", "european_aspen", "megaplants",
+        ))
         sweet_budget = 0 if verts <= 600000 else 1  # Nanite streams clusters, but moderate counts keep VRAM lean
         crown_ratio = w / max(h, 1.0)
         return (0 if is_nanite else 1, 0 if is_rich else 1, sweet_budget, -round(crown_ratio * 100.0 + h / 120.0, 2), verts, path)
@@ -421,8 +473,14 @@ def pick_trees(candidates: list[tuple[str, float, float, int]], *,
         buckets.setdefault(_tree_species(item[0]), []).append(item)
 
     picks: list[str] = []
-    # Prefer rich Megascans species buckets before generic singletons
+    # Guarantee conifer contrast alongside deciduous species when Nanite conifers are present and limit allows
     order = sorted(buckets.keys(), key=lambda sp: score(buckets[sp][0]))
+    if max_kinds >= 4:
+        conifer_buckets = [sp for sp in order if _is_conifer_path(buckets[sp][0][0])]
+        for sp in conifer_buckets:
+            while buckets[sp] and sum(1 for p in picks if _is_conifer_path(p)) < min(2, max_kinds // 3):
+                picks.append(buckets[sp].pop(0)[0])
+                break
     while len(picks) < max_kinds:
         progressed = False
         for sp in order:
@@ -432,6 +490,19 @@ def pick_trees(candidates: list[tuple[str, float, float, int]], *,
         if not progressed:
             break
     return picks
+
+
+def grove_species_index(x: float, y: float, count: int, *, seed: int = 0) -> int:
+    """Cluster nearby trees gently into natural species groves while retaining organic edge mixing."""
+    if count <= 1:
+        return 0
+    wave = (
+        math.sin(x * 0.00028 + seed * 0.37) * 0.42
+        + math.cos(y * 0.00031 - seed * 0.53) * 0.38
+        + math.sin((x + y) * 0.00019 + seed * 0.19) * 0.20
+    )
+    band = max(0.0, min(0.9999, 0.5 + 0.48 * wave))
+    return min(count - 1, int(band * count))
 
 
 def _foliage_folder(slug: str) -> str:
@@ -448,8 +519,8 @@ def clear_trees(unreal: Any, slug: str) -> None:
 
 
 def plant_trees(unreal: Any, slug: str, spots: list[tuple[float, ...]], tree_paths: list[str],
-                looks: dict[str, list[str]] | None = None) -> int:
-    """Plant the hills with the biome's own trees as solid foliage instances."""
+                looks: dict[str, list[str]] | None = None, *, water_z_cm: float | None = None) -> int:
+    """Plant the hills with the biome's own trees as solid foliage instances, staying clear of flood sandbars."""
     clear_trees(unreal, slug)
     eal = unreal.EditorAssetLibrary
     candidates = []
@@ -469,9 +540,16 @@ def plant_trees(unreal: Any, slug: str, spots: list[tuple[float, ...]], tree_pat
         return 0
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
     groups: list[list[Any]] = [[] for _ in kinds]
+    min_tree_z = (float(water_z_cm) + 150.0) if water_z_cm is not None else -1.0e9
+    kept = 0
     for x, y, z, yaw, scale, pick in spots:
-        groups[min(int(pick * len(kinds)), len(kinds) - 1)].append(unreal.Transform(
+        if z < min_tree_z:
+            continue
+        grove = grove_species_index(x, y, len(kinds), seed=int(abs(x + y) * 0.01) % 7)
+        idx = grove if (pick * 10.0) % 1.0 < 0.72 else min(int(pick * len(kinds)), len(kinds) - 1)
+        groups[idx].append(unreal.Transform(
             unreal.Vector(x, y, z), unreal.Rotator(roll=0.0, pitch=0.0, yaw=yaw), unreal.Vector(scale, scale, scale)))
+        kept += 1
     for i, (path, transforms) in enumerate(zip(kinds, groups)):
         if not transforms:
             continue
@@ -492,7 +570,7 @@ def plant_trees(unreal: Any, slug: str, spots: list[tuple[float, ...]], tree_pat
         _set_foliage_collision(unreal, kind, True)
         eal.save_loaded_asset(kind, False)
         unreal.InstancedFoliageActor.add_instances(world, kind, transforms)
-    return len(spots)
+    return kept
 
 
 def near_heights(placement: Any, pack: dict[str, Any]) -> Any:
@@ -519,7 +597,8 @@ def rock_spots(placement: Any, heights: Any, tile: float, shapes: dict[str, dict
     share = 0.5 if wooded else 1.0
     passes = (("FarBoulders", "BoulderMeshes", 0.009 * share, (0.6, 2.0), tile * 3.0, (0.72, 1.0)),
               ("FarBoulders", "BoulderMeshes", 0.0009 * share, (1.6, 4.0), 85000.0, (0.66, 1.0)),
-              ("FarCliffs", "CliffMeshes", 0.00007, (0.9, 2.0), 85000.0, (0.0, 0.80)))
+              ("FarCliffs", "CliffMeshes", 0.00035, (0.8, 1.8), tile * 3.5, (0.0, 0.84)),
+              ("FarCliffs", "CliffMeshes", 0.00028, (0.9, 2.1), 85000.0, (0.0, 0.82)))
     for k, (kind, slot, density, scale, reach, slope) in enumerate(passes):
         entries = [e for e in slots.get(slot, []) if e[0] in shapes]
         if not entries:

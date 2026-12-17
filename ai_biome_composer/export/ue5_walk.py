@@ -194,41 +194,55 @@ def ensure_walk_assets(unreal: Any) -> tuple[str, str]:
     return WALKER_BP, GAMEMODE_BP
 
 
-def ensure_ambient_audio(unreal: Any, slug: str, world: Any = None) -> bool:
-    """Attach a gentle wind/ambient SoundCue/SoundWave if present in the project; graceful no-op otherwise."""
+def ensure_ambient_audio(unreal: Any, slug: str, world: Any = None, *, water_z_cm: float | None = None) -> bool:
+    """Attach gentle wind/ambient and optional riparian water SoundCues if present; graceful no-op otherwise."""
     if world is None:
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
     if world is None:
         return False
     eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    actors_now = list(eas.get_all_level_actors())
     label = f"AI_Biome_{slug}_AmbientAudio"
-    if any(a.get_actor_label() == label for a in eas.get_all_level_actors()):
-        return True
+    had_ambient = any(a.get_actor_label() == label for a in actors_now)
     ar = unreal.AssetRegistryHelpers.get_asset_registry()
-    candidates = []
+    ambient_cands: list[str] = []
+    water_cands: list[str] = []
     for cls_name in ("SoundCue", "SoundWave"):
         flt = unreal.ARFilter(class_names=[cls_name], package_paths=["/Game", "/Engine/EngineSounds"], recursive_paths=True)
         for d in ar.get_assets(flt):
             low = str(d.package_name).lower()
-            if any(k in low for k in ("wind", "ambient", "forest", "nature")) and "explosion" not in low:
-                candidates.append(str(d.package_name))
-    if not candidates:
-        return False
-    sound = unreal.EditorAssetLibrary.load_asset(candidates[0])
-    if sound is None:
-        return False
-    actor = eas.spawn_actor_from_class(unreal.AmbientSound, unreal.Vector(0.0, 0.0, 0.0))
-    if actor is None:
-        return False
-    actor.set_actor_label(label)
-    actor.set_editor_property("tags", [unreal.Name(f"AIBiome:{slug}")])
-    actor.set_folder_path(f"AI_Biome/{slug}")
-    comp = actor.get_component_by_class(unreal.AudioComponent)
-    if comp is not None:
-        comp.set_sound(sound)
-        comp.set_volume_multiplier(0.35)
-        comp.b_auto_activate = True
-    return True
+            if "explosion" in low:
+                continue
+            if any(k in low for k in ("water", "river", "stream", "creek")):
+                water_cands.append(str(d.package_name))
+            elif any(k in low for k in ("wind", "ambient", "forest", "nature")):
+                ambient_cands.append(str(d.package_name))
+
+    def _spawn_sound(snd_label: str, candidates: list[str], loc: Any, vol: float) -> bool:
+        if any(a.get_actor_label() == snd_label for a in actors_now):
+            return True
+        if not candidates:
+            return False
+        sound = unreal.EditorAssetLibrary.load_asset(candidates[0])
+        if sound is None:
+            return False
+        actor = eas.spawn_actor_from_class(unreal.AmbientSound, loc)
+        if actor is None:
+            return False
+        actor.set_actor_label(snd_label)
+        actor.set_editor_property("tags", [unreal.Name(f"AIBiome:{slug}")])
+        actor.set_folder_path(f"AI_Biome/{slug}")
+        comp = actor.get_component_by_class(unreal.AudioComponent)
+        if comp is not None:
+            comp.set_sound(sound)
+            comp.set_volume_multiplier(vol)
+            comp.b_auto_activate = True
+        return True
+
+    ok_amb = had_ambient or _spawn_sound(label, ambient_cands, unreal.Vector(0.0, 0.0, 0.0), 0.35)
+    if water_z_cm is not None:
+        _spawn_sound(f"AI_Biome_{slug}_WaterAudio", water_cands, unreal.Vector(0.0, 0.0, float(water_z_cm) + 120.0), 0.28)
+    return ok_amb
 
 
 def setup_walkable_biome(
@@ -265,7 +279,7 @@ def setup_walkable_biome(
     gm_cls = unreal.EditorAssetLibrary.load_blueprint_class(gm_path)
     if world is not None and gm_cls is not None:
         world.get_world_settings().set_editor_property("default_game_mode", gm_cls)
-    ambient = ensure_ambient_audio(unreal, slug, world)
+    ambient = ensure_ambient_audio(unreal, slug, world, water_z_cm=water_z_cm)
 
     return {
         "spawn": loc_cm,

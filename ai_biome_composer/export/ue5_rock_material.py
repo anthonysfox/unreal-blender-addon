@@ -14,7 +14,7 @@ from typing import Any
 
 CONTENT_ROOT = "/Game/AIBiome"
 MATERIAL_NAME = "M_AIBiome_GroundedRock"
-GRAPH_VERSION = "4"
+GRAPH_VERSION = "5"
 VERSION_TAG = "AIBiomeRockGraph"
 # Texture parameters of the Megascans/Fab materials -> ours.
 ROCK_TEXTURES = {"BaseColorTexture": "Rock_BaseColor", "NormalTexture": "Rock_Normal",
@@ -69,7 +69,8 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any, height_tex: Any) -> None:
     span, texel = scalar("HeightSpan", 1.0), scalar("HeightTexel", 0.001)
 
     def height(at: Any) -> Any:
-        sample = g.node("MaterialExpressionTextureSampleParameter2D", 5, parameter_name="GroundHeight", texture=height_tex,
+        default_height = defaults.get("Ground_Height") or height_tex
+        sample = g.node("MaterialExpressionTextureSampleParameter2D", 5, parameter_name="GroundHeight", texture=default_height,
                         sampler_type=unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_GRAYSCALE,
                         sampler_source=unreal.SamplerSourceMode.SSM_CLAMP_WORLD_GROUP_SETTINGS)
         g.link(at, sample, "UVs", 4)
@@ -112,9 +113,19 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any, height_tex: Any) -> None:
 
     color, normal, orm = rock("Rock_BaseColor", "Ground_BaseColor"), rock("Rock_Normal", "Ground_Normal"), \
         rock("Rock_ORM", "Ground_ORM")
-    s = mat_mod.weathered(g, f, {"bc": g.lerp(g.mul((color, "RGB"), match, 13), ground, cover, 14),
+    rock_bc = g.lerp(g.mul((color, "RGB"), match, 13), ground, cover, 14)
+    rock_r = g.lerp((orm, "G"), g.max(layer["r"], 0.7, 8), cover, 14)
+    # Wet waterline darkening & glossiness on boulders sitting in/near water.
+    water_z = scalar("WaterLevelZ", -100000.0)
+    wet_band = g.max(scalar("WetBandCm", 55.0), 1.0, 2)
+    world_z = g.mask((world, ""), "b", 1)
+    wet_shore = g.sat(g.sub(1.0, g.div(g.sub(world_z, water_z, 8), wet_band, 9), 10), 11)
+    wet_shore = g.mul(wet_shore, g.sat(g.div(g.add(g.sub(world_z, water_z, 8), 160.0, 9), 40.0, 10), 11), 12)
+    wet_bc = g.mul(rock_bc, g.lerp(1.0, 0.48, wet_shore, 13), 14)
+    wet_r = g.lerp(rock_r, 0.14, g.mul(wet_shore, 0.85, 13), 14)
+    s = mat_mod.weathered(g, f, {"bc": wet_bc,
                                  "n": g.lerp((normal, "RGB"), ground_normal, g.mul(cover, 0.92, 13), 14),
-                                 "r": g.lerp((orm, "G"), g.max(layer["r"], 0.7, 8), cover, 14)}, 15, puddles=False)
+                                 "r": wet_r}, 15, puddles=False)
     g.output(s["bc"], "MP_BASE_COLOR")
     g.output(s["n"], "MP_NORMAL")
     g.output(s["r"], "MP_ROUGHNESS")
@@ -158,7 +169,7 @@ def rock_textures(unreal: Any, mesh: Any) -> dict[str, Any] | None:
 
 def ground_rocks(unreal: Any, mat_mod: Any, slug: str, heights: Any, tall_cm: dict[str, float], landscape_mi: Any,
                  work_dir: Path, *, dust: float, match: float,
-                 suffix: str = "") -> dict[str, str]:
+                 suffix: str = "", water_z_cm: float | None = None) -> dict[str, str]:
     """A blended material per rock mesh: {mesh path: material path}. Rocks it cannot rebuild keep their own."""
     eal, mel = unreal.EditorAssetLibrary, unreal.MaterialEditingLibrary
     textures = {path: rock_textures(unreal, eal.load_asset(path)) for path in tall_cm}
@@ -193,6 +204,7 @@ def ground_rocks(unreal: Any, mat_mod: Any, slug: str, heights: Any, tall_cm: di
             heights.sx * heights.nx, heights.sy * heights.ny, 0.0, 0.0))
         for param, value in {"HeightLow": low, "HeightSpan": span, "HeightTexel": 1.0 / heights.nx,
                              "HeightStep": heights.sx, "Dust": dust, "GroundMatch": match,
+                             "WaterLevelZ": float(water_z_cm) if water_z_cm is not None else -100000.0,
                              "BlendHeight": blend_height_cm(tall_cm[path])}.items():
             mel.set_material_instance_scalar_parameter_value(mi, param, value)
         mel.update_material_instance(mi)

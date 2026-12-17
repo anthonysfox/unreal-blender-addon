@@ -16,6 +16,7 @@ FOLDERS = ("/Game/UltraDynamicSky/Blueprints", "/UltraDynamicSky/Blueprints")
 SKY_CLASS, WEATHER_CLASS = "Ultra_Dynamic_Sky", "Ultra_Dynamic_Weather"
 LISTING_TITLE = "Ultra Dynamic Sky"
 OFF_TAG = "AIBiome.SkyOff"  # on the level's own lights while Ultra Dynamic Sky replaces them
+LOOK_GRADE_TAG = "AIBiomeLookGrade"
 SKY_PROPS = {"brightness": "OverallIntensity", "saturation": "Saturation", "stars": "StarsIntensity", "moon": "MoonPhase"}
 WEATHER_PROPS = {"clouds": "CloudCoverage", "fog": "Fog", "dust": "Dust", "rain": "Rain", "snow": "Snow",
                  "lightning": "ThunderAndLightning", "wind": "WindIntensity"}
@@ -185,12 +186,78 @@ def _set(actor: Any, values: dict[str, Any]) -> list[str]:
     return missing
 
 
-def apply(unreal: Any, sky: dict[str, float]) -> dict[str, Any]:
+def look_grade_settings(sky: dict[str, float] | None = None) -> dict[str, float]:
+    """Mood-aware filmic highlight recovery and bloom settings so bright skies/sandbars keep detail."""
+    cleaned = rules.clean_sky(sky or {})
+    hour = float(cleaned["hour"])
+    clouds = float(cleaned["clouds"])
+    if clouds >= 7.0 or hour < 5.0 or hour >= 20.0:
+        bias = 0.05
+    elif hour < 8.5 or hour >= 16.5:
+        bias = -0.35
+    else:
+        bias = -0.18
+    return {
+        "auto_exposure_bias": bias,
+        "local_exposure_highlight_contrast_scale": 0.62,
+        "local_exposure_shadow_contrast_scale": 0.88,
+        "bloom_intensity": 0.28,
+        "bloom_threshold": 1.6,
+        "film_slope": 0.88,
+        "film_toe": 0.52,
+        "film_shoulder": 0.34,
+        "vignette_intensity": 0.22,
+    }
+
+
+def ensure_look_grade_volume(unreal: Any, slug: str, sky: dict[str, float] | None = None) -> Any:
+    """Create or update an unbound highlight-recovery PostProcessVolume that works alongside UDS."""
+    grade = look_grade_settings(sky)
+    label = f"AI_Biome_{slug}_LookGrade"
+    actors = _actors(unreal)
+    sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    vol = next((a for a in actors if isinstance(a, unreal.PostProcessVolume) and (
+        a.get_actor_label() == label or any(str(t) == LOOK_GRADE_TAG for t in a.tags))), None)
+    if vol is None:
+        vol = sub.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector(0.0, 0.0, 0.0))
+        vol.set_actor_label(label)
+        vol.set_folder_path("Lighting")
+    vol.set_editor_property("tags", [unreal.Name(LOOK_GRADE_TAG)])
+    vol.set_editor_property("unbound", True)
+    vol.set_editor_property("priority", 5.0)
+    vol.set_editor_property("enabled", True)
+    settings = vol.get_editor_property("settings")
+    overrides = {
+        "auto_exposure_bias": "override_auto_exposure_bias",
+        "local_exposure_highlight_contrast_scale": "override_local_exposure_highlight_contrast_scale",
+        "local_exposure_shadow_contrast_scale": "override_local_exposure_shadow_contrast_scale",
+        "bloom_intensity": "override_bloom_intensity",
+        "bloom_threshold": "override_bloom_threshold",
+        "film_slope": "override_film_slope",
+        "film_toe": "override_film_toe",
+        "film_shoulder": "override_film_shoulder",
+        "vignette_intensity": "override_vignette_intensity",
+    }
+    for prop, val in grade.items():
+        try:
+            ovr = overrides.get(prop)
+            if ovr:
+                settings.set_editor_property(ovr, True)
+            settings.set_editor_property(prop, float(val))
+        except Exception:
+            pass
+    vol.set_editor_property("settings", settings)
+    return vol
+
+
+def apply(unreal: Any, sky: dict[str, float], *, slug: str | None = None) -> dict[str, Any]:
     """Show this sky. Adds Ultra Dynamic Sky to the level when needed."""
     with unreal.ScopedEditorTransaction("AI Biome Sky"):
         main, weather = install_actors(unreal)
         missing = _set(weather, weather_settings(sky)) if weather else []
         missing += _set(main, sky_settings(sky))
+        if slug:
+            ensure_look_grade_volume(unreal, slug, sky)
     refresh(unreal)
     return {"sky": rules.clean_sky(sky), "missing": missing}
 

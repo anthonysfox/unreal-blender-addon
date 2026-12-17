@@ -15,11 +15,12 @@ CONTENT_ROOT = "/Game/AIBiome"
 MATERIAL_NAME = "M_AIBiome_LakeWater"
 TEXTURE_NAME = "T_AIBiome_WaterWaves_N"
 TEXTURE_FILE = "water_waves_normal.png"
-GRAPH_VERSION = "3"
+GRAPH_VERSION = "4"
 VERSION_TAG = "AIBiomeWaterGraph"
 DEFAULT_FLOW_SPEED_CM_S = 22.0
 DEFAULT_FOAM_STRENGTH = 0.28
 DEFAULT_FOAM_DEPTH_CM = 24.0
+DEFAULT_ROCK_FOAM_RADIUS_CM = 85.0
 
 # Light lost per cm of clear lake water (red goes first). "Opacity" scales it: higher is murkier.
 ABSORPTION_PER_CM = (0.0052, 0.0016, 0.0012)
@@ -104,6 +105,7 @@ def build_material(unreal: Any, source_dir: Path, *, force: bool = False) -> Any
     flow_speed = node("ScalarParameter", -2100, 240, parameter_name="FlowSpeed", default_value=DEFAULT_FLOW_SPEED_CM_S)
     foam_strength = node("ScalarParameter", -900, -200, parameter_name="FoamStrength", default_value=DEFAULT_FOAM_STRENGTH)
     foam_depth = node("ScalarParameter", -1250, -160, parameter_name="FoamDepthCm", default_value=DEFAULT_FOAM_DEPTH_CM)
+    foam_radius = node("ScalarParameter", -1250, -80, parameter_name="FoamRadiusCm", default_value=DEFAULT_ROCK_FOAM_RADIUS_CM)
 
     # Volume: what the water does to light on the way to the bottom and back.
     volume = node("SingleLayerWaterMaterialOutput", 0, -600)
@@ -152,13 +154,26 @@ def build_material(unreal: Any, source_dir: Path, *, force: bool = False) -> Any
     link(depth_norm, depth_sat, "")
     shallow_lin = op("Subtract", -740, -280, const(1.0, -860, -340), depth_sat)
     shallow = op("Multiply", -640, -280, shallow_lin, shallow_lin)
+    combined_foam_shape = shallow
+    if hasattr(unreal, "MaterialExpressionDistanceToNearestSurface"):
+        try:
+            df_dist = node("DistanceToNearestSurface", -1350, -40)
+            df_norm = op("Divide", -1050, -40, op("Max", -1150, -40, df_dist, const(0.0, -1250, 0)),
+                         op("Max", -1150, 20, foam_radius, const(1.0, -1300, 40)))
+            df_sat = node("Saturate", -920, -40)
+            link(df_norm, df_sat, "")
+            df_lin = op("Subtract", -800, -40, const(1.0, -920, -80), df_sat)
+            df_collar = op("Multiply", -700, -40, df_lin, df_lin)
+            combined_foam_shape = op("Max", -580, -180, shallow, df_collar)
+        except Exception:
+            combined_foam_shape = shallow
     foam_chan = node("ComponentMask", -1100, 120, r=True, g=False, b=False, a=False)
     link(foam_sample, foam_chan, "", "RGB")
     foam_breakup = op("Add", -860, 120, const(0.35, -1000, 80),
                       op("Multiply", -1000, 160, foam_chan, const(0.95, -1140, 180)))
     foam_sat_str = node("Saturate", -820, -200)
     link(foam_strength, foam_sat_str, "")
-    foam_raw = op("Multiply", -540, -260, shallow, op("Multiply", -700, -200, foam_sat_str, foam_breakup))
+    foam_raw = op("Multiply", -540, -260, combined_foam_shape, op("Multiply", -700, -200, foam_sat_str, foam_breakup))
     foam_mask = node("Saturate", -450, -260)
     link(foam_raw, foam_mask, "")
 

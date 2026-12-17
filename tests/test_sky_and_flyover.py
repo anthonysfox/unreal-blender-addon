@@ -3,6 +3,8 @@
 import importlib.util
 import json
 import math
+import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -365,15 +367,118 @@ class TestFlightWeatherAndSurroundings(unittest.TestCase):
         for p in picked:
             self.assertTrue(flags[p], f"Non-Nanite tree leaked into limit=6 pick: {p}")
 
-    def test_water_graph_v3_and_ui_quality_combo(self):
+    def test_water_graph_v4_and_ui_v9_controls(self):
         water = load("ue5_water")
-        self.assertEqual(water.GRAPH_VERSION, "3")
+        self.assertEqual(water.GRAPH_VERSION, "4")
         self.assertGreater(water.DEFAULT_FLOW_SPEED_CM_S, 0.0)
         self.assertGreater(water.DEFAULT_FOAM_STRENGTH, 0.0)
         self.assertGreater(water.DEFAULT_FOAM_DEPTH_CM, 0.0)
+        self.assertGreater(water.DEFAULT_ROCK_FOAM_RADIUS_CM, 0.0)
         ui = load("ue5_studio_ui")
-        layout = ui.build_layout()
-        self.assertIn("cmb_quality", str(layout))
+        self.assertEqual(ui.STUDIO_UI_VERSION, "9")
+        layout = str(ui.build_layout())
+        self.assertIn("cmb_quality", layout)
+        self.assertIn("cmb_world_size", layout)
+        self.assertIn("btn_critique", layout)
+
+    def test_phase1_look_grade_surroundings_v9_and_rock_v5(self):
+        sky = load("ue5_sky")
+        surr = load("ue5_surroundings")
+        rock_mat = load("ue5_rock_material")
+        scatter = load("ue5_pcg_scatter")
+        dawn = sky.look_grade_settings({"hour": 6.5, "clouds": 2.0})
+        storm = sky.look_grade_settings({"hour": 13.0, "clouds": 8.0})
+        self.assertLess(dawn["auto_exposure_bias"], storm["auto_exposure_bias"])
+        self.assertLess(dawn["local_exposure_highlight_contrast_scale"], 1.0)
+        self.assertEqual(surr.GRAPH_VERSION, "9")
+        self.assertEqual(surr.TREE_KINDS, 8)
+        self.assertEqual(rock_mat.GRAPH_VERSION, "5")
+        self.assertIn("ReedMeshes", scatter.SLOT_RULES)
+        self.assertIn("ReedMeshes", scatter.VALLEY_DETAIL_SLOTS)
+        self.assertGreaterEqual(scatter.TREE_WATER_MARGIN_CM, 150.0)
+
+    def test_conifer_pick_trees_and_grove_clustering(self):
+        surr = load("ue5_surroundings")
+        cands = [
+            ("/Game/AIBiome/BakedTrees/SM_European_Aspen_01_A", 1455.0, 720.0, 180000),
+            ("/Game/AIBiome/BakedTrees/SM_European_Aspen_01_B", 1084.0, 620.0, 150000),
+            ("/Game/AIBiome/BakedTrees/SM_Norway_Maple_Forest_01_B", 1523.0, 920.0, 210000),
+            ("/Game/AIBiome/BakedTrees/SM_Norway_Spruce_01_A", 1600.0, 650.0, 190000),
+            ("/Game/AIBiome/BakedTrees/SM_Norway_Spruce_01_B", 1400.0, 600.0, 175000),
+            ("/Game/BlackAlder/SM_BlackAlder_Field_01_PP", 1605.0, 1188.0, 22000),
+            ("/Game/EuropeanBeech/SM_EuropeanBeech_Forest_05_PP", 2530.0, 1190.0, 95000),
+            ("/Game/EuropeanBeech/SM_EuropeanBeech_Forest_07_PP", 1431.0, 800.0, 110000),
+        ]
+        flags = {p: True for p, *_ in cands}
+        picked = surr.pick_trees(cands, nanite_flags=flags, limit=6)
+        self.assertTrue(any("Spruce" in p for p in picked))
+        self.assertEqual(len({surr.grove_species_index(float(k * 9000), 1000.0, 6) for k in range(6)}) >= 2, True)
+
+    def test_phase2_fx_and_nanite_foliage_planners(self):
+        fx = load("ue5_fx")
+        nf = load("ue5_nanite_foliage")
+        autumn = fx.fx_profile("temperate", "autumn", has_water=True)
+        desert = fx.fx_profile("desert", "dry", has_water=False)
+        self.assertTrue(autumn["river_mist"])
+        self.assertEqual(autumn["particle_kind"], "leaves")
+        self.assertFalse(desert["river_mist"])
+        self.assertEqual(desert["particle_kind"], "dust")
+
+        plan = nf.plan_nanite_copies(
+            ["/Game/Fab/Plants/Grass_01.Grass_01", "/Game/Baked/Tree_01", "/Game/Fab/Plants/Fern_01"],
+            {"/Game/Fab/Plants/Grass_01": False, "/Game/Baked/Tree_01": True, "/Game/Fab/Plants/Fern_01": False},
+        )
+        self.assertEqual(len(plan), 2)
+        self.assertTrue(plan[0][1].startswith(nf.NANITE_FOLIAGE_FOLDER))
+        existing = {dst for _, dst in plan}
+        self.assertEqual(nf.resolve_nanite_override("/Game/Fab/Plants/Grass_01", existing), plan[0][1])
+
+    def test_phase3_critique_phase4_wp_and_multibiome_presets(self):
+        crit = load("ue5_critique")
+        wp = load("ue5_world_partition")
+        assets = load("ue5_biome_assets")
+        fx = load("ue5_fx")
+        # Register package stub without importing bpy via __init__.py so relative imports work cleanly
+        pkg_name = "aib_test_pkg"
+        if pkg_name not in sys.modules:
+            pkg_stub = types.ModuleType(pkg_name)
+            pkg_stub.__path__ = [str(PKG)]
+            sys.modules[pkg_name] = pkg_stub
+            for sub in ("core", "export"):
+                sub_mod = types.ModuleType(f"{pkg_name}.{sub}")
+                sub_mod.__path__ = [str(PKG / sub)]
+                sys.modules[f"{pkg_name}.{sub}"] = sub_mod
+        schema = importlib.import_module(f"{pkg_name}.core.schema")
+        native = importlib.import_module(f"{pkg_name}.export.ue5_native_pack")
+
+        parsed = crit.parse_critique_adjustments(
+            '```json\n{"summary": "Lowered highlight blowouts", "sky": {"hour": 30.0, "clouds": 4.5}, '
+            '"lookdev": {"water_roughness": 0.99, "density_scale": 1.1}, "auto_exposure_bias": -2.5}\n```'
+        )
+        self.assertEqual(parsed["sky"]["hour"], 23.95)
+        self.assertEqual(parsed["sky"]["clouds"], 4.5)
+        self.assertEqual(parsed["lookdev"]["water_roughness"], 0.35)
+        self.assertEqual(parsed["auto_exposure_bias"], -1.2)
+
+        single = wp.plan_world_partition("Single Tile")
+        open_w = wp.plan_world_partition("Open World (2 km)")
+        self.assertFalse(single["world_partition"])
+        self.assertTrue(open_w["world_partition"])
+        self.assertGreater(open_w["extent_cm"], single["extent_cm"])
+        self.assertTrue(open_w["generate_at_runtime"])
+
+        # Biome-agnostic stress test: non-forest basalt coast & desert ruins
+        coast_spec = json.loads(json.dumps(schema.BUILTIN_PRESETS["VOLCANIC_CALDERA"]))
+        coast_spec["terrain"]["landform_type"] = "COAST_ISLAND"
+        desert_spec = schema.BUILTIN_PRESETS["DESERT_RUINS"]
+        for name, spec_dict, exp_clim in (("coast", coast_spec, "volcanic"), ("desert", desert_spec, "desert")):
+            self.assertEqual(assets.biome_climate(spec_dict), exp_clim)
+            prof = fx.fx_profile(exp_clim, assets.season_of(spec_dict), has_water=(name == "coast"))
+            self.assertNotEqual(prof["particle_kind"], "leaves")
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "desert.json"
+            sp.write_text(json.dumps(desert_spec), encoding="utf-8")
+            self.assertEqual(native.main(["--spec", str(sp), "--out", td, "--res", "505", "--tier", "FAST"]), 0)
 
 
 if __name__ == "__main__":

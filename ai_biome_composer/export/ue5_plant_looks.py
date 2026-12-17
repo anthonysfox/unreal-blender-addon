@@ -34,12 +34,15 @@ def edits(material: str, base: str, season: str | None, variant: int) -> dict[st
         return {"scalars": {"Saturation": saturation, "Subsurface Saturation": saturation * 0.6}, "vectors": {"Tint": tint}}
     if season != "autumn":
         return None
+    m_low = material.lower()
+    if any(k in m_low for k in ("spruce", "pine", "fir", "conifer", "cedar", "picea", "abies")):
+        return None  # conifers keep rich dark evergreen needles for autumn contrast
     tint = AUTUMN_TINTS[variant % len(AUTUMN_TINTS)]
     if base == "MA_Foliage" and material.endswith("_TwoSided"):
         return {"switches": {"Tint BaseColor": True, "Split Albedo Controls": True}, "vectors": {"Albedo Tint Leaves": tint}}
     if base == "MA_Impostor_SimpleOffset_MS":
         return {"vectors": {"Albedo Tint": tint}}
-    if base == "MA_Foliage_Trees" and "foliage" in material.lower() and "dead" not in material.lower():
+    if base == "MA_Foliage_Trees" and ("foliage" in m_low or "twosided" in m_low) and "dead" not in m_low:
         return {"switches": {"Tint BaseColor": True}, "vectors": {"BaseColor Tint": tuple(0.34 * c for c in tint)}}
     return None
 

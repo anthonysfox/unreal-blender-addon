@@ -28,7 +28,7 @@ LAYER_WORDS = {
     "Ground": ("ground", "sand", "moss", "soil", "grass", "snow", "ash", "dirt", "floor"),
 }
 # Small things on top of trees, rocks and grass. Left out without a word where a project has none.
-EXTRA_SLOTS = ("ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes", "LitterMeshes", "PebbleMeshes", "LeafMeshes", "PlantMeshes")
+EXTRA_SLOTS = ("ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes", "LitterMeshes", "PebbleMeshes", "LeafMeshes", "ReedMeshes", "PlantMeshes")
 ANYWHERE_SLOTS = ("DeadwoodMeshes", "ScrubMeshes")
 SCENES: dict[str, dict[str, float]] = {  # how much of each a kind of land has; 0 leaves it out
     "temperate": {"ScrubMeshes": 0.0, "PebbleMeshes": 0.5, "LeafMeshes": 0.4},
@@ -42,7 +42,7 @@ SCANNED_SLOTS = ("GrassMeshes", "FernMeshes", "PlantMeshes")  # Megascans are us
 FEW_SCANS = 3
 DRY_SCANS = ("vdilbaiia", "vczndjqja")  # straw-coloured grasses that are only called "Wild Grass"
 DEAD_BUSH_SCALE = (0.8, 1.9)
-MOST_KINDS = {"GrassMeshes": 22, "FernMeshes": 16, "PlantMeshes": 22, "ShrubMeshes": 12, "PebbleMeshes": 6, "TreeMeshes": 14}
+MOST_KINDS = {"GrassMeshes": 22, "FernMeshes": 16, "PlantMeshes": 22, "ShrubMeshes": 12, "PebbleMeshes": 6, "ReedMeshes": 8, "TreeMeshes": 14}
 LAYER_ORDER = ("Ground", "Cliff", "Path", "Shoreline")
 
 

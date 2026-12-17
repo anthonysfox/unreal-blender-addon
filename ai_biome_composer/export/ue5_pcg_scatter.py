@@ -32,20 +32,21 @@ import math
 import random
 from typing import Any
 
-SCATTER_BUILD_VERSION = "18"
+SCATTER_BUILD_VERSION = "19"
 SOLID_SLOTS = {"TreeMeshes", "CliffMeshes", "BoulderMeshes", "DeadwoodMeshes"}
 VALLEY_DETAIL_SLOTS = (
     "ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes", "LitterMeshes", "DebrisMeshes",
-    "PebbleMeshes", "LeafMeshes", "FernMeshes", "PlantMeshes", "GrassMeshes",
+    "PebbleMeshes", "LeafMeshes", "ReedMeshes", "FernMeshes", "PlantMeshes", "GrassMeshes",
 )
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 SLOTS_TAG = "AIBiome.ScatterSlots"   # what the graph was built from; seated rocks have no sampler to read it back from
 CONTENT_ROOT = "/Game/AIBiome"
 ACTOR_TAG_PREFIX = "AIBiome:"
 SLOT_ORDER = ("TreeMeshes", "CliffMeshes", "BoulderMeshes", "LitterMeshes", "DeadwoodMeshes", "ScrubMeshes", "ShrubMeshes",
-              "DebrisMeshes", "PebbleMeshes", "LeafMeshes", "FernMeshes", "PlantMeshes", "GrassMeshes")
+              "DebrisMeshes", "PebbleMeshes", "LeafMeshes", "ReedMeshes", "FernMeshes", "PlantMeshes", "GrassMeshes")
 WEIGHT_UNIT = 60                     # per-asset weight, split evenly across its variants (60 = lcm 1..6)
 WATER_MARGIN_CM = 15.0               # points this close above the water plane count as underwater
+TREE_WATER_MARGIN_CM = 150.0         # keep tall trees back off flood sandbars so reeds/cobbles own the shoreline
 PATH_KEEP_THRESHOLD = 0.5            # density after subtracting the path mask
 THINNED_SLOTS = ("FernMeshes", "PlantMeshes", "GrassMeshes")   # these thin out at the tile edge, where the sparser land begins
 
@@ -60,14 +61,15 @@ SLOT_RULES: dict[str, dict[str, Any]] = {
                    "cull_distance": (0, 0), "cast_shadow": True, "affect_distance_field": True,
                    "wpo_disable_distance": 6000, "visible_in_ray_tracing": True,
                    "affect_dynamic_indirect_lighting": True, "collision": True,
+                   "water_margin_cm": TREE_WATER_MARGIN_CM,
                    "upright": True, "avoid_path": True, "avoid_water": True, "seed": 1101},
-    "CliffMeshes": {"density": 0.0022, "normal_z": (0.0, 0.72), "extent": 420.0, "scale": (0.5, 1.0),
+    "CliffMeshes": {"density": 0.0088, "normal_z": (0.0, 0.72), "extent": 320.0, "scale": (0.55, 1.15),
                     "sink": (-180.0, -80.0), "looseness": 1.2, "self_prune": True, "tilt_deg": 8.0,
                     "cull_distance": (0, 0), "cast_shadow": True, "affect_distance_field": True,
                     "wpo_disable_distance": 0, "visible_in_ray_tracing": True,
                     "affect_dynamic_indirect_lighting": True, "collision": True,
                     "upright": False, "avoid_path": True, "avoid_water": False, "seed": 2203},
-    "BoulderMeshes": {"density": 0.032, "normal_z": (0.68, 1.0), "extent": 85.0, "scale": (0.55, 1.85),
+    "BoulderMeshes": {"density": 0.045, "normal_z": (0.68, 1.0), "extent": 85.0, "scale": (0.55, 1.85),
                       "sink": (-45.0, -15.0), "looseness": 1.6, "self_prune": True, "tilt_deg": 14.0,
                       "cull_distance": (0, 0), "cast_shadow": True, "affect_distance_field": True,
                       "wpo_disable_distance": 0, "visible_in_ray_tracing": True,
@@ -118,6 +120,9 @@ SLOT_RULES.update({
     "PebbleMeshes": _small(0.9, (0.74, 1.0), 9.0, (0.10, 0.34), (-4.0, -1.0), (6000, 9000), 4201, self_prune=False, tilt_deg=25.0,
                            avoid_water=False, tiers=((0.6, 4500, 7500), (0.4, 10000, 15000)), gap_layers=((0.006, 320.0, 0.7, 1.6),)),
     "LeafMeshes": _small(0.45, (0.80, 1.0), 45.0, (0.40, 0.75), (0.0, 1.0), (6000, 9000), 4603, self_prune=False, tilt_deg=1.0),
+    "ReedMeshes": _small(1.4, (0.76, 1.0), 32.0, (0.75, 1.35), (-8.0, -2.0), (14000, 22000), 4817,
+                         upright=True, avoid_water=False, water_band=(-18.0, 115.0),
+                         tiers=((0.6, 6000, 10500), (0.4, 11000, 18000)), gap_layers=((0.015, 220.0, 0.7, 1.5),)),
     "PlantMeshes": _small(1.0, (0.78, 1.0), 18.0, (0.8, 1.5), (-3.0, 0.0), (6000, 9000), 5107,
                           tiers=((0.6, 4500, 7500), (0.4, 9000, 14000)), gap_layers=((0.010, 300.0, 0.7, 1.5),)),
 })
@@ -440,7 +445,21 @@ def _wire_branch_pipeline(
     current = sampler
     diffs = list(extra_diffs)
     if water_box is not None and br["avoid_water"]:
-        diffs.append(water_box)
+        margin_cm = float(br.get("water_margin_cm", WATER_MARGIN_CM))
+        if abs(margin_cm - WATER_MARGIN_CM) > 1.0 and water_box is not None:
+            w_z = _water_exclusion_z(water_box)
+            if w_z is not None:
+                diffs.append(_make_z_box(unreal, g, -10000.0 + min(w_z, 0.0), w_z + margin_cm, row + 0.4, br["seed"]))
+            else:
+                diffs.append(water_box)
+        else:
+            diffs.append(water_box)
+    elif br.get("water_band") and water_box is not None:
+        w_z = _water_exclusion_z(water_box)
+        if w_z is not None:
+            lo_rel, hi_rel = br["water_band"]
+            diffs.append(_make_z_box(unreal, g, w_z - 12000.0, w_z + float(lo_rel), row + 0.35, br["seed"] + 3))
+            diffs.append(_make_z_box(unreal, g, w_z + float(hi_rel), w_z + 25000.0, row + 0.65, br["seed"] + 7))
     gap_layers = list(br.get("gap_layers") or ())
     if not gap_layers and br.get("clearing_gaps"):
         gap_layers = [(0.012, 220.0, 0.65, 1.55)]
@@ -523,24 +542,39 @@ def _wire_branch_pipeline(
     _spawner(unreal, g, br, br["entries"], materials, spawner_src, row)
 
 
-def _water_exclusion_node(unreal: Any, g: _PCG, plan: dict[str, Any], row: float) -> Any:
-    if plan["water_z_cm"] is None:
-        return None
-    z_lo = min(plan["z_range_cm"][0], plan["water_z_cm"]) - 10000.0
-    z_hi = plan["water_z_cm"] + WATER_MARGIN_CM
+def _make_z_box(unreal: Any, g: _PCG, z_lo: float, z_hi: float, row: float, seed: int = 0) -> Any:
     point = unreal.PCGPoint()
     point.set_editor_property("transform", unreal.Transform(unreal.Vector(0.0, 0.0, (z_lo + z_hi) / 2.0)))
     point.set_editor_property("bounds_min", unreal.Vector(-1.0e7, -1.0e7, -(z_hi - z_lo) / 2.0))
     point.set_editor_property("bounds_max", unreal.Vector(1.0e7, 1.0e7, (z_hi - z_lo) / 2.0))
     point.set_editor_property("steepness", 1.0)
     point.set_editor_property("density", 1.0)
-    water_box, ws = g.node("PCGCreatePointsSettings", 0, row)
-    _set_first_property(ws, ("points_to_create", "points"), [point])
+    if seed:
+        point.set_editor_property("seed", int(seed))
+    box, bs = g.node("PCGCreatePointsSettings", 0, row)
+    _set_first_property(bs, ("points_to_create", "points"), [point])
     try:
-        ws.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
-        ws.set_editor_property("cull_points_outside_volume", False)
+        bs.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
+        bs.set_editor_property("cull_points_outside_volume", False)
     except Exception as exc:
-        _log(f"PCG: water box coordinate space not set ({exc}).")
+        _log(f"PCG: z box coordinate space not set ({exc}).")
+    return box
+
+
+def _water_exclusion_z(water_box: Any) -> float | None:
+    return getattr(water_box, "_aibiome_water_z", None)
+
+
+def _water_exclusion_node(unreal: Any, g: _PCG, plan: dict[str, Any], row: float) -> Any:
+    if plan["water_z_cm"] is None:
+        return None
+    z_lo = min(plan["z_range_cm"][0], plan["water_z_cm"]) - 10000.0
+    z_hi = plan["water_z_cm"] + WATER_MARGIN_CM
+    water_box = _make_z_box(unreal, g, z_lo, z_hi, row)
+    try:
+        water_box._aibiome_water_z = float(plan["water_z_cm"])
+    except Exception:
+        pass
     return water_box
 
 

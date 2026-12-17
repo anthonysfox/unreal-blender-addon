@@ -36,7 +36,7 @@ import types
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-STUDIO_UI_VERSION = "8"
+STUDIO_UI_VERSION = "9"
 EUW_FOLDER = "/Game/AIBiome/UI"
 EUW_NAME = "EUW_AIBiomeComposer"
 EUW_ASSET_PATH = f"{EUW_FOLDER}/{EUW_NAME}"
@@ -125,6 +125,7 @@ BUTTON_HANDLERS = {
     "btn_fly_play": "on_fly_play",
     "btn_fly_render": "on_fly_render",
     "btn_walk": "on_walk",
+    "btn_critique": "on_critique",
 }
 
 
@@ -185,6 +186,7 @@ def _generate_tab() -> dict[str, Any]:
         _field("Preset", _node("EditorUtilityComboBoxString", "cmb_preset")),
         _field("Resolution", _node("EditorUtilityComboBoxString", "cmb_resolution")),
         _field("Quality tier", _node("EditorUtilityComboBoxString", "cmb_tier")),
+        _field("World size", _node("EditorUtilityComboBoxString", "cmb_world_size")),
         _field("Build it in", _node("EditorUtilityComboBoxString", "cmb_place")),
         _field("API key", _node("EditorUtilityEditableTextBox", "txt_api_key", password=True)),
         _note("", "txt_api_note"),
@@ -310,8 +312,10 @@ def _sky_tab() -> dict[str, Any]:
                       tooltip="Renders the flight at 1920 x 1080 with Movie Render Queue."),
               slot={"pad": (0, 2, 0, 6)}),
         _field("Quality", _node("EditorUtilityComboBoxString", "cmb_quality")),
-        _button("btn_walk", "Walk This Biome", slot={"pad": (0, 2, 0, 10)},
+        _button("btn_walk", "Walk This Biome", slot={"pad": (0, 2, 0, 6)},
                 tooltip="Enables full-map terrain and tree collision, places a dry PlayerStart, and starts walking."),
+        _button("btn_critique", "Critique & Refine (Vision)", slot={"pad": (0, 2, 0, 10)},
+                tooltip="Captures the viewport and uses your in-memory API key to refine exposure, sky, water, and scatter."),
     )
 
 
@@ -791,6 +795,8 @@ class StudioUI:
         self._fill_combo("cmb_preset", PRESETS, defaults["preset"])
         self._fill_combo("cmb_resolution", RESOLUTIONS, str(defaults["resolution"]))
         self._fill_combo("cmb_tier", TIERS, defaults["tier"])
+        wp_sizes = _load_sibling("ue5_world_partition.py", "aibiome_wp_ui").WORLD_SIZES
+        self._fill_combo("cmb_world_size", wp_sizes, wp_sizes[0])
         self._fill_combo("cmb_place", PLACES, NEW_LEVEL)
         self._fill_combo("cmb_fab_mode", [label for label, _ in FAB_MODES], FAB_MODES[0][0])
         has_env_key = bool(os.environ.get(API_KEY_ENV, "").strip())
@@ -853,7 +859,7 @@ class StudioUI:
         """Opening a level recreates the tab, so keep what was filled in. ``_api_key`` handles the key."""
         self.form = {name: str(self.widget(name).get_text()) for name in ("txt_prompt", "txt_change")}
         self.form.update({name: str(self.widget(name).get_selected_option())
-                          for name in ("cmb_preset", "cmb_resolution", "cmb_tier", "cmb_place")})
+                          for name in ("cmb_preset", "cmb_resolution", "cmb_tier", "cmb_world_size", "cmb_place")})
 
     def _restore_form(self) -> None:
         for name, value in self.form.items():
@@ -900,6 +906,7 @@ class StudioUI:
         preset = str(self.widget("cmb_preset").get_selected_option())
         resolution = int(self.widget("cmb_resolution").get_selected_option())
         tier = str(self.widget("cmb_tier").get_selected_option())
+        world_size = str(self.widget("cmb_world_size").get_selected_option())
         self._remember_form()
         self._set_generating(True)
         self.say(f"Generating {'from your prompt' if prompt else preset}. You can keep working.")
@@ -908,7 +915,7 @@ class StudioUI:
                 prompt=prompt, preset=preset, api_key=key,
                 resolution=resolution, tier=tier,
                 on_done=self._guard(lambda pack, error: self._generated(
-                    pack, error, lambda: self._import_new(pack, new_level, resolution, tier))))
+                    pack, error, lambda: self._import_new(pack, new_level, resolution, tier, world_size))))
         except Exception:
             self._set_generating(False)
             raise
@@ -950,9 +957,11 @@ class StudioUI:
         self.say("Building it in Unreal. The editor will pause.")
         self._later(import_step)
 
-    def _import_new(self, pack_dir: str, new_level: bool, resolution: int, tier: str) -> None:
+    def _import_new(self, pack_dir: str, new_level: bool, resolution: int, tier: str,
+                    world_size: str = "Single Tile") -> None:
         try:
-            result = self.session.import_new(pack_dir, new_level=new_level, resolution=resolution, tier=tier)
+            result = self.session.import_new(pack_dir, new_level=new_level, resolution=resolution, tier=tier,
+                                             world_size=world_size)
             self._scan(result["slug"])
             where = f"in a new level, {result['slug']}" if new_level else "in this level"
             self.say(f"{result['name']} is ready {where}. Now planting it with what this project has. The editor will pause again.")
@@ -1314,6 +1323,7 @@ class StudioUI:
         self.widget("btn_fly_play").set_is_enabled(made)
         self.widget("btn_fly_render").set_is_enabled(made and not self.rendering)
         self.widget("btn_walk").set_is_enabled(ready and not self.rendering)
+        self.widget("btn_critique").set_is_enabled(ready and not self.rendering)
         self.widget("cmb_quality").set_is_enabled(not self.rendering)
         self.widget("spin_fly_hours").set_is_enabled(active)
 
@@ -1432,6 +1442,20 @@ class StudioUI:
         slug = self.scan["slug"] if self.scan is not None else self.session.slug
         info = self.session.set_quality_mode(str(selected_item), slug)
         self.say(f"Quality set to {info['mode']} (detail radius {info['pcg_radius_cm'] / 100.0:.0f} m).")
+
+    def on_critique(self) -> None:
+        if self.scan is None:
+            self.say("Open a level with a biome first.")
+            return
+        key = self._api_key()
+        if not key:
+            self.say(f"Critique & Refine needs an API key (or {API_KEY_ENV}). Kept in memory only.")
+            return
+        self.say("Capturing frame for vision critique...")
+        res = self.session.critique_and_refine(self.scan["slug"], key)
+        self._scan(self.scan["slug"])
+        self._refresh_sky()
+        self.say(str(res.get("summary") or "Applied vision critique refinements."))
 
     def on_walk(self) -> None:
         if self.scan is None:
