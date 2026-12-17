@@ -972,7 +972,7 @@ class StudioUI:
         try:
             self.session.generate_pack_async(
                 prompt=prompt, preset=preset, api_key=key,
-                resolution=resolution, tier=tier,
+                resolution=resolution, tier=tier, world_size=world_size,
                 on_done=self._guard(lambda pack, error: self._generated(
                     pack, error, lambda: self._import_new(pack, new_level, resolution, tier, world_size))))
         except Exception:

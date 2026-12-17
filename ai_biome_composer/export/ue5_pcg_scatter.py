@@ -997,7 +997,28 @@ def ensure_volume(unreal: Any, plan: dict[str, Any], graph: Any, bounds: tuple[A
     vol.set_actor_location(unreal.Vector(cx, cy, cz), False, False)
     # Default PCG Volume brush is a 200 cm cube; sampling is unbounded, so this only frames it in the editor.
     vol.set_actor_scale3d(unreal.Vector(max(ex, 100.0) / 100.0, max(ey, 100.0) / 100.0, max(ez + 2000.0, 100.0) / 100.0))
+
     comp = vol.get_editor_property("pcg_component")
+    want_partitioned = max(float(ex), float(ey)) >= 15000.0  # >= 300 m width (1 km, 2 km, 4 km)
+    if want_partitioned:
+        grid_name = "GRID256" if max(float(ex), float(ey)) >= 90000.0 else "GRID128"
+        try:
+            graph.set_editor_property("use_hierarchical_generation", True)
+            graph.set_editor_property("use2d_grid", True)
+            grid_enum = getattr(getattr(unreal, "PCGHiGenGrid", None), grid_name, None)
+            if grid_enum is not None:
+                graph.set_editor_property("hi_gen_grid_size", grid_enum)
+        except Exception:
+            pass
+    try:
+        if bool(comp.get_editor_property("is_component_partitioned")) != want_partitioned:
+            comp.cleanup(True)
+            comp.set_editor_property("is_component_partitioned", want_partitioned)
+        if want_partitioned:
+            comp.set_editor_property("generation_trigger", _enum(unreal, "PCGComponentGenerationTrigger", "GENERATE_ON_LOAD"))
+    except Exception:
+        pass
+
     if comp.get_graph() != graph:
         comp.set_graph(graph)
     return vol
@@ -1030,11 +1051,49 @@ def generate(unreal: Any, volume: Any) -> dict[str, Any]:
     except Exception as exc:
         result["error"] = str(exc)
         _log(f"PCG: generate the volume from the editor (Details > Generate): {exc}")
+
     counts: dict[str, int] = {}
     for c in volume.get_components_by_class(unreal.InstancedStaticMeshComponent):
         mesh = c.get_editor_property("static_mesh")
         key = mesh.get_path_name() if mesh else "None"
         counts[key] = counts.get(key, 0) + int(c.get_instance_count())
+
+    # Partitioned PCG spawns ISMs on PCGPartitionActor grid cells rather than the volume itself.
+    is_partitioned = False
+    try:
+        is_partitioned = bool(comp.get_editor_property("is_component_partitioned"))
+    except Exception:
+        pass
+    if is_partitioned and not counts:
+        actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        for actor in actor_sub.get_all_level_actors():
+            if actor.__class__.__name__ == "PCGPartitionActor":
+                for c in actor.get_components_by_class(unreal.InstancedStaticMeshComponent):
+                    mesh = c.get_editor_property("static_mesh")
+                    key = mesh.get_path_name() if mesh else "None"
+                    counts[key] = counts.get(key, 0) + int(c.get_instance_count())
+        if not counts and hasattr(unreal, "register_slate_post_tick_callback"):
+            pending = getattr(generate, "_pending", [])
+            handle_box: list[Any] = []
+
+            def _deferred_exec(_delta: float) -> None:
+                try:
+                    sub = unreal.get_editor_subsystem(unreal.PCGEditorSubsystem)
+                    if sub is not None and comp is not None:
+                        sub.execute_graph_instance(comp)
+                except Exception:
+                    pass
+                finally:
+                    for h in handle_box:
+                        try:
+                            unreal.unregister_slate_post_tick_callback(h)
+                        except Exception:
+                            pass
+
+            handle_box.append(unreal.register_slate_post_tick_callback(_deferred_exec))
+            pending.append(handle_box)
+            generate._pending = pending
+
     result["instances"] = sum(counts.values())
     result["instances_by_mesh"] = counts
     return result

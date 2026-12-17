@@ -244,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-key", default=os.environ.get("AI_BIOME_API_KEY", ""))
     parser.add_argument("--seed", type=int, help="Use this terrain seed instead of the spec's own")
     parser.add_argument("--change", help="With --spec: ask the AI to change the biome this way first")
+    parser.add_argument("--size", type=float, help="Override terrain size in meters (e.g. 1000 for 1 km)")
     args = parser.parse_args(argv)
     if args.change and not args.spec:
         parser.error("--change needs --spec")
@@ -259,6 +260,18 @@ def main(argv: list[str] | None = None) -> int:
         spec = revise_biome_spec(spec, args.change, api_key=args.api_key)
     if args.seed is not None:
         spec.terrain.seed = max(0, min(99999, args.seed))
+    if args.size is not None and args.size > 0:
+        old_size = float(spec.terrain.size) or 160.0
+        new_size = max(80.0, min(8000.0, float(args.size)))
+        spec.terrain.size = new_size
+        # Scale vertical relief gently (sqrt ratio) so 1 km valleys keep natural ridges
+        if new_size > old_size:
+            relief_scale = (new_size / old_size) ** 0.5
+            for attr in ("max_height", "height_scale", "elevation_range", "max_elevation", "relief", "amplitude"):
+                val = getattr(spec.terrain, attr, None)
+                if isinstance(val, (int, float)) and val > 0:
+                    setattr(spec.terrain, attr, float(val) * relief_scale)
+                    break
 
     pack_dir = Path(args.out) / slugify_biome_name(spec.biome_name)
     summary = export_native_ue5_pack(spec, pack_dir, resolution=args.res, performance_tier=args.tier)

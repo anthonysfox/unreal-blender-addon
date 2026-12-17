@@ -9,7 +9,7 @@ Everything above the "Unreal side" banner is plain Python (unit-tested without U
 """
 
 from __future__ import annotations
-
+import importlib
 import importlib.util
 import json
 import os
@@ -61,10 +61,20 @@ NATIVE_PACK_BOOTSTRAP = (
 )
 
 
-def _load_sibling(file_name: str, mod_name: str) -> Any:
-    path = Path(__file__).resolve().parent / file_name
-    spec = importlib.util.spec_from_file_location(mod_name, path)
+def _load_sibling(filename: str, module_name: str):
+    export_dir = Path(__file__).resolve().parent
+    python_root = export_dir.parent.parent  # .../Content/Python (or repo root)
+    if str(python_root) not in sys.path:
+        sys.path.insert(0, str(python_root))
+
+    # Register parent package so `from ..core...` and `from .ue5_...` resolve
+    importlib.import_module("ai_biome_composer.export")
+
+    path = export_dir / filename
+    spec = importlib.util.spec_from_file_location(module_name, str(path))
     mod = importlib.util.module_from_spec(spec)
+    mod.__package__ = "ai_biome_composer.export"
+    sys.modules[module_name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -519,13 +529,15 @@ def find_numpy_python(candidates: list[str] | None = None) -> str | None:
 def build_native_pack_command(
     py_exe: str, repo_root: str, out_root: str, *, prompt: str = "", preset: str = "",
     resolution: int = 1009, tier: str = "BALANCED", spec_path: str = "", change: str = "",
-    seed: int | None = None,
+    seed: int | None = None, size_m: float | None = None,
 ) -> list[str]:
     """Command line for ue5_native_pack in a plain (non-Blender) Python. API keys travel by environment only."""
     cmd = [py_exe, "-c", NATIVE_PACK_BOOTSTRAP, str(repo_root).replace("\\", "/"), "--out", str(out_root),
            "--res", str(int(resolution)), "--tier", str(tier)]
     if seed is not None:
         cmd += ["--seed", str(int(seed))]
+    if size_m is not None and float(size_m) > 0:
+        cmd += ["--size", str(float(size_m))]
     if spec_path:
         return [*cmd, "--spec", str(spec_path), *(["--change", change.strip()] if change.strip() else [])]
     if prompt.strip():
@@ -1885,10 +1897,40 @@ class StudioSession:
         season_mod = _load_sibling("ue5_season_engine.py", "aibiome_season_studio")
         recipe = self.read_recipe(slug)
         spec = dict((recipe or {}).get("spec") or {})
-        spec["season"] = str(season or "summer").strip().lower()
+        norm_season = str(season or "summer").strip().lower()
+        spec["season"] = norm_season
         if recipe is not None:
             self._write_recipe(slug, {**recipe, "spec": spec})
-        return season_mod.apply_season(unreal, spec, slug=slug)
+
+        landscape_mi = None
+        for candidate in (
+            f"/Game/AIBiome/{slug}/MI_{slug}_Landscape",
+            f"/Game/AIBiome/Materials/MI_{slug}_Landscape",
+            f"/Game/AIBiome/MI_{slug}_Landscape",
+        ):
+            if unreal.EditorAssetLibrary.does_asset_exist(candidate):
+                landscape_mi = unreal.EditorAssetLibrary.load_asset(candidate)
+                break
+
+        result = season_mod.apply_season(
+            unreal,
+            spec,
+            season_override=norm_season,
+            landscape_mi=landscape_mi,
+        )
+
+        # Keep the outer Surroundings static mesh locked to the Landscape snow/wetness/dust values
+        surr_path = f"/Game/AIBiome/{slug}/MI_{slug}_Surroundings"
+        if landscape_mi and unreal.EditorAssetLibrary.does_asset_exist(surr_path):
+            mel = unreal.MaterialEditingLibrary
+            surr_mi = unreal.EditorAssetLibrary.load_asset(surr_path)
+            if surr_mi:
+                for param in ("Snow", "Wetness", "Dust", "SnowFloor"):
+                    val = mel.get_material_instance_scalar_parameter_value(landscape_mi, param)
+                    mel.set_material_instance_scalar_parameter_value(surr_mi, param, val)
+                mel.update_material_instance(surr_mi)
+
+        return result
 
     def apply_pbl_lighting(
         self,
@@ -2083,6 +2125,7 @@ class StudioSession:
         out_root: str = "",
         resolution: int = 1009,
         tier: str = "BALANCED",
+        world_size: str = "Single Tile",
         api_key: str = "",
         spec_path: str = "",
         change: str = "",
@@ -2101,9 +2144,11 @@ class StudioSession:
         repo_root = str(Path(__file__).resolve().parents[2])
         saved = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())
         target_root = out_root or str(Path(saved) / "AIBiome" / "packs")
+        wp_plan = _load_sibling("ue5_world_partition.py", "aibiome_world_partition_studio").plan_world_partition(world_size)
+        size_m = float(wp_plan["extent_cm"]) / 100.0 if wp_plan.get("world_partition") else None
         cmd = build_native_pack_command(py_exe, repo_root, target_root, prompt=prompt, preset=preset,
                                         resolution=resolution, tier=tier, spec_path=spec_path, change=change,
-                                        seed=seed)
+                                        seed=seed, size_m=size_m)
         env = native_pack_environment(api_key, python_path=numpy_path)
 
         def _built(found: str, error: str) -> None:
