@@ -35,12 +35,20 @@ import sys
 from pathlib import Path
 from typing import Any
 
-SCATTER_BUILD_VERSION = "20"
+SCATTER_BUILD_VERSION = "21"
 SOLID_SLOTS = {"TreeMeshes", "CliffMeshes", "BoulderMeshes", "DeadwoodMeshes"}
+MACRO_SLOTS = ("TreeMeshes", "CliffMeshes", "BoulderMeshes")
+MICRO_SLOTS = (
+    "LitterMeshes", "DeadwoodMeshes", "ScrubMeshes", "ShrubMeshes", "DebrisMeshes",
+    "PebbleMeshes", "LeafMeshes", "ReedMeshes", "FernMeshes", "PlantMeshes", "GrassMeshes",
+)
 VALLEY_DETAIL_SLOTS = (
     "ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes", "LitterMeshes", "DebrisMeshes",
     "PebbleMeshes", "LeafMeshes", "ReedMeshes", "FernMeshes", "PlantMeshes", "GrassMeshes",
 )
+PARTITIONED_HALF_EXTENT_CM = 15000.0   # >= 300 m landscape width triggers Macro/Micro split
+GROUND_DETAIL_DEFAULT_RADIUS_CM = 14000.0
+MICRO_DEFAULT_CULL_DISTANCE = (9000, 13000)
 SIGNATURE_TAG = "AIBiome.ScatterSignature"
 SLOTS_TAG = "AIBiome.ScatterSlots"   # what the graph was built from; seated rocks have no sampler to read it back from
 CONTENT_ROOT = "/Game/AIBiome"
@@ -233,6 +241,10 @@ def graph_name(slug: str) -> str:
     return f"PCG_{slug}_Scatter"
 
 
+def ground_detail_graph_name(slug: str) -> str:
+    return f"PCG_{slug}_GroundDetail"
+
+
 def valley_graph_name(slug: str) -> str:
     return f"PCG_{slug}_ValleyDetail"
 
@@ -245,8 +257,38 @@ def volume_label(slug: str) -> str:
     return f"AI_Biome_{slug}_PCG_Scatter"   # same naming/folder as ue5_import.py's actors
 
 
+def ground_detail_volume_label(slug: str) -> str:
+    return f"AI_Biome_{slug}_PCG_GroundDetail"
+
+
 def valley_volume_label(slug: str) -> str:
     return f"AI_Biome_{slug}_PCG_ValleyDetail"
+
+
+def is_partitioned_extent(half_x: float, half_y: float) -> bool:
+    """True when landscape half-extents correspond to >= 300 m width (1 km, 2 km, 4 km)."""
+    return max(float(half_x), float(half_y)) >= PARTITIONED_HALF_EXTENT_CM
+
+
+def is_micro_slot(slot: str) -> bool:
+    """True for ground-clutter / micro slots that should run at runtime with Lumen DF disabled."""
+    return slot not in MACRO_SLOTS
+
+
+def split_macro_micro_slots(
+    slots: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Split scatter slots into (macro_slots, micro_slots) for 1 km+ partitioned worlds."""
+    macro: dict[str, dict[str, Any]] = {}
+    micro: dict[str, dict[str, Any]] = {}
+    for slot, info in (slots or {}).items():
+        if not info:
+            continue
+        if slot in MACRO_SLOTS:
+            macro[slot] = info
+        else:
+            micro[slot] = info
+    return macro, micro
 
 
 def weighted_entries(groups: list[list[str]]) -> list[tuple[str, int]]:
@@ -303,7 +345,9 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
                  area: tuple[float, float, float, float] | None = None,
                  biome_id: str | None = None,
                  flow_mask: str | None = None,
-                 talus_mask: str | None = None) -> dict[str, Any]:
+                 talus_mask: str | None = None,
+                 graph_name_override: str | None = None,
+                 micro_only: bool = False) -> dict[str, Any]:
     """Everything the graph builder needs, as plain data (also hashed into the signature).
 
     ``slots`` maps slot name -> {"entries": [(mesh, weight)], "proxy": bool}. Empty slots are dropped.
@@ -316,6 +360,11 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
         if not entries:
             continue
         rule = dict(active_rules[slot])
+        if is_micro_slot(slot):
+            rule["affect_distance_field"] = False
+            cull = rule.get("cull_distance") or (0, 0)
+            if micro_only and int(cull[1]) <= 0:
+                rule["cull_distance"] = MICRO_DEFAULT_CULL_DISTANCE
         share = max(0.0, float(info.get("density", 1.0)))
         rule["density"] = round(rule["density"] * share * max(0.0, float(density_scale)), 6)
         proxy = bool(info.get("proxy"))
@@ -332,12 +381,13 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
         for k, (part, start, end) in enumerate(tiers):
             branches.append({"slot": slot, "entries": entries, "proxy": proxy, **rule, **extra, "cull_distance": (start, end),
                              "density": round(rule["density"] * part, 6), "seed": rule["seed"] + 17 * k})
+    gname = graph_name_override or graph_name(slug)
     plan = {
         "version": SCATTER_BUILD_VERSION,
         "slug": slug,
         "biome_id": biome_id,
         "tag": f"{ACTOR_TAG_PREFIX}{slug}",
-        "graph": f"{graph_folder(slug)}/{graph_name(slug)}",
+        "graph": f"{graph_folder(slug)}/{gname}",
         "water_z_cm": None if water_z_cm is None else round(float(water_z_cm), 3),
         "path_mask": path_mask,
         "flow_mask": flow_mask,
@@ -866,23 +916,28 @@ def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, i
              source: Any, row: float) -> None:
     spawner, sps = g.node("PCGStaticMeshSpawnerSettings", 8, row)
     selector = sps.get_editor_property("mesh_selector_parameters")
+    slot_name = str(br.get("slot") or "")
+    micro = is_micro_slot(slot_name)
     cull_start, cull_end = br.get("cull_distance", (0, 0))
+    if micro and int(cull_end) <= 0:
+        cull_start, cull_end = MICRO_DEFAULT_CULL_DISTANCE
+    affect_df = False if micro else bool(br.get("affect_distance_field", True))
     desc_props = (
         ("instance_start_cull_distance", int(cull_start)),
         ("instance_end_cull_distance", int(cull_end)),
         ("cast_shadow", bool(br.get("cast_shadow", True))),
         ("cast_dynamic_shadow", bool(br.get("cast_shadow", True))),
-        ("affect_distance_field_lighting", bool(br.get("affect_distance_field", True))),
+        ("affect_distance_field_lighting", affect_df),
         ("world_position_offset_disable_distance", int(br.get("wpo_disable_distance", 0))),
         ("visible_in_ray_tracing", bool(br.get("visible_in_ray_tracing", True))),
         ("affect_dynamic_indirect_lighting", bool(br.get("affect_dynamic_indirect_lighting", True))),
     )
-    solid = bool(br.get("collision") or br.get("slot") in SOLID_SLOTS)
+    solid = bool(br.get("collision") or slot_name in SOLID_SLOTS)
     entries = []
     for mesh_path, weight in meshes:
         mesh = unreal.EditorAssetLibrary.load_asset(mesh_path)
         if mesh is None:
-            _log(f"PCG: {br['slot']}: mesh {mesh_path} not found, skipped.")
+            _log(f"PCG: {slot_name}: mesh {mesh_path} not found, skipped.")
             continue
         entry = unreal.PCGMeshSelectorWeightedEntry()
         desc = entry.get_editor_property("descriptor")
@@ -890,8 +945,8 @@ def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, i
         for prop, val in desc_props:
             try:
                 desc.set_editor_property(prop, val)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log(f"PCG warning: {slot_name} descriptor.{prop}={val!r} failed ({exc}).")
         try:
             desc.set_editor_property("use_default_collision", False)
             bi = desc.get_editor_property("body_instance")
@@ -901,8 +956,8 @@ def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, i
                 unreal.CollisionEnabled.QUERY_AND_PHYSICS if solid else unreal.CollisionEnabled.NO_COLLISION,
             )
             desc.set_editor_property("body_instance", bi)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log(f"PCG warning: {slot_name} collision setup failed ({exc}).")
         if materials.get(mesh_path):
             wanted = materials[mesh_path] if isinstance(materials[mesh_path], (list, tuple)) else [materials[mesh_path]]
             desc.set_editor_property("override_materials", [unreal.EditorAssetLibrary.load_asset(m) if m else None for m in wanted])
@@ -981,11 +1036,53 @@ def find_tagged(unreal: Any, tag: str, cls: Any) -> list[Any]:
     return out
 
 
+def enable_editor_viewport_generation_source(unreal: Any) -> bool:
+    """Enable b_treat_editor_viewport_as_generation_source on PCGWorldActor so runtime PCG spawns in-editor."""
+    try:
+        actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        actors = list(actor_sub.get_all_level_actors())
+    except Exception as exc:
+        _log(f"PCG warning: could not query actors for PCGWorldActor ({exc}).")
+        return False
+    world_actor_cls = getattr(unreal, "PCGWorldActor", None)
+    for actor in actors:
+        is_match = (world_actor_cls is not None and isinstance(actor, world_actor_cls)) or (
+            actor.__class__.__name__ == "PCGWorldActor"
+        )
+        if not is_match:
+            continue
+        for prop in ("b_treat_editor_viewport_as_generation_source", "treat_editor_viewport_as_generation_source"):
+            try:
+                actor.set_editor_property(prop, True)
+                return True
+            except Exception as exc:
+                _log(f"PCG warning: PCGWorldActor.{prop} failed ({exc}).")
+        return False
+    _log("PCG warning: no PCGWorldActor found in level to enable editor viewport generation source.")
+    return False
+
+
+def _configure_runtime_generation_radius(comp: Any, radius_cm: float) -> None:
+    """Set runtime generation radius on a PCGComponent with UE 5.9 property guards."""
+    try:
+        radii = comp.get_editor_property("generation_radii")
+        if radii is not None:
+            for field in ("generation_radius", "generation_radius_400", "generation_radius_800", "generation_radius_1600"):
+                try:
+                    radii.set_editor_property(field, float(radius_cm))
+                except Exception as exc:
+                    _log(f"PCG warning: generation_radii.{field} failed ({exc}).")
+            comp.set_editor_property("generation_radii", radii)
+            return
+    except Exception as exc:
+        _log(f"PCG warning: generation_radii not set ({exc}).")
+
+
 def ensure_volume(unreal: Any, plan: dict[str, Any], graph: Any, bounds: tuple[Any, Any]) -> Any:
     """Reuse or spawn the hero PCG Volume covering the landscape and point it at the graph."""
     target_label = volume_label(plan["slug"])
-    valley_label = valley_volume_label(plan["slug"])
-    vols = [v for v in find_tagged(unreal, plan["tag"], unreal.PCGVolume) if v.get_actor_label() != valley_label]
+    excluded_labels = {valley_volume_label(plan["slug"]), ground_detail_volume_label(plan["slug"])}
+    vols = [v for v in find_tagged(unreal, plan["tag"], unreal.PCGVolume) if v.get_actor_label() not in excluded_labels]
     (cx, cy, cz), (ex, ey, ez) = bounds
     vol = next((v for v in vols if v.get_actor_label() == target_label), vols[0] if vols else None)
     if vol is None:
@@ -999,25 +1096,76 @@ def ensure_volume(unreal: Any, plan: dict[str, Any], graph: Any, bounds: tuple[A
     vol.set_actor_scale3d(unreal.Vector(max(ex, 100.0) / 100.0, max(ey, 100.0) / 100.0, max(ez + 2000.0, 100.0) / 100.0))
 
     comp = vol.get_editor_property("pcg_component")
-    want_partitioned = max(float(ex), float(ey)) >= 15000.0  # >= 300 m width (1 km, 2 km, 4 km)
+    want_partitioned = is_partitioned_extent(float(ex), float(ey))
     if want_partitioned:
-        grid_name = "GRID256" if max(float(ex), float(ey)) >= 90000.0 else "GRID128"
         try:
             graph.set_editor_property("use_hierarchical_generation", True)
             graph.set_editor_property("use2d_grid", True)
-            grid_enum = getattr(getattr(unreal, "PCGHiGenGrid", None), grid_name, None)
+            hi_gen_enum = getattr(unreal, "PCGHiGenGrid", None)
+            grid_enum = getattr(hi_gen_enum, "GRID256", None) if hi_gen_enum is not None else None
             if grid_enum is not None:
                 graph.set_editor_property("hi_gen_grid_size", grid_enum)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log(f"PCG warning: macro hierarchical generation settings failed ({exc}).")
     try:
         if bool(comp.get_editor_property("is_component_partitioned")) != want_partitioned:
             comp.cleanup(True)
             comp.set_editor_property("is_component_partitioned", want_partitioned)
         if want_partitioned:
             comp.set_editor_property("generation_trigger", _enum(unreal, "PCGComponentGenerationTrigger", "GENERATE_ON_LOAD"))
-    except Exception:
-        pass
+    except Exception as exc:
+        _log(f"PCG warning: macro component partition/trigger settings failed ({exc}).")
+
+    if comp.get_graph() != graph:
+        comp.set_graph(graph)
+    return vol
+
+
+def ensure_ground_detail_volume(
+    unreal: Any,
+    plan: dict[str, Any],
+    graph: Any,
+    bounds: tuple[Any, Any],
+    *,
+    radius_cm: float = GROUND_DETAIL_DEFAULT_RADIUS_CM,
+) -> Any:
+    """Reuse or spawn the partitioned runtime PCG_GroundDetail volume for 1 km+ micro clutter."""
+    target_label = ground_detail_volume_label(plan["slug"])
+    vols = [v for v in find_tagged(unreal, plan["tag"], unreal.PCGVolume) if v.get_actor_label() == target_label]
+    (cx, cy, cz), (ex, ey, ez) = bounds
+    vol = vols[0] if vols else None
+    if vol is None:
+        actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        vol = actor_sub.spawn_actor_from_class(unreal.PCGVolume, unreal.Vector(cx, cy, cz))
+        vol.set_actor_label(target_label)
+        vol.set_editor_property("tags", [unreal.Name(plan["tag"])])
+        vol.set_folder_path(f"AI_Biome/{plan['slug']}")
+    vol.set_actor_location(unreal.Vector(cx, cy, cz), False, False)
+    vol.set_actor_scale3d(unreal.Vector(max(ex, 100.0) / 100.0, max(ey, 100.0) / 100.0, max(ez + 2000.0, 100.0) / 100.0))
+
+    try:
+        graph.set_editor_property("use_hierarchical_generation", True)
+        graph.set_editor_property("use2d_grid", True)
+        hi_gen_enum = getattr(unreal, "PCGHiGenGrid", None)
+        grid_enum = (getattr(hi_gen_enum, "GRID64", None) or getattr(hi_gen_enum, "GRID128", None)) if hi_gen_enum is not None else None
+        if grid_enum is not None:
+            graph.set_editor_property("hi_gen_grid_size", grid_enum)
+    except Exception as exc:
+        _log(f"PCG warning: ground detail hierarchical generation settings failed ({exc}).")
+
+    comp = vol.get_editor_property("pcg_component")
+    try:
+        if not bool(comp.get_editor_property("is_component_partitioned")):
+            comp.cleanup(True)
+            comp.set_editor_property("is_component_partitioned", True)
+    except Exception as exc:
+        _log(f"PCG warning: ground detail is_component_partitioned failed ({exc}).")
+    try:
+        comp.set_editor_property("generation_trigger", _enum(unreal, "PCGComponentGenerationTrigger", "GENERATE_AT_RUNTIME"))
+    except Exception as exc:
+        _log(f"PCG warning: ground detail generation_trigger failed ({exc}).")
+    _configure_runtime_generation_radius(comp, radius_cm)
+    enable_editor_viewport_generation_source(unreal)
 
     if comp.get_graph() != graph:
         comp.set_graph(graph)

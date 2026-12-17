@@ -1434,13 +1434,15 @@ class StudioSession:
         return hills.plant_rocks(unreal, slug, spots, materials)
 
     def _rebind_scatter(self, slug: str) -> None:
-        """Force the PCG component to re-read its graph so edited spawner entries take effect."""
+        """Force the PCG component(s) to re-read their graphs so edited spawner entries take effect."""
         import unreal
 
         eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
         sub = unreal.get_editor_subsystem(unreal.PCGEditorSubsystem)
+        targets = (f"{slug}_PCG_Scatter", f"{slug}_PCG_GroundDetail")
         for a in eas.get_all_level_actors():
-            if f"{slug}_PCG_Scatter" in a.get_actor_label():
+            lbl = a.get_actor_label()
+            if any(t in lbl for t in targets):
                 comp = a.get_editor_property("pcg_component")
                 comp.cleanup(True)
                 g = comp.get_graph()
@@ -1448,7 +1450,6 @@ class StudioSession:
                 comp.set_graph(g)
                 if hasattr(sub, "execute_graph_instance"):
                     sub.execute_graph_instance(comp)
-                break
 
     @staticmethod
     def _scatter_status(slug: str) -> tuple[Any, bool, int]:
@@ -1836,10 +1837,12 @@ class StudioSession:
         wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_wirer_studio")
         hills = _load_sibling("ue5_surroundings.py", "aibiome_surroundings_studio")
         landscape, _slug = wirer.find_landscape(unreal, slug)
+        center, half_ext = wirer._landscape_world_bounds(unreal, landscape)
+        if scatter.is_partitioned_extent(half_ext.x, half_ext.y):
+            return {"skipped": True, "reason": "partitioned_1km_plus", "instances": 0}
         slots = slots_override or scatter.read_scatter_slots(unreal, slug)
         if not slots:
             return {"instances": 0}
-        center, half_ext = wirer._landscape_world_bounds(unreal, landscape)
         tile_bounds = ((center.x, center.y, center.z), (half_ext.x, half_ext.y, half_ext.z))
         pack = hills.read_pack(self._hills_file(slug)) if self._hills_file(slug).is_file() else {}
         near_z = (pack.get("near") or {}).get("z") or ()

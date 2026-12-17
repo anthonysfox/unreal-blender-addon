@@ -117,6 +117,45 @@ def create_world_partition_level(unreal: Any, slug: str, plan: dict[str, Any], *
     return level_path
 
 
+DEFAULT_RUNTIME_GEN_RADIUS_CM = 14000.0
+
+
+def _warn(message: str) -> None:
+    line = f"[AI Biome] WARNING: {message}"
+    print(line)
+    try:
+        import unreal
+        unreal.log_warning(line)
+    except Exception:
+        pass
+
+
+def enable_editor_viewport_generation_source(unreal: Any) -> bool:
+    """Enable b_treat_editor_viewport_as_generation_source on PCGWorldActor if present."""
+    try:
+        eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        actors = list(eas.get_all_level_actors())
+    except Exception as exc:
+        _warn(f"Could not query level actors for PCGWorldActor: {exc}")
+        return False
+    world_actor_cls = getattr(unreal, "PCGWorldActor", None)
+    for actor in actors:
+        is_match = (world_actor_cls is not None and isinstance(actor, world_actor_cls)) or (
+            actor.__class__.__name__ == "PCGWorldActor"
+        )
+        if not is_match:
+            continue
+        for prop in ("b_treat_editor_viewport_as_generation_source", "treat_editor_viewport_as_generation_source"):
+            try:
+                actor.set_editor_property(prop, True)
+                return True
+            except Exception as exc:
+                _warn(f"PCGWorldActor.{prop} failed: {exc}")
+        return False
+    _warn("No PCGWorldActor found in level to enable editor viewport generation source.")
+    return False
+
+
 def configure_runtime_pcg(unreal: Any, volume: Any, graph: Any, plan: dict[str, Any]) -> bool:
     """Switch a partitioned PCGVolume & graph to runtime generation for World Partition maps."""
     if volume is None or graph is None or not plan.get("world_partition"):
@@ -124,20 +163,38 @@ def configure_runtime_pcg(unreal: Any, volume: Any, graph: Any, plan: dict[str, 
     comp = volume.get_editor_property("pcg_component")
     if comp is None:
         return False
-    grid_name = str(plan.get("pcg_grid") or "GRID128")
+    grid_name = str(plan.get("pcg_grid") or "GRID64")
     try:
         graph.set_editor_property("use_hierarchical_generation", True)
         graph.set_editor_property("use2d_grid", True)
-        grid_enum = getattr(unreal.PCGHiGenGrid, grid_name, None)
+        hi_gen_enum = getattr(unreal, "PCGHiGenGrid", None)
+        grid_enum = getattr(hi_gen_enum, grid_name, None) if hi_gen_enum is not None else None
+        if grid_enum is None and grid_name == "GRID64" and hi_gen_enum is not None:
+            grid_enum = getattr(hi_gen_enum, "GRID128", None)
         if grid_enum is not None:
             graph.set_editor_property("hi_gen_grid_size", grid_enum)
-    except Exception:
-        pass
+    except Exception as exc:
+        _warn(f"Could not configure hierarchical generation on PCG graph: {exc}")
+    radius_cm = float(plan.get("pcg_radius_cm") or DEFAULT_RUNTIME_GEN_RADIUS_CM)
+    ok = False
     try:
         comp.set_editor_property("is_component_partitioned", True)
         trig = getattr(unreal.PCGComponentGenerationTrigger, "GENERATE_AT_RUNTIME", None)
         if trig is not None:
             comp.set_editor_property("generation_trigger", trig)
-        return True
-    except Exception:
-        return False
+        ok = True
+    except Exception as exc:
+        _warn(f"Could not configure runtime generation on PCG component: {exc}")
+    try:
+        radii = comp.get_editor_property("generation_radii")
+        if radii is not None:
+            for field in ("generation_radius", "generation_radius_400", "generation_radius_800", "generation_radius_1600"):
+                try:
+                    radii.set_editor_property(field, radius_cm)
+                except Exception:
+                    pass
+            comp.set_editor_property("generation_radii", radii)
+    except Exception as exc:
+        _warn(f"Could not set generation_radii ({radius_cm} cm) on PCG component: {exc}")
+    enable_editor_viewport_generation_source(unreal)
+    return ok

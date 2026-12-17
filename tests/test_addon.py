@@ -2994,7 +2994,7 @@ class TestUE5WirerAndScatter(unittest.TestCase):
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", *["GrassMeshes"] * 3])
         tree, grass, *farther = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "20")
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "21")
         self.assertTrue({"TreeMeshes", "CliffMeshes", "BoulderMeshes", "DeadwoodMeshes"}.issubset(sc.SOLID_SLOTS))
         self.assertTrue(tree["collision"])
         self.assertFalse(grass.get("collision"))

@@ -286,13 +286,65 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
                                 projection=projection, z_range_cm=(origin.z - half.z, origin.z + half.z),
                                 density_scale=density_scale, area=(*min_xy, *max_xy) if _has_land_around(unreal, slug) else None,
                                 **plan_kwargs)
-    _seat_rocks(unreal, scatter, mat_mod, landscape, slug, plan)
-    graph, rebuilt = scatter.ensure_scatter_graph(unreal, plan)
-    volume = scatter.ensure_volume(unreal, plan, graph, ((origin.x, origin.y, origin.z), (half.x, half.y, half.z)))
-    result = scatter.generate(unreal, volume)
-    return {"landscape": slug, "graph": plan["graph"], "graph_rebuilt": rebuilt, "volume": volume.get_actor_label(),
-            "water_z_cm": plan["water_z_cm"], "path_mask": mask_path, "tree_proxy": proxy,
-            "slots": {b["slot"]: len(b["entries"]) for b in plan["branches"]}, **result}
+    bounds = ((origin.x, origin.y, origin.z), (half.x, half.y, half.z))
+    if not scatter.is_partitioned_extent(half.x, half.y):
+        _seat_rocks(unreal, scatter, mat_mod, landscape, slug, plan)
+        graph, rebuilt = scatter.ensure_scatter_graph(unreal, plan)
+        volume = scatter.ensure_volume(unreal, plan, graph, bounds)
+        result = scatter.generate(unreal, volume)
+        return {"landscape": slug, "graph": plan["graph"], "graph_rebuilt": rebuilt, "volume": volume.get_actor_label(),
+                "water_z_cm": plan["water_z_cm"], "path_mask": mask_path, "tree_proxy": proxy,
+                "slots": {b["slot"]: len(b["entries"]) for b in plan["branches"]}, **result}
+
+    macro_slots, micro_slots = scatter.split_macro_micro_slots(slots)
+    macro_plan = scatter.scatter_plan(
+        slug, macro_slots, water_z_cm=_water_z(unreal, scatter, tag), path_mask=mask_path,
+        projection=projection, z_range_cm=(origin.z - half.z, origin.z + half.z),
+        density_scale=density_scale, area=None, **plan_kwargs,
+    )
+    _seat_rocks(unreal, scatter, mat_mod, landscape, slug, macro_plan)
+    macro_graph, macro_rebuilt = scatter.ensure_scatter_graph(unreal, macro_plan)
+    macro_volume = scatter.ensure_volume(unreal, macro_plan, macro_graph, bounds)
+    macro_result = scatter.generate(unreal, macro_volume)
+
+    ground_detail: dict[str, Any] = {"skipped": True, "instances": 0}
+    if micro_slots:
+        ground_plan = scatter.scatter_plan(
+            slug, micro_slots, water_z_cm=_water_z(unreal, scatter, tag), path_mask=mask_path,
+            projection=projection, z_range_cm=(origin.z - half.z, origin.z + half.z),
+            density_scale=density_scale, area=None,
+            graph_name_override=scatter.ground_detail_graph_name(slug),
+            micro_only=True, **plan_kwargs,
+        )
+        ground_graph, ground_rebuilt = scatter.ensure_scatter_graph(unreal, ground_plan)
+        ground_volume = scatter.ensure_ground_detail_volume(
+            unreal, ground_plan, ground_graph, bounds, radius_cm=scatter.GROUND_DETAIL_DEFAULT_RADIUS_CM
+        )
+        ground_result = scatter.generate(unreal, ground_volume)
+        ground_detail = {
+            "graph": ground_plan["graph"],
+            "graph_rebuilt": ground_rebuilt,
+            "volume": ground_volume.get_actor_label(),
+            "slots": {b["slot"]: len(b["entries"]) for b in ground_plan["branches"]},
+            **ground_result,
+        }
+
+    combined_slots = {b["slot"]: len(b["entries"]) for b in macro_plan["branches"]}
+    for s_name, s_cnt in (ground_detail.get("slots") or {}).items():
+        combined_slots[s_name] = s_cnt
+    return {
+        "landscape": slug,
+        "graph": macro_plan["graph"],
+        "graph_rebuilt": macro_rebuilt,
+        "volume": macro_volume.get_actor_label(),
+        "water_z_cm": macro_plan["water_z_cm"],
+        "path_mask": mask_path,
+        "tree_proxy": proxy,
+        "partitioned_split": True,
+        "slots": combined_slots,
+        "ground_detail": ground_detail,
+        **macro_result,
+    }
 
 def _load_sibling(file_name: str, mod_name: str) -> Any:
     path = Path(__file__).resolve().parent / file_name
