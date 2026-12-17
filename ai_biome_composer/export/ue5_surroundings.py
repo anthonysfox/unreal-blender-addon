@@ -216,12 +216,8 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any) -> None:
     facing_t = g.sat(g.add(g.mul(g.sub(turn, other, 3), 4.0, 4), 0.5, 5), 6)
     small, large = (g.lerp(side_luma("r", size), side_luma("g", size), facing_t, 7) for size in (0.31, 0.043))
     grain = g.lerp(small, large, g.sat(g.add(g.mul(distant, 0.5, 4), g.mul(middle, 0.7, 4), 5), 6), 8)
-    cliff_n_small = g.lerp(side("r", 0.31, "Cliff_Normal", "RGB"), side("g", 0.31, "Cliff_Normal", "RGB"), facing_t, 7)
-    cliff_n_large = g.lerp(side("r", 0.043, "Cliff_Normal", "RGB"), side("g", 0.043, "Cliff_Normal", "RGB"), facing_t, 7)
-    cliff_n = g.lerp(cliff_n_small, cliff_n_large, g.sat(g.add(g.mul(distant, 0.5, 4), g.mul(middle, 0.7, 4), 5), 6), 8)
-    cliff_r_small = g.lerp(side("r", 0.31, "Cliff_ORM", "G"), side("g", 0.31, "Cliff_ORM", "G"), facing_t, 7)
-    cliff_r_large = g.lerp(side("r", 0.043, "Cliff_ORM", "G"), side("g", 0.043, "Cliff_ORM", "G"), facing_t, 7)
-    cliff_r = g.max(g.lerp(cliff_r_small, cliff_r_large, g.sat(g.mul(distant, 0.7, 4), 5), 8), g.param("DryRoughnessMin"), 9)
+    cliff_n = g.lerp(side("r", 0.31, "Cliff_Normal", "RGB"), side("g", 0.31, "Cliff_Normal", "RGB"), facing_t, 7)
+    cliff_r = g.max(g.lerp(side("r", 0.31, "Cliff_ORM", "G"), side("g", 0.31, "Cliff_ORM", "G"), facing_t, 7), g.param("DryRoughnessMin"), 9)
     slot = g.params["Cliff_BaseColor"]["slot"]
     average = (g.node("MaterialExpressionTextureSampleParameter2D", 4, parameter_name="Cliff_BaseColor",
                       texture=g.defaults[slot], mip_value_mode=unreal.TextureMipValueMode.TMVM_MIP_LEVEL, const_mip_value=11,
@@ -265,10 +261,7 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any) -> None:
 
     # World-Z wet river/lake cobble & mud shoreline band so outer banks match the hero shoreline seamlessly.
     shore_uv = g.mul(xy, g.param("Shoreline_Tiling"), 2)
-    shore_uv_far = g.mul(shore_uv, 0.16, 3)
-    shore_bc_near = g.free_tex("Shoreline_BaseColor", shore_uv, f["cut_mid"], "RGB", 4)
-    shore_bc_far = g.free_tex("Shoreline_BaseColor", shore_uv_far, wide_cut, "RGB", 4)
-    shore_bc = g.mul(g.lerp(shore_bc_near, shore_bc_far, g.mul(off, 0.7, 3), 5), mat_mod.tinted(g, "Shoreline"), 8)
+    shore_bc = g.mul(g.free_tex("Shoreline_BaseColor", shore_uv, f["cut_mid"], "RGB", 4), mat_mod.tinted(g, "Shoreline"), 8)
     shore_n = g.free_tex("Shoreline_Normal", shore_uv, f["cut_mid"], "RGB", 5)
     shore_r = g.max(g.free_tex("Shoreline_ORM", shore_uv, f["cut_mid"], "G", 5), g.param("DryRoughnessMin"), 7)
     water_z = scalar("WaterLevelZ", -100000.0)

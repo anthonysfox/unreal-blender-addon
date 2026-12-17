@@ -69,7 +69,9 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any, height_tex: Any) -> None:
     span, texel = scalar("HeightSpan", 1.0), scalar("HeightTexel", 0.001)
 
     def height(at: Any) -> Any:
-        default_height = defaults.get("Ground_Height") or height_tex
+        default_height = defaults.get("height") or height_tex
+        if default_height is None:
+            raise RuntimeError("M_AIBiome_GroundedRock requires a valid default GroundHeight texture.")
         sample = g.node("MaterialExpressionTextureSampleParameter2D", 5, parameter_name="GroundHeight", texture=default_height,
                         sampler_type=unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_GRAYSCALE,
                         sampler_source=unreal.SamplerSourceMode.SSM_CLAMP_WORLD_GROUP_SETTINGS)

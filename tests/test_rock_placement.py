@@ -129,6 +129,73 @@ class TestRockPlacement(unittest.TestCase):
         self.assertLess(rm.blend_height_cm(12), 4)
         self.assertEqual(rm.blend_height_cm(1500), 50)
 
+    def test_grounded_rock_graph_uses_height_default_and_never_null_texture(self):
+        from unittest.mock import MagicMock
+        lm = load("ue5_landscape_material")
+        defaults = {k: MagicMock(name=f"def_{k}") for k in lm.DEFAULT_TEXTURES}
+        sampled_textures = []
+
+        class _Expr:
+            def __init__(self, cls, **props):
+                self.cls = cls
+                self.props = dict(props)
+                if cls == "MaterialExpressionTextureSampleParameter2D":
+                    sampled_textures.append((props.get("parameter_name"), props.get("texture")))
+
+            def set_editor_property(self, k, v):
+                self.props[k] = v
+
+            def get_name(self):
+                return self.cls
+
+        unreal = MagicMock()
+        unreal.LinearColor = lambda *a: a
+        unreal.NoiseFunction.NOISEFUNCTION_SIMPLEX_TEX = 0
+        unreal.MaterialSamplerType = MagicMock()
+        unreal.SamplerSourceMode = MagicMock()
+        unreal.TextureMipValueMode.TMVM_MIP_LEVEL = 0
+        unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_WORLD = 0
+        unreal.MaterialVectorCoordTransform.TRANSFORM_TANGENT = 0
+        unreal.MaterialProperty = MagicMock()
+        unreal.MaterialEditingLibrary.create_material_expression.side_effect = (
+            lambda _mat, cls, _x, _y: _Expr(str(cls))
+        )
+        unreal.MaterialEditingLibrary.connect_material_expressions.return_value = True
+        unreal.MaterialEditingLibrary.connect_material_property.return_value = True
+
+        mat_mod = MagicMock()
+        mat_mod.SAMPLER_TYPES = lm.SAMPLER_TYPES
+        mat_mod.LUMA = lm.LUMA
+        mat_mod.ensure_default_textures.return_value = defaults
+        fake_graph = MagicMock()
+        fake_graph.defaults = defaults
+        fake_graph.params = {p["name"]: p for p in lm.landscape_material_parameters()}
+        fake_graph.node.side_effect = lambda cls, _col, **props: _Expr(cls, **props)
+        fake_graph.op.return_value = (_Expr("op"), "")
+        fake_graph.sat.return_value = (_Expr("sat"), "")
+        fake_graph.div.return_value = (_Expr("div"), "")
+        fake_graph.sub.return_value = (_Expr("sub"), "")
+        fake_graph.add.return_value = (_Expr("add"), "")
+        fake_graph.mul.return_value = (_Expr("mul"), "")
+        fake_graph.max.return_value = (_Expr("max"), "")
+        fake_graph.mask.return_value = (_Expr("mask"), "")
+        fake_graph.lerp.return_value = (_Expr("lerp"), "")
+        fake_graph.clamp.return_value = (_Expr("clamp"), "")
+        fake_graph.noise.return_value = (_Expr("noise"), "")
+        mat_mod._Graph.return_value = fake_graph
+        mat_mod.ground_fields.return_value = {}
+        mat_mod.flat_layer.return_value = {"bc": (_Expr("bc"), ""), "r": (_Expr("r"), "")}
+        mat_mod.covered.return_value = (_Expr("cov"), "")
+        mat_mod.tone.return_value = (_Expr("tone"), "")
+        mat_mod.tinted.return_value = (_Expr("tint"), "")
+        mat_mod.weathered.return_value = {"bc": (_Expr("wbc"), ""), "n": (_Expr("wn"), ""), "r": (_Expr("wr"), "")}
+
+        rm._build_graph(unreal, mat_mod, MagicMock(), None)
+        ground_height_texs = [tex for name, tex in sampled_textures if name == "GroundHeight"]
+        self.assertEqual(len(ground_height_texs), 3)
+        self.assertTrue(all(tex is defaults["height"] for tex in ground_height_texs))
+        self.assertTrue(all(tex is not None for _name, tex in sampled_textures))
+
 
 if __name__ == "__main__":
     unittest.main()
