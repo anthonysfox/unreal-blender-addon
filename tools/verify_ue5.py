@@ -151,7 +151,16 @@ def dispatch(url, script):
 
 def verify(args):
     project = args.project.resolve()
-    log = project / "Saved" / "Logs" / (project.name + ".log")
+    logs_dir = project / "Saved" / "Logs"
+    candidates = [
+        p for p in logs_dir.glob(f"{project.name}*.log")
+        if "-backup-" not in p.name
+    ]
+    log = (
+        max(candidates, key=lambda p: p.stat().st_mtime_ns)
+        if candidates
+        else logs_dir / f"{project.name}.log"
+    )
     marker = "P0_" + uuid.uuid4().hex + " "
     script = f"marker={marker!r}\nexpected={str(project)!r}\nsmoke={args.smoke!r}\n" + PROBE
     pending = {"studio", "numpy", "pve", "pcg", "mrq", "timings"}
