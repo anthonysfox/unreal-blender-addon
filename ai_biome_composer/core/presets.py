@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .schema import BiomeSpec
+if TYPE_CHECKING:
+    from .schema import BiomeSpec
+
+REFERENCE_SEED = 50501
 
 BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
     "BASALT_CANYON": {
@@ -1437,10 +1440,40 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
             "exposure": -0.40,
         },
     },
+    "REFERENCE_CLEARING": {
+        "biome_name": "Reference Clearing",
+        "biome_id": "temperate_deciduous_forest",
+        "season": "summer",
+        "mood_summary": "Morning light across a mossy woodland clearing with granite boulders and leaf litter.",
+        "groundcover_style": "FOREST_MOSS_FERNS",
+        "terrain": {
+            "size": 250.0, "height_scale": 6.0, "seed": REFERENCE_SEED,
+            "landform_type": "ROLLING_PLAINS", "noise_type": "HYBRID_MULTIFRACTAL",
+            "macro_scale": 0.012, "detail_strength": 0.10, "erosion_strength": 0.18,
+            "rock_geology": "GRANITE_ROUNDED",
+        },
+        "zones": [{"role": "HERO_CLEARING", "center_xy": [0, 0], "radius_m": 22.0,
+                   "flatten_strength": 0.75}],
+        "props": [
+            {"name": "Woodland", "archetype": "BROADLEAF_TREE", "seed": REFERENCE_SEED},
+            {"name": "Granite", "archetype": "BOULDER", "seed": REFERENCE_SEED + 1},
+        ],
+        "material": {
+            "lowland_color": [0.085, 0.105, 0.045], "midland_color": [0.15, 0.105, 0.065],
+            "peak_color": [0.18, 0.16, 0.105], "lowland_roughness": 0.86, "peak_roughness": 0.82,
+        },
+        "atmosphere": {
+            "sun_elevation_deg": 26.0, "sun_rotation_deg": 125.0, "fog_density": 0.010,
+            "water_type": "NONE", "water_level_ratio": 0.0,
+        },
+    },
 }
 
 
 def get_builtin_preset(preset_id: str) -> BiomeSpec:
+    # schema re-exports this function, so support importing either module first.
+    from .schema import BiomeSpec
+
     data = BUILTIN_PRESETS.get(preset_id) or BUILTIN_PRESETS["BASALT_CANYON"]
     spec = BiomeSpec.from_dict(data)
     spec.terrain.noise_version = 2

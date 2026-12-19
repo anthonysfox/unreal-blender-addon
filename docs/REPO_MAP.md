@@ -27,7 +27,7 @@ Source-verified map of the repository (excluding `.git/`, `__pycache__/`, `dist/
 │   ├── export/                        # UE5 runtime/editor builders & Studio UI/Controller
 │   ├── blender/                       # Legacy Blender 5.0 GN/shader/camera adapters
 │   ├── __init__.py, operators.py, ui.py, blender_manifest.toml  # Blender extension entry
-├── tests/                             # Pure-Python unittest suite (13 test files)
+├── tests/                             # Pure-Python unittest suite
 └── docs/                              # Architecture, workflows, plans, research specs
     ├── ARCHITECTURE.md, REPO_MAP.md, TOOL_REFERENCE.md, PROJECT_STATUS.md, WORKFLOWS.md
     ├── PLAN.md, HANDOFF.md
@@ -57,6 +57,7 @@ Modules marked `[UE-SPLIT]` follow the `# ---- Unreal side ----` pure-Python / `
 | `ue5_studio_ui.py` | 1898 | `[UE-SPLIT]` | Dockable EUW tab (`Tools -> AI Biome Composer`). `StudioUI` (`_import_new` and `_plant_new` delegate to `ue5_build_pipeline`), `StudioVerifier`, `build_layout`, `summarize_gaps`, `interpret_install`, `median_timings`, `STUDIO_UI_VERSION`. |
 | `ue5_studio_controller.py` | 2120 | `[UE-SPLIT]` | Backend session orchestrator. `ToolsetAsyncRunner`, `StudioSession` (`scan_level`, `find_missing`, `add_listings`, `auto_discover_and_scatter`, `bake_pve_trees`, `prepare_scatter`, `rescatter`, `watch_scatter`, `generate_pack_async`, `make_flyover`, `get_pending_build_state`), `STUDIO_VERSION`. |
 | `ue5_build_pipeline.py` | 485 | `[UE-SPLIT]` | Unified unattended 10-stage linear build coordinator (P1). `PIPELINE_STAGES`, `BuildPipeline` (`run`, `run_sync`, `cancel_active`), `run_build_pipeline`, `build_pipeline_result`, `default_validate_hook`, `default_preview_hook`, `start_pack_generation`, `prepare_scatter_async`, `watch_scatter_async`, `run_auto_discover_and_scatter`, `import_biome_pack`, `plant_biome_scatter`. |
+| `ue5_reference_biome.py` | — | `[UE-SPLIT]` | P2 Pass 1. `run_reference_biome` uses P1 stage overrides for a 250 m single tile. `select_assets` filters the local /Game registry palette. `reference_cameras` defines five recipe views. Offline recheck and UE verification pending. |
 | `ue5_pcg_scatter.py` | 1367 | `[UE-SPLIT]` | PCG graph & volume builder (`SCATTER_BUILD_VERSION = "21"`). `MACRO_SLOTS`, `MICRO_SLOTS`, `PARTITIONED_HALF_EXTENT_CM`, `split_macro_micro_slots`, `is_partitioned_extent`, `is_micro_slot`, `GROUND_DETAIL_DEFAULT_RADIUS_CM`, `MICRO_DEFAULT_CULL_DISTANCE`. |
 | `ue5_fab_wirer.py` | 459 | `[UE-SPLIT]` | Wires project/Fab textures & meshes into Landscape + PCG. `build_fab_wire_plan`, `wire_surfaces`, `wire_scatter` (1 km+ Macro/Micro split), `apply_fab_scene`. |
 | `ue5_fab_pipeline.py` | 537 | `[UE-SPLIT]` | 10-biome Fab BOM gap checker & Megascans-first download/resume state machine. `required_bom_slots`, `check_bom_gaps`, `build_search_sellers_request`, `build_my_library_request`, `build_megascans_search_request`, `build_install_request`, `PENDING_STATE_FILENAME`. |
@@ -97,7 +98,7 @@ Modules marked `[UE-SPLIT]` follow the `# ---- Unreal side ----` pure-Python / `
 | `terrain_heightfield.py` + `erosion_solver.py` + `noise.py` | Pure-NumPy heightfield & mask synthesis (`generate_biome_heightfield`, `solve_terrain_erosion`, `apply_hydraulic_erosion`, `apply_thermal_erosion`, `turned_fbm`). |
 | `surroundings.py` | 8 km surrounding terrain generator (`build_surroundings`, `encode_surroundings`, `tree_spots`). |
 | `sky.py` | Plain sky dict model (`clean_sky`, `sky_for_biome`, `sky_from_words`, `ask_ai`). |
-| `presets.py` | Offline built-in biome presets (`get_builtin_preset`, zero API key needed). |
+| `presets.py` | Offline built-in biome presets (`get_builtin_preset`), including `REFERENCE_CLEARING` with `REFERENCE_SEED = 50501`. |
 | `ai_client.py` | Vercel AI Gateway REST client (`generate_biome_spec`, `revise_biome_spec`, `critique_and_refine_render`, `generate_atmosphere_spec`). |
 | `biome_reference.py` + `biome_reference_db.json` | Calibrated physical-baseline albedo/roughness DB for prompt grounding. |
 | `ecology_rules.py`, `tree_skeleton.py`, `camera_scoring.py`, `botanical_textures.py` | Biome-agnostic ecology rules, Space Colonization tree skeletons, 15-ray camera scoring, botanical cutout PNGs. |
@@ -109,12 +110,14 @@ Modules marked `[UE-SPLIT]` follow the `# ---- Unreal side ----` pure-Python / `
 
 - **Tools (`tools/`):** `tools/unreal_mcp_bridge.py` (`Bridge`, `serve`, `check_local_url`, `clean_message`, `iter_sse_json`), `tools/make_water_waves.py`.
 - **Legacy Blender 5.0 Adapter (`ai_biome_composer/blender/`, `operators.py`, `ui.py`, `__init__.py`):** Only inspect if explicitly modifying the Blender extension; excluded from UE5 plugin builds.
-- **Tests (`tests/`):** 15 `unittest` files (`test_addon.py`, `test_architecture.py`, `test_asset_catalog_and_pve.py`, `test_blender_integration.py`, `test_build_pipeline.py`, `test_fab_pipeline.py`, `test_p0_reliability.py`, `test_pcg_macro_micro.py`, `test_rock_placement.py`, `test_season_engine.py`, `test_sky_and_flyover.py`, `test_ue5_flyover.py`, `test_ue5_lighting.py`, `test_unreal_mcp_bridge.py`, `test_unreal_plugin.py`).
+- **Tests (`tests/`):** `test_reference_biome.py` covers P2 dimensions, seed, cameras, local asset selection, optional subjects and mocked P1 execution. Other suites include `test_addon.py`, `test_architecture.py`, `test_asset_catalog_and_pve.py`, `test_blender_integration.py`, `test_build_pipeline.py`, `test_fab_pipeline.py`, `test_p0_reliability.py`, `test_pcg_macro_micro.py`, `test_rock_placement.py`, `test_season_engine.py`, `test_sky_and_flyover.py`, `test_ue5_flyover.py`, `test_ue5_lighting.py`, `test_unreal_mcp_bridge.py`, `test_unreal_plugin.py`.
 - **Research Docs (`docs/research/`):** `fab_mcp_tools.json` (verified Fab MCP schema), `ue_pve_api_check.json` (verified UE 5.9 PVE Python reflection dump), `nature_and_ecology_laws.md`, `cinematography_and_flyovers.md`.
 
 ---
 
 ## 6. Which Files to Inspect for Specific Tasks
+
+- **Build and inspect the P2 reference clearing:** `core/presets.py` → `export/ue5_reference_biome.py` → `tests/test_reference_biome.py`. Follow the CodexBuilding instructions in [HANDOFF.md](HANDOFF.md) to run the dedicated Python entry point and inspect the saved recipe.
 
 - **Fix GPU/Lumen overflow or PCG scatter rules:** `export/ue5_pcg_scatter.py` -> `export/ue5_fab_wirer.py` -> `export/ue5_world_partition.py` -> `tests/test_pcg_macro_micro.py`.
 - **Add or tune a biome / season rule:** `core/biome_rules_matrix.json` -> `core/biome_rules.py` -> `export/ue5_season_engine.py` -> `tests/test_season_engine.py`.

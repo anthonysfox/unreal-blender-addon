@@ -1,0 +1,318 @@
+"""Single-tile reference clearing. Only project registry assets enter the palette."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import math
+from pathlib import Path
+import re
+
+from ..core.presets import REFERENCE_SEED, get_builtin_preset
+
+
+def _load_sibling(name):
+    try:
+        return importlib.import_module(f"ai_biome_composer.export.{name}")
+    except ModuleNotFoundError:
+        return importlib.import_module(f".{name}", __package__)
+
+
+PRESET = "REFERENCE_CLEARING"
+LIGHTING = "crisp_morning"
+# Minimum and maximum distinct packages, in reporting order.
+LIMITS = {
+    "TreeMeshes": (2, 3), "BoulderMeshes": (2, 2), "FernMeshes": (1, 2),
+    "GrassMeshes": (1, 2), "LitterMeshes": (1, 1), "LeafMeshes": (1, 1),
+}
+VIEWS = (
+    ("wide_establishing", (-65, -50, 18), (0, 0, 3), 24),
+    ("clearing_canopy", (-24, -12, 2.2), (12, 8, 5), 35),
+    ("forest_edge", (8, -14, 1.7), (28, -8, 2.5), 40),
+    ("trunk_contact", (20, 6, 0.65), (23, 7, 0.35), 50),
+    ("rock_foliage", (-15, 12, 0.5), (-12, 14, 0.4), 50),
+)
+ANCHORS = {"trunk_contact": "TreeMeshes", "rock_foliage": "BoulderMeshes"}
+
+
+def reference_cameras():
+    return [{"id": name, "position_m": list(pos), "look_at_m": list(target),
+             "focal_length_mm": lens, "sensor_width_mm": 36, "roll_deg": 0}
+            for name, pos, target, lens in VIEWS]
+
+
+def _ground_sets(paths):
+    # Match siblings by full package prefix, never mix unrelated maps in a folder.
+    groups = {}
+    for path in sorted(paths):
+        if not re.search(r"forest|moss|soil|leaf.?litter|woodland|ground|dirt", path, re.I):
+            continue
+        prefix, _, suffix = path.rpartition("_")
+        if prefix and suffix.lower() not in ("rough", "roughness"):
+            groups.setdefault(prefix, []).append(path)
+    wirer = _load_sibling("ue5_fab_wirer")
+    for prefix in sorted(groups, key=lambda p: ("forest" not in p.lower(), p)):
+        maps = wirer.classify_surface_textures(groups[prefix])
+        if {"base_color", "normal", "orm"} <= maps.keys():
+            yield {key: maps[key] for key in ("base_color", "normal", "orm")}
+
+
+def select_assets(meshes, textures, usable):
+    """Resolve sorted candidates lazily, checking only as many packages as needed."""
+    def local(paths):
+        return sorted({p for p in paths if p.startswith("/Game/") and ".." not in p})
+
+    paths = local(meshes)
+    classified = _load_sibling("ue5_studio_controller").auto_classify_project_assets(paths)
+    # The Studio classifier favours known scan packs. Also accept plain project names.
+    extra = {
+        "LeafMeshes": r"leaf_?litter|fallen_?leaves|leaf_?cluster",
+        "LitterMeshes": r"debris|ground_?litter|twigs",
+        "FernMeshes": r"fern", "GrassMeshes": r"grass",
+        "BoulderMeshes": r"boulder|rock|granite",
+        "TreeMeshes": r"tree|oak|maple|beech|aspen|alder",
+    }
+    helper = _load_sibling("ue5_fab_wirer").LOD_OR_HELPER_RE
+    known = {p for group in classified.values() for p in group}
+    for path in paths:
+        stem = path.rsplit("/", 1)[-1]
+        if path in known or helper.search(stem) or "/instances/" in path.lower():
+            continue
+        for slot, pattern in extra.items():
+            if re.search(pattern, stem, re.I):
+                classified[slot].append(path)
+                break
+
+    slots, missing = {}, []
+    for slot, (minimum, cap) in LIMITS.items():
+        selected = []
+        def priority(path):
+            broadleaf = re.search("oak|beech|birch|aspen|alder|maple|hornbeam", path, re.I)
+            return (slot == "TreeMeshes" and not broadleaf, path)
+
+        for path in sorted(set(classified[slot]), key=priority):
+            if usable(slot, path):
+                selected.append(path)
+                if len(selected) == cap:
+                    break
+        if selected:
+            slots[slot] = selected
+        if len(selected) < minimum:
+            missing.append(slot)
+    ground = next((maps for maps in _ground_sets(local(textures))
+                   if all(usable("Ground", path) for path in maps.values())), {})
+    if not ground:
+        missing.append("Ground")
+    return {"slots": slots, "ground": ground, "missing": missing}
+
+
+def _reference_recipe(spec, request):
+    return {"spec": spec, "resolution": request["resolution"], "tier": request["tier"],
+            "world_size": request["world_size"], "history": [], "preset": PRESET,
+            "seed": REFERENCE_SEED, "lighting_preset": LIGHTING,
+            "camera_space": "UE tile-centred XY metres, Z metres above terrain at each XY",
+            "cameras": reference_cameras()}
+
+
+# ---- Unreal side ----
+
+def _project_palette():
+    import unreal
+
+    registry = unreal.AssetRegistryHelpers.get_asset_registry()
+    if registry.is_loading_assets():
+        raise RuntimeError("Wait for the project Asset Registry scan to finish before building.")
+    by_type = {"StaticMesh": [], "Texture2D": []}
+    for data in registry.get_assets_by_path("/Game", recursive=True) or ():
+        kind = str(data.asset_class_path.asset_name)
+        if kind in by_type:
+            by_type[kind].append(str(data.package_name))
+
+    def usable(slot, path):
+        try:
+            asset = unreal.EditorAssetLibrary.load_asset(path)
+        except RuntimeError:
+            return False
+        if slot == "Ground":
+            return isinstance(asset, unreal.Texture2D)
+        if not isinstance(asset, unreal.StaticMesh):
+            return False
+        box = asset.get_bounding_box()
+        height = box.max.z - box.min.z
+        width = max(box.max.x - box.min.x, box.max.y - box.min.y)
+        if slot == "TreeMeshes":
+            return 300 <= height <= 3400
+        if slot == "BoulderMeshes":
+            return 50 <= width <= 500 and height >= 25
+        return 0 < height <= 200 and 0 < width <= 350
+
+    return select_assets(by_type["StaticMesh"], by_type["Texture2D"], usable)
+
+
+def _import_tile(ctx):
+    import unreal
+
+    session = ctx["session"]
+    importer = _load_sibling("ue5_import")
+    studio = _load_sibling("ue5_studio_controller")
+    pack = Path(ctx["pack_dir"])
+    layout = importer.load_layout(pack)
+    spec = layout["biome_spec"]
+    if spec["terrain"]["size"] != 250 or spec["terrain"]["seed"] != REFERENCE_SEED:
+        raise ValueError("Unexpected reference terrain size or seed.")
+    # Only the freshly generated reference pack is used. Avoid importing distant hills.
+    if layout.get("surroundings"):
+        layout["surroundings"] = None
+        (pack / "layout.json").write_text(json.dumps(layout, indent=2), encoding="utf-8")
+    eal = unreal.EditorAssetLibrary
+    slug = studio.unique_slug(importer.slugify(layout["biome_name"]), lambda s:
+                              eal.does_directory_exist(f"{studio.CONTENT_ROOT}/{s}") or
+                              eal.does_asset_exist(f"{studio.LEVEL_FOLDER}/{s}"))
+    if session.has_unsaved_level():
+        raise RuntimeError("Save the open level before importing the reference tile.")
+    session._create_level(slug)
+    report = importer.run(pack, slug=slug, water=False, markers=False, camera=False,
+                          pilot=False, lighting=False)
+    session.slug = ctx["slug"] = slug
+    ctx["recipe"] = _reference_recipe(spec, ctx["request"])
+    ctx["recipe_dirty"] = True
+    ctx["import_result"] = {"slug": slug, "report": report}
+    return ctx["import_result"]
+
+
+def _materials(ctx):
+    import unreal
+
+    # The importer already applies summer. Wire the new MI only, leaving source textures intact.
+    palette = _project_palette()
+    ctx["missing_asset_slots"] = palette["missing"]
+    ctx["recipe"]["assets"] = palette
+    mat = _load_sibling("ue5_landscape_material")
+    mi = unreal.EditorAssetLibrary.load_asset(mat.biome_instance_path(ctx["slug"]))
+    for layer in mat.LAYERS:
+        wiring = (mat.layer_wiring_updates(layer, palette["ground"], 0.0025, None)
+                  if layer == "Ground" and palette["ground"] else mat.layer_unwired_updates(layer))
+        mat.apply_layer_wiring(unreal, mi, wiring)
+    mel = unreal.MaterialEditingLibrary
+    mel.set_material_instance_static_switch_parameter_value(mi, mat.USE_TEXTURES_PARAM, bool(palette["ground"]))
+    mel.update_material_instance(mi)
+    return palette
+
+
+def _place_subjects(unreal, slug, slots, heights, placement, cameras):
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    placed = {}
+    for view in cameras:
+        name = view["id"]
+        slot = ANCHORS.get(name)
+        if not slots.get(slot):
+            continue
+        path = slots[slot][0]
+        mesh = unreal.EditorAssetLibrary.load_asset(path)
+        x, y = view["look_at_cm"][:2]
+        if slot == "TreeMeshes":
+            z = heights(x, y) - mesh.get_bounding_box().min.z - 5
+        else:
+            shape = placement.read_shape(unreal, mesh)
+            z, _ = placement.seat(heights, shape, x, y, placement.axes((0, 0, 1), 0), 1.0)
+        actor = actors.spawn_actor_from_object(mesh, unreal.Vector(x, y, z))
+        actor.set_actor_label(f"{slug}_{name}")
+        actor.set_folder_path(f"AI_Biome/{slug}")
+        placed[name] = {"mesh": path, "location_cm": [x, y, z]}
+    return placed
+
+
+def _scatter_scene(ctx):
+    import unreal
+
+    slug, recipe = ctx["slug"], ctx["recipe"]
+    slots = recipe["assets"]["slots"]
+    wirer = _load_sibling("ue5_fab_wirer")
+    placement = _load_sibling("ue5_rock_placement")
+    land, _ = wirer.find_landscape(unreal, slug)
+    heights = placement.read_heights(unreal, land)
+    half_x = heights.sx * (heights.nx - 1) / 2
+    half_y = heights.sy * (heights.ny - 1) / 2
+    if any(abs(half - 12500) > 1 for half in (half_x, half_y)):
+        raise ValueError("Imported reference landscape must measure 250 m on both axes.")
+    cx, cy = heights.ox + half_x, heights.oy + half_y
+
+    def world(point):
+        x, y = cx + 100 * point[0], cy + 100 * point[1]
+        return [x, y, heights(x, y) + 100 * point[2]]
+
+    for view in recipe["cameras"]:
+        view["position_cm"] = world(view["position_m"])
+        view["look_at_cm"] = world(view["look_at_m"])
+    recipe["placements"] = _place_subjects(unreal, slug, slots, heights, placement, recipe["cameras"])
+    if not slots:
+        return None
+    if "TreeMeshes" in slots:
+        # Fill the clearing with the existing 2.5 m half-width tree exclusion corridor.
+        radius = recipe["spec"]["zones"][0]["radius_m"] - 2.5
+        keys = []
+        for i in range(161):
+            angle = i * math.tau / 32
+            r = radius * i / 160
+            keys.append((i, world((r * math.cos(angle), r * math.sin(angle), 0)), (0, 0, 0)))
+        _load_sibling("ue5_flyover").spawn_camera_corridor_exclusion(unreal, slug, keys)
+    groups = {key: [paths] for key, paths in slots.items() if key != "TreeMeshes"}
+    return wirer.wire_scatter(unreal, _load_sibling("ue5_pcg_scatter"),
+                              _load_sibling("ue5_landscape_material"), groups,
+                              slots.get("TreeMeshes", []), slug, 1.0, tree_proxy=False,
+                              biome_id=recipe["spec"]["biome_id"])
+
+
+def _scatter(ctx, done, fail):
+    ctx["scatter_result"] = _scatter_scene(ctx)
+
+    def finished(count):
+        reason = ctx["_guard_error"]("pcg_scatter")
+        if reason:
+            ctx["_cancel"]("pcg_scatter", reason)
+        elif count is None:
+            fail("Reference PCG scatter completion could not be confirmed.")
+        else:
+            ctx["scatter_count"] = count
+            done({"count": count})
+
+    if ctx["scatter_result"] is None:
+        finished(0)
+    else:
+        _load_sibling("ue5_build_pipeline").watch_scatter_async(
+            ctx["session"], ctx["slug"], finished,
+            is_valid=lambda: ctx["_guard_error"]("pcg_scatter") is None)
+
+
+def _lighting(ctx):
+    import unreal
+
+    light = _load_sibling("ue5_lighting")
+    slug = ctx["slug"]
+    plan = light.lighting_plan(ctx["recipe"]["spec"], preset=LIGHTING)
+    prefix = f"AI_Biome_{slug}"
+    result = light.apply_scene_lighting(unreal, plan, tag=f"AIBiome:{slug}",
+                                        folder=f"AI_Biome/{slug}", label_prefix=prefix)
+    for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors():
+        if actor.get_actor_label() == f"{prefix}_PostProcess":
+            settings = actor.get_editor_property("settings")
+            settings.set_editor_property("override_bloom_intensity", True)
+            settings.set_editor_property("bloom_intensity", 0.15)
+            actor.set_editor_property("settings", settings)
+            break
+    return result
+
+
+def run_reference_biome(session=None, *, on_done=None, on_stage=None):
+    """Start P1 asynchronously on a fresh level. Retain the runner for supersession guards."""
+    if session is None:
+        session = _load_sibling("ue5_studio_controller").StudioSession()
+    runner = getattr(session, "_reference_pipeline", None)
+    if runner is None:
+        runner = session._reference_pipeline = _load_sibling("ue5_build_pipeline").BuildPipeline()
+    return runner.run(
+        session, preset=PRESET, seed=REFERENCE_SEED, resolution=1009, world_size="Single Tile",
+        season=get_builtin_preset(PRESET).season, lighting_preset=LIGHTING, new_level=True,
+        stage_overrides={"import_landscape": _import_tile, "materials_and_season": _materials,
+                         "pcg_scatter": _scatter, "lighting": _lighting},
+        on_done=on_done, on_stage=on_stage)
