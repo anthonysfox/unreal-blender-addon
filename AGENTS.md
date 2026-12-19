@@ -17,7 +17,7 @@ AI Biome Composer is a Python-first Unreal Engine 5.9 (`Win64`) plugin (with a s
 - `docs/ARCHITECTURE.md` — Module layers, pure-Python vs UE5 split, Game Thread / Slate tick async rules, MCP communication, procedural & 1 km+ World Partition PCG architecture.
 - `docs/REPO_MAP.md` — Source-verified directory tree, key classes/functions/constants per file, and task-to-file routing table.
 - `docs/TOOL_REFERENCE.md` — External `tools/unreal_mcp_bridge.py` (stdio-to-HTTP), `FabToolset.FabToolset` (6 tools), `PerfToolset.StatsToolset`, PVE subsystem API, optional C++ `UPVEParameterBridge`, and MCP call-batching patterns.
-- `docs/PROJECT_STATUS.md` — Implemented vs opt-in Windows features, known bugs/limitations, technical debt, and the 5 pre-existing unit-test failures.
+- `docs/PROJECT_STATUS.md` — Implemented vs opt-in Windows features, known bugs/limitations, and technical debt.
 - `docs/WORKFLOWS.md` — Build/install commands, targeted & full test commands, headless CLIs, end-to-end UE5 pipelines, and safe agent editing checklist.
 
 ## Non-Negotiable Constraints
@@ -65,7 +65,7 @@ AI Biome Composer is a Python-first Unreal Engine 5.9 (`Win64`) plugin (with a s
 # Run targeted fast tests (recommended for focused changes)
 python3 -m unittest tests/test_pcg_macro_micro.py tests/test_fab_pipeline.py tests/test_asset_catalog_and_pve.py tests/test_season_engine.py tests/test_ue5_flyover.py tests/test_ue5_lighting.py tests/test_unreal_plugin.py
 
-# Run full pure-Python test suite (note: 5 known pre-existing failures; see docs/PROJECT_STATUS.md)
+# Run full pure-Python test suite
 python3 -m unittest discover -s tests
 
 # Package Unreal plugin -> dist/unreal/AIBiomeComposer + .zip

@@ -5,7 +5,7 @@ proxy is not enough on 5.9: its server applies the 2026-07-28 rules to any reque
 revision's fields, even in a session negotiated as 2025-11-25, and refuses it. This bridge forwards requests
 without those fields and keeps the session headers itself.
 
-Standard library only, so any Python 3.10+ works. Usage: python unreal_mcp_bridge.py [http://127.0.0.1:8000/mcp]
+Standard library only, so any Python 3.10+ works. Usage: python unreal_mcp_bridge.py [http://127.0.0.1:8001/mcp]
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, BinaryIO, Callable, Iterator
 
-DEFAULT_URL = "http://127.0.0.1:8000/mcp"
+DEFAULT_URL = "http://127.0.0.1:8001/mcp"
 PROTOCOL_VERSION = "2025-11-25"
 RESERVED_META_PREFIX = "io.modelcontextprotocol/"
 TIMEOUT_SECONDS = 900.0
