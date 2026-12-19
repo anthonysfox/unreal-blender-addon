@@ -1,6 +1,6 @@
 # AI Biome Composer — P2 Pass 1 handoff
 
-**P0 and P1 were reviewed and verified in UE 5.9.** P2 Pass 1 is implemented on `p2-reference-biome` from `main`. Offline recheck and visual verification are pending. Read AGENTS.md first.
+**P2 Pass 1 passed offline checks and built successfully in CodexBuilding on UE 5.9.** Visual sign-off across all five views remains pending until local Fab assets fill six missing slots under `/Game/`. P2 is on `p2-reference-biome` from `main`. P0 and P1 were reviewed and verified in UE 5.9. Read AGENTS.md first.
 Use low-usage mode. Prefer one local check, short failure summaries and targeted
 source lookups. Avoid autonomous review loops and subagents.
 
@@ -9,7 +9,9 @@ source lookups. Avoid autonomous review loops and subagents.
 - `REFERENCE_CLEARING` uses a 250 × 250 m single tile, 1009 × 1009 heightmap, 6 m height scale and 22 m central clearing. The schema and native CLI cap seeds at 99999, so both the preset and build use **50501**. The native worker may produce a surroundings file, but the reference import disables it in the generated layout.
 - Use `run_reference_biome` for the full reference build. It keeps the P1 contract and uses the existing PCG exclusion corridor for the clearing. Native `crisp_morning` lighting uses 55000 lux, 4800 K, 0.010 fog and 0.15 bloom. P3 validation and capture remain skipped.
 - Only registry packages under `/Game/` are eligible. Targets are 2–3 `TreeMeshes`, 2 `BoulderMeshes`, 1–2 each of `FernMeshes` and `GrassMeshes`, one each of `LitterMeshes` and `LeafMeshes`, and one `Ground` set with matching base color, normal and ORM maps. Selection depends on names, bounds and loadability. Underfilled slots appear in `missing_asset_slots`. Use available variants, omit absent meshes and keep procedural ground when maps are incomplete. No acquisition or baking.
-- The Windows Python alias could not launch. Using the fallback interpreter below, compileall passed. The single unittest run passed 22 existing tests and returned one import error before the P2 tests ran. Moved the `BiomeSpec` import into `get_builtin_preset` to break the cycle with schema's preset re-export. Neither check was repeated after that edit. No editor run or visual sign-off yet.
+- **Verification passed offline and in UE 5.9.** `compileall`, `tests/test_reference_biome.py`, `tests/test_build_pipeline.py`, `tests/test_p0_reliability.py` and `tests/test_architecture.py` passed after `tests/test_reference_biome.py` moved `pipe_mod = reference._load_sibling("ue5_build_pipeline")` inside `_run_mock_build` so the test patches `watch_scatter_async` on the active module object.
+  - In `CodexBuilding`, `run_reference_biome` succeeded with seed `50501`, terrain size `250.0` m and `Single Tile`. The recipe retained all five terrain-sampled camera views. `TreeMeshes` resolved to `/Game/AIBiome/BakedTrees/SM_Conifer_Tree_01` and `/Game/AIBiome/BakedTrees/SM_Deciduous_Tree_01`. The build placed the `trunk_contact` anchor.
+  - The build reported six gaps in `missing_asset_slots` without failing. Full visual sign-off across all five views remains pending until local Fab assets under `/Game/` fill `BoulderMeshes`, `FernMeshes`, `GrassMeshes`, `LitterMeshes`, `LeafMeshes` and `Ground`.
 
 ### Windows UE 5.9 verification in CodexBuilding
 
