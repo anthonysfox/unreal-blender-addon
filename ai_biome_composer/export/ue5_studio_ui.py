@@ -1019,9 +1019,16 @@ class StudioUI:
 
     def _import_new(self, pack_dir: str, new_level: bool, resolution: int, tier: str,
                     world_size: str = "Single Tile") -> None:
+        pipeline = _load_sibling("ue5_build_pipeline.py", "aibiome_build_pipeline_ui")
         try:
-            result = self.session.import_new(pack_dir, new_level=new_level, resolution=resolution, tier=tier,
-                                             world_size=world_size)
+            result = pipeline.import_biome_pack(
+                self.session,
+                pack_dir,
+                new_level=new_level,
+                resolution=resolution,
+                tier=tier,
+                world_size=world_size,
+            )
             self._scan(result["slug"])
             where = f"in a new level, {result['slug']}" if new_level else "in this level"
             self.say(f"{result['name']} is ready {where}. Now planting it with what this project has. The editor will pause again.")
@@ -1033,8 +1040,9 @@ class StudioUI:
 
     def _plant_new(self, message: str, slug: str, new_level: bool) -> None:
         """Dress a fresh landscape with the project's trees, plants and rocks, then save a level made for it."""
+        pipeline = _load_sibling("ue5_build_pipeline.py", "aibiome_build_pipeline_ui")
         try:
-            result = self.session.auto_discover_and_scatter({**(self._current_state() or {}), "slug": slug, "density_scale": 1.0})
+            result = pipeline.plant_biome_scatter(self.session, slug, self._current_state())
             missing = ", ".join(s.replace("Meshes", "").lower() for s in result.get("unsuited") or [])
             if missing:
                 message += f" Nothing in this project suits it for {missing}; Find Missing Assets can look for it."

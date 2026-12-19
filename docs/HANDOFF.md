@@ -1,8 +1,30 @@
-# AI Biome Composer — P0 handoff, 2026-12-19
+# AI Biome Composer — P1 handoff, 2026-12-19
 
-**P0 visual verification is complete. P1 is on hold.** Read AGENTS.md first.
+**P0 visual verification is complete. P1 (unified unattended build pipeline) is implemented offline on branch `p1-pipeline` and ready for Windows UE 5.9 verification. P2 has not started.** Read AGENTS.md first.
 Use low-usage mode. Prefer one local check, short failure summaries and targeted
 source lookups. Avoid autonomous review loops and subagents.
+
+## P1 summary (branch `p1-pipeline`, uncommitted)
+
+- Added `ai_biome_composer/export/ue5_build_pipeline.py` with the 10-stage linear coordinator (`preflight -> resolve -> generate_pack -> import_landscape -> materials_and_season -> pcg_scatter -> lighting -> validate -> preview -> save_recipe`), explicit async continuation chaining (never blocking Game Thread), mid-run level-change and superseded-job guards, pluggable no-op `validate`/`preview` hooks for P3, and compact result dict (`job_id`, `status`, `validation`, `missing_asset_slots`, `preview`, `recipe`, plus optional `failed_stage`/`error` on failure without overwriting previously saved recipes).
+- Delegated `StudioSession.generate_pack_async`, `prepare_scatter`, `watch_scatter`, and `auto_discover_and_scatter` in `ue5_studio_controller.py`, plus `StudioUI._import_new` and `_plant_new` in `ue5_studio_ui.py`, to `ue5_build_pipeline.py` as thin wrappers while keeping UI widget state on `StudioUI` and preserving all P0 reliability fixes.
+- Added offline unit tests in `tests/test_build_pipeline.py` and updated `docs/REPO_MAP.md`.
+
+## Windows UE 5.9 verification steps (`CodexBuilding`)
+
+After pulling/syncing branch `p1-pipeline` on Windows with `CodexBuilding` closed or before reloading the editor:
+
+```powershell
+python build_unreal_plugin.py --install "$HOME/OneDrive/Documents/Unreal Projects/CodexBuilding"
+```
+
+Then open `CodexBuilding` in UE 5.9 and run from the repository root with the viewport visible and idle:
+
+```powershell
+python tools/verify_ue5.py --p0
+```
+
+Optionally verify a live Studio tab Generate/Import/Scatter cycle on a test level (and confirm `StudioSession` / `StudioUI` buttons behave identically to P0).
 
 ## Current setup
 

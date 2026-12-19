@@ -1070,56 +1070,13 @@ class StudioSession:
 
     def auto_discover_and_scatter(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
         """Auto-discover StaticMeshes and surfaces under /Game/ and rebuild PCG scatter cleanly."""
-        import unreal
-
-        fab_wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_fab_wirer_ctrl")
-        wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_wirer_studio")
-
-        merged = {**default_studio_state(self.slug or "sunken_forest_relic"), **(state or {})}
-        _, slug = wirer.find_landscape(unreal, self.slug or merged["slug"])
-        self.slug = slug
-
-        classified, amounts, unsuited, skipped, season, spec = self._choose_meshes(slug)
-        assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
-        layers, _suits = self._surface_layers(spec, merged)
-        made = self._plant_looks(slug, classified, season) or {}
-        options: dict[str, dict[str, Any]] = {slot: {"density": amount} for slot, amount in amounts.items()}
-        for slot in PLANT_SLOTS:
-            own = {m: made[m] for m in classified.get(slot, []) if m in made}
-            if own:
-                options.setdefault(slot, {})["looks"] = own
-        if any("/megascans/" in m.lower() for m in classified.get("ScrubMeshes", [])):
-            options.setdefault("ScrubMeshes", {})["scale"] = assets.DEAD_BUSH_SCALE  # whole bushes, not branches
-        self._set_cover(slug, bool(classified.get("GrassMeshes")) and season != "dry", season, spec)
-        plan = fab_wirer.build_fab_wire_plan(
-            slug,
-            layers=layers,
-            slots=classified,
-            tree_proxy="TreeMeshes" not in skipped,
-            density_scale=float(merged["density_scale"]),
-            disable_foliage_nanite=True,
-            slot_options=options,
+        pipeline = _load_sibling("ue5_build_pipeline.py", "aibiome_build_pipeline_studio")
+        return pipeline.run_auto_discover_and_scatter(
+            self,
+            state,
+            default_state_fn=default_studio_state,
+            plant_slots=PLANT_SLOTS,
         )
-        res = fab_wirer.apply_fab_scene(unreal, plan, landscape_slug=slug, lighting=False, biome_spec=spec)
-
-        self._rebind_scatter(slug)
-        valley = self.rebuild_valley_detail(slug, density_scale=float(merged["density_scale"]))
-        distant = self._plant_hills(slug)
-        self.weather_on_ground(self.sky_state()["sky"])  # new materials start out dry
-        try:
-            self._apply_water_flow(slug)
-        except Exception:
-            pass
-        try:
-            self.make_walkable(slug)
-        except Exception:
-            pass
-        try:
-            self._ensure_fx(slug, spec)
-        except Exception:
-            pass
-        return {"slug": slug, "slot_counts": {k: len(v) for k, v in classified.items()}, "result": res,
-                "skipped": skipped, "unsuited": unsuited, "distant_trees": distant, "valley_detail": valley}
 
     def _choose_meshes(self, slug: str) -> tuple[dict[str, list[str]], dict[str, float], list[str], list[str], str | None, Any]:
         """(meshes per slot, amounts, slots without a match, slots left out, season, recipe) for this biome."""
@@ -1162,56 +1119,14 @@ class StudioSession:
 
     def prepare_scatter(self, on_ready: Callable[[str], None]) -> None:
         """Bake any PVE voxel trees and make plant materials over frames, then call ``on_ready(error)``."""
-        import unreal
-
-        wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_wirer_studio")
-        pve = _load_sibling("ue5_pve_trees.py", "aibiome_pve_trees_studio")
-        assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
-        state: dict[str, Any] = {"chosen": None, "wait": 0, "done": False}
-        handle: list[Any] = []
-
-        def _finish(error: str) -> None:
-            if handle:
-                unreal.unregister_slate_post_tick_callback(handle[0])
-            on_ready(error)
-
-        def _tick(_delta: float) -> None:
-            state["wait"] -= 1
-            if state["wait"] > 0:
-                return
-            if state["done"]:
-                _finish("")
-                return
-            try:
-                if state["chosen"] is None:
-                    _, slug = wirer.find_landscape(unreal, self.slug)
-                    picked = self._choose_meshes(slug)
-                    state["chosen"] = (slug, picked[0], picked[4])
-                state["done"] = self._plant_looks(*state["chosen"], seconds=PREPARE_SECONDS) is not None
-                state["wait"] = PREPARE_SETTLE_FRAMES if state["done"] else PREPARE_FRAMES
-            except Exception as exc:
-                _finish(str(exc) or type(exc).__name__)
-
-        def _start_looks() -> None:
-            handle.append(unreal.register_slate_post_tick_callback(_tick))
-
-        if not pve.is_pve_available(unreal):
-            _start_looks()
-            return
-
-        spec = (self.read_recipe(self.slug) or {}).get("spec") if self.slug else None
-        wants_conifer = assets.wants_conifers(spec) if spec else None
-
-        def _after_bake(baked: list[str], warnings: list[str], err: str) -> None:
-            for w in warnings:
-                unreal.log_warning(f"[AI Biome] PVE bake: {w}")
-            if err:
-                unreal.log_warning(f"[AI Biome] PVE bake skipped: {err}")
-            elif baked:
-                unreal.log(f"[AI Biome] Baked {len(baked)} PVE Nanite voxel trees into {pve.BAKED_TREES_FOLDER}.")
-            _start_looks()
-
-        pve.bake_pve_trees_async(unreal, _after_bake, wants_conifer=wants_conifer)
+        pipeline = _load_sibling("ue5_build_pipeline.py", "aibiome_build_pipeline_studio")
+        pipeline.prepare_scatter_async(
+            self,
+            on_ready,
+            prepare_seconds=PREPARE_SECONDS,
+            prepare_frames=PREPARE_FRAMES,
+            prepare_settle_frames=PREPARE_SETTLE_FRAMES,
+        )
 
     def _set_cover(self, slug: str, planted: bool, season: str | None, spec: dict[str, Any] | None) -> None:
         """Tint the biome's ground like its plants, so nothing changes where they stop being drawn."""
@@ -1485,55 +1400,17 @@ class StudioSession:
 
     def watch_scatter(self, slug: str, on_done: Callable[[int | None], None]) -> None:
         """Report confirmed instances, zero for generated partitioned graphs with unknown counts,
-        or None when placement could not be confirmed.
-
-        Unreal drops a generate request made in the same frame a new volume is set up, so the first
-        scatter of a biome would silently stay empty. Ask again when nothing has appeared after a while.
-        After a terrain swap PCG first runs on flat ground and redoes itself once the heights land, so
-        the count is only reported when it has held still.
-        """
-        import unreal
-
-        self._watch_id += 1
-        watch_id, started, retries = self._watch_id, time.monotonic(), list(SCATTER_RETRY_SECONDS)
-        handle: list[Any] = []
-        steady: list[Any] = [None, started]
-
-        def _tick(_delta: float) -> None:
-            now = time.monotonic()
-            elapsed = now - started
-            result: int | None = None
-            if watch_id == self._watch_id:
-                try:
-                    comp, generated, count = self._scatter_status(slug)
-                    # Partitioned ISMs live on shared cell actors. Counting all cells would
-                    # attribute unrelated graphs to this biome. Report generation only.
-                    partitioned = False
-                    if generated and not count and hasattr(comp, "get_editor_property"):
-                        try:
-                            partitioned = bool(comp.get_editor_property("is_component_partitioned"))
-                        except Exception:
-                            pass
-                    if comp is not None and (not generated or (not count and not partitioned)):
-                        steady[:] = [None, now]
-                        if not generated and retries and elapsed >= retries[0]:
-                            retries.pop(0)
-                            unreal.get_editor_subsystem(unreal.PCGEditorSubsystem).execute_graph_instance(comp)
-                        if elapsed < SCATTER_GIVE_UP_SECONDS:
-                            return
-                    if generated and (count > 0 or partitioned):
-                        if steady[0] != count:
-                            steady[:] = [count, now]
-                        if now - steady[1] < SCATTER_SETTLE_SECONDS and elapsed < SCATTER_GIVE_UP_SECONDS:
-                            return
-                        result = count
-                except Exception as exc:
-                    unreal.log_warning(f"[AI Biome] Scatter watch failed: {exc}")
-            unreal.unregister_slate_post_tick_callback(handle[0])
-            if watch_id == self._watch_id:
-                on_done(result)
-
-        handle.append(unreal.register_slate_post_tick_callback(_tick))
+        or None when placement could not be confirmed."""
+        pipeline = _load_sibling("ue5_build_pipeline.py", "aibiome_build_pipeline_studio")
+        pipeline.watch_scatter_async(
+            self,
+            slug,
+            on_done,
+            retry_seconds=SCATTER_RETRY_SECONDS,
+            give_up_seconds=SCATTER_GIVE_UP_SECONDS,
+            settle_seconds=SCATTER_SETTLE_SECONDS,
+            monotonic=time.monotonic,
+        )
 
     # -- levels and recipes --
 
@@ -2182,29 +2059,25 @@ class StudioSession:
         on_done: Callable[[str, str], None] | None = None,
     ) -> None:
         """Build a UE5 Landscape Pack in a background Python: the editor's own with NumPy, else Blender's."""
-        import unreal
-
-        py_exe, numpy_path = editor_numpy_python()
-        py_exe = py_exe or find_numpy_python() or ""
-        if not py_exe:
-            if on_done:
-                on_done("", "No Python executable with NumPy found.")
-            return
-        repo_root = str(Path(__file__).resolve().parents[2])
-        saved = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())
-        target_root = out_root or str(Path(saved) / "AIBiome" / "packs")
-        wp_plan = _load_sibling("ue5_world_partition.py", "aibiome_world_partition_studio").plan_world_partition(world_size)
-        size_m = float(wp_plan["extent_cm"]) / 100.0 if wp_plan.get("world_partition") else None
-        cmd = build_native_pack_command(py_exe, repo_root, target_root, prompt=prompt, preset=preset,
-                                        resolution=resolution, tier=tier, spec_path=spec_path, change=change,
-                                        seed=seed, size_m=size_m)
-        env = native_pack_environment(api_key, python_path=numpy_path)
-
-        def _built(found: str, error: str) -> None:
-            if on_done:
-                on_done("" if error else found or target_root, error)
-
-        self._run_background(cmd, repo_root, env, r"->\s*(.+)$", _built)
+        pipeline = _load_sibling("ue5_build_pipeline.py", "aibiome_build_pipeline_studio")
+        pipeline.start_pack_generation(
+            self,
+            prompt=prompt,
+            preset=preset,
+            out_root=out_root,
+            resolution=resolution,
+            tier=tier,
+            world_size=world_size,
+            api_key=api_key,
+            spec_path=spec_path,
+            change=change,
+            seed=seed,
+            on_done=on_done,
+            editor_python_fn=editor_numpy_python,
+            find_python_fn=find_numpy_python,
+            build_cmd_fn=build_native_pack_command,
+            env_fn=native_pack_environment,
+        )
 
     def _run_background(self, cmd: list[str], cwd: str, env: dict[str, str], pattern: str,
                         on_done: Callable[[str, str], None]) -> None:
