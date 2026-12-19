@@ -48,6 +48,7 @@ DEFAULT_SCATTER_SETTLE_SECONDS = 3.0
 DEFAULT_PREPARE_SECONDS = 1.5
 DEFAULT_PREPARE_FRAMES = 4
 DEFAULT_PREPARE_SETTLE_FRAMES = 60
+DEFAULT_PREPARE_TIMEOUT_SECONDS = 300.0
 DEFAULT_PLANT_SLOTS = (
     "TreeMeshes",
     "ShrubMeshes",
@@ -292,6 +293,9 @@ class BuildPipeline:
                         return f"Active level changed mid-run: '{slug}' is no longer in the open level."
             return None
 
+        ctx["_guard_error"] = _guard_error
+        ctx["_cancel"] = lambda stage, msg: _finish("cancelled", failed_stage=stage, error=msg)
+
         def _invoke_callable(
             fn: Callable[..., Any],
             stage: str,
@@ -348,7 +352,11 @@ class BuildPipeline:
                 elif stage == "save_recipe" and isinstance(output, dict):
                     ctx["recipe"] = output
                 if on_stage is not None:
-                    on_stage(stage, ctx)
+                    try:
+                        on_stage(stage, ctx)
+                    except Exception as exc:
+                        _finish("failed", failed_stage=stage, error=str(exc) or type(exc).__name__)
+                        return
                 _run_stage(index + 1)
 
             def _fail(error_msg: str) -> None:
@@ -527,9 +535,64 @@ class BuildPipeline:
         session = ctx["session"]
         slug = ctx["slug"]
         req = ctx["request"]
+        guard_fn = ctx.get("_guard_error")
+        cancel_fn = ctx.get("_cancel")
+
+        def _guard_msg() -> str | None:
+            return guard_fn("pcg_scatter") if callable(guard_fn) else None
+
+        def _is_valid() -> bool:
+            return _guard_msg() is None
+
+        def _cancel_if_invalid() -> bool:
+            msg = _guard_msg()
+            if msg:
+                if callable(cancel_fn):
+                    cancel_fn("pcg_scatter", msg)
+                else:
+                    fail(msg)
+                return True
+            return False
+
+        def _call_with_validity(fn: Callable[..., Any], *args: Any) -> None:
+            accepts_is_valid = False
+            try:
+                sig = inspect.signature(fn)
+                accepts_is_valid = "is_valid" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                pass
+            had_guard = hasattr(session, "_pipeline_is_valid")
+            prev_guard = getattr(session, "_pipeline_is_valid", None)
+            set_ok = False
+            try:
+                setattr(session, "_pipeline_is_valid", _is_valid)
+                set_ok = True
+            except Exception:
+                pass
+            try:
+                if accepts_is_valid:
+                    fn(*args, is_valid=_is_valid)
+                else:
+                    fn(*args)
+            finally:
+                if set_ok:
+                    if had_guard:
+                        setattr(session, "_pipeline_is_valid", prev_guard)
+                    else:
+                        try:
+                            delattr(session, "_pipeline_is_valid")
+                        except Exception:
+                            pass
 
         def _after_watch(count: int | None) -> None:
+            if _cancel_if_invalid():
+                return
             ctx["scatter_count"] = count
+            if count is None:
+                fail("PCG scatter completion could not be confirmed.")
+                return
             done({
                 "slug": slug,
                 "count": count,
@@ -538,6 +601,8 @@ class BuildPipeline:
             })
 
         def _after_prepare(error: str) -> None:
+            if _cancel_if_invalid():
+                return
             if error:
                 fail(f"Could not prepare scatter assets: {error}")
                 return
@@ -553,13 +618,13 @@ class BuildPipeline:
             )
             watch_fn = getattr(session, "watch_scatter", None)
             if callable(watch_fn):
-                watch_fn(slug, _after_watch)
+                _call_with_validity(watch_fn, slug, _after_watch)
             else:
                 _after_watch(None)
 
         prepare_fn = getattr(session, "prepare_scatter", None)
         if callable(prepare_fn):
-            prepare_fn(_after_prepare)
+            _call_with_validity(prepare_fn, _after_prepare)
         else:
             _after_prepare("")
 
@@ -674,23 +739,45 @@ def prepare_scatter_async(
     prepare_seconds: float = DEFAULT_PREPARE_SECONDS,
     prepare_frames: int = DEFAULT_PREPARE_FRAMES,
     prepare_settle_frames: int = DEFAULT_PREPARE_SETTLE_FRAMES,
+    prepare_timeout_seconds: float = DEFAULT_PREPARE_TIMEOUT_SECONDS,
+    monotonic: Callable[[], float] | None = None,
+    is_valid: Callable[[], bool] | None = None,
 ) -> None:
     """Bake any PVE voxel trees and build plant materials across Slate frames, then call ``on_ready(error)``."""
     import unreal
 
+    clock = monotonic or time.monotonic
+    validity_guard = is_valid if is_valid is not None else getattr(session, "_pipeline_is_valid", None)
     wirer = _load_sibling("ue5_fab_wirer.py", "aibiome_wirer_studio")
     pve = _load_sibling("ue5_pve_trees.py", "aibiome_pve_trees_studio")
     assets = _load_sibling("ue5_biome_assets.py", "aibiome_assets_studio")
-    state: dict[str, Any] = {"chosen": None, "wait": 0, "done": False}
+    state: dict[str, Any] = {"chosen": None, "wait": 0, "done": False, "started": None, "finished": False}
     handle: list[Any] = []
 
     def _finish(error: str) -> None:
+        if state["finished"]:
+            return
+        state["finished"] = True
         if handle:
             unreal.unregister_slate_post_tick_callback(handle[0])
             handle.clear()
         on_ready(error)
 
+    def _is_cancelled() -> bool:
+        if validity_guard is None:
+            return False
+        try:
+            return not bool(validity_guard())
+        except Exception:
+            return True
+
     def _tick(_delta: float) -> None:
+        if _is_cancelled():
+            _finish("Build cancelled.")
+            return
+        if state["started"] is not None and clock() - state["started"] >= prepare_timeout_seconds:
+            _finish("Scatter preparation timed out.")
+            return
         state["wait"] -= 1
         if state["wait"] > 0:
             return
@@ -708,6 +795,10 @@ def prepare_scatter_async(
             _finish(str(exc) or type(exc).__name__)
 
     def _start_looks() -> None:
+        if _is_cancelled():
+            _finish("Build cancelled.")
+            return
+        state["started"] = clock()
         handle.append(unreal.register_slate_post_tick_callback(_tick))
 
     if not pve.is_pve_available(unreal):
@@ -738,17 +829,47 @@ def watch_scatter_async(
     give_up_seconds: float = DEFAULT_SCATTER_GIVE_UP_SECONDS,
     settle_seconds: float = DEFAULT_SCATTER_SETTLE_SECONDS,
     monotonic: Callable[[], float] | None = None,
+    is_valid: Callable[[], bool] | None = None,
 ) -> None:
     """Watch PCG scatter completion via Slate post-tick and report count, 0 (partitioned), or None."""
     import unreal
 
     clock = monotonic or time.monotonic
+    validity_guard = is_valid if is_valid is not None else getattr(session, "_pipeline_is_valid", None)
+
+    def _is_cancelled() -> bool:
+        if validity_guard is None:
+            return False
+        try:
+            return not bool(validity_guard())
+        except Exception:
+            return True
+
+    if _is_cancelled():
+        on_done(None)
+        return
+
     session._watch_id += 1
     watch_id, started, retries = session._watch_id, clock(), list(retry_seconds)
     handle: list[Any] = []
     steady: list[Any] = [None, started]
+    finished = False
+
+    def _finish(result: int | None, *, notify: bool) -> None:
+        nonlocal finished
+        if finished:
+            return
+        finished = True
+        if handle:
+            unreal.unregister_slate_post_tick_callback(handle[0])
+            handle.clear()
+        if notify:
+            on_done(result)
 
     def _tick(_delta: float) -> None:
+        if _is_cancelled():
+            _finish(None, notify=True)
+            return
         now = clock()
         elapsed = now - started
         result: int | None = None
@@ -776,9 +897,7 @@ def watch_scatter_async(
                     result = count
             except Exception as exc:
                 unreal.log_warning(f"[AI Biome] Scatter watch failed: {exc}")
-        unreal.unregister_slate_post_tick_callback(handle[0])
-        if watch_id == session._watch_id:
-            on_done(result)
+        _finish(result, notify=(watch_id == session._watch_id or validity_guard is not None))
 
     handle.append(unreal.register_slate_post_tick_callback(_tick))
 

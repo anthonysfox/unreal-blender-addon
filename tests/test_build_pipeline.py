@@ -388,6 +388,201 @@ class TestBuildPipeline(unittest.TestCase):
         ui._report_scatter.assert_called_once()
         ui._set_generating.assert_called_once_with(False)
 
+    def test_cancelled_and_superseded_prepare_and_watch_unregister_and_finalize_once(self) -> None:
+        # Part A: Cancelled during prepare_scatter_async unregisters tick, skips scene mutation, finalizes once.
+        ticks: dict[int, Callable[[float], None]] = {}
+        unregistered: list[int] = []
+        next_handle = [0]
+
+        fake_unreal = Mock()
+        fake_unreal.register_slate_post_tick_callback.side_effect = lambda cb: (
+            next_handle.__setitem__(0, next_handle[0] + 1) or ticks.__setitem__(next_handle[0], cb) or next_handle[0]
+        )
+        fake_unreal.unregister_slate_post_tick_callback.side_effect = lambda h: (
+            unregistered.append(h),
+            ticks.pop(h, None),
+        )
+
+        fake_wirer = Mock()
+        fake_wirer.find_landscape.return_value = (object(), "alpine_lake")
+        fake_pve = Mock()
+        fake_pve.is_pve_available.return_value = False
+        fake_assets = Mock()
+
+        def _fake_sibling(filename: str, _mod_name: str) -> Any:
+            return {
+                "ue5_fab_wirer.py": fake_wirer,
+                "ue5_pve_trees.py": fake_pve,
+                "ue5_biome_assets.py": fake_assets,
+            }[filename]
+
+        class _SlateSession(_StubSession):
+            def __init__(self) -> None:
+                super().__init__(async_mode=False)
+                self._watch_id = 0
+
+            def _choose_meshes(self, _slug: str) -> tuple[Any, ...]:
+                return ({}, {}, [], [], "summer", {})
+
+            def _plant_looks(self, *_args: Any, **_kwargs: Any) -> Any:
+                return None
+
+            def _scatter_status(self, _slug: str) -> tuple[Any, bool, int]:
+                return (object(), False, 0)
+
+            def prepare_scatter(self, on_ready: Callable[[str], None]) -> None:
+                self.calls.append(("prepare_scatter", self.slug))
+                pipeline_mod.prepare_scatter_async(self, on_ready, prepare_frames=1, monotonic=lambda: 0.0)
+
+            def watch_scatter(self, slug: str, on_done: Callable[[int | None], None]) -> None:
+                self.calls.append(("watch_scatter", slug))
+                pipeline_mod.watch_scatter_async(self, slug, on_done, monotonic=lambda: 0.0)
+
+        with patch.dict(sys.modules, {"unreal": fake_unreal}), patch.object(
+            pipeline_mod, "_load_sibling", side_effect=_fake_sibling
+        ):
+            session = _SlateSession()
+            finished_prep: list[dict[str, Any]] = []
+            pipe = pipeline_mod.BuildPipeline()
+            pipe.run(session, preset="ALPINE_LAKE", job_id="job_prep_cancel", on_done=finished_prep.append)
+
+            self.assertEqual(len(ticks), 1)
+            prep_handle = next(iter(ticks))
+            pipe.cancel_active()
+            ticks[prep_handle](0.016)
+
+            self.assertEqual(unregistered, [prep_handle])
+            self.assertEqual(ticks, {})
+            self.assertNotIn("auto_discover_and_scatter", [c[0] for c in session.calls])
+            self.assertEqual(len(finished_prep), 1)
+            self.assertEqual(finished_prep[0]["status"], "cancelled")
+
+            # Part B: Superseded during watch_scatter_async unregisters tick and finalizes old job once.
+            session2 = _SlateSession()
+            session2.prepare_scatter = lambda on_ready: on_ready("")  # type: ignore[method-assign]
+            finished_watch_1: list[dict[str, Any]] = []
+            finished_watch_2: list[dict[str, Any]] = []
+            pipe2 = pipeline_mod.BuildPipeline()
+            pipe2.run(session2, preset="ALPINE_LAKE", job_id="job_watch_1", on_done=finished_watch_1.append)
+
+            self.assertEqual(len(ticks), 1)
+            watch_handle_1 = next(iter(ticks))
+            # Start a second job on the same pipeline + session, superseding both job_seq and _watch_id.
+            pipe2.run(session2, preset="ALPINE_LAKE", job_id="job_watch_2", on_done=finished_watch_2.append)
+            self.assertEqual(len(ticks), 2)
+
+            ticks[watch_handle_1](0.016)
+            self.assertIn(watch_handle_1, unregistered)
+            self.assertNotIn(watch_handle_1, ticks)
+            self.assertEqual(len(finished_watch_1), 1)
+            self.assertEqual(finished_watch_1[0]["status"], "cancelled")
+            self.assertEqual(finished_watch_2, [])
+
+    def test_unconfirmed_scatter_fails_while_partitioned_zero_succeeds(self) -> None:
+        # Unconfirmed scatter (None) must fail pcg_scatter and not advance downstream.
+        session_none = _StubSession(async_mode=False)
+        session_none.scatter_count = None
+        seen_none: list[str] = []
+        pipe = pipeline_mod.BuildPipeline()
+
+        failed = pipe.run_sync(
+            session_none,
+            preset="ALPINE_LAKE",
+            on_stage=lambda stage, _ctx: seen_none.append(stage),
+        )
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["failed_stage"], "pcg_scatter")
+        self.assertEqual(
+            seen_none,
+            ["preflight", "resolve", "generate_pack", "import_landscape", "materials_and_season"],
+        )
+        self.assertNotIn("save_level", [c[0] for c in session_none.calls])
+
+        # Partitioned completion (0) must remain a valid success.
+        session_zero = _StubSession(async_mode=False)
+        session_zero.scatter_count = 0
+        seen_zero: list[str] = []
+        succeeded = pipe.run_sync(
+            session_zero,
+            preset="ALPINE_LAKE",
+            on_stage=lambda stage, _ctx: seen_zero.append(stage),
+        )
+        self.assertEqual(succeeded["status"], "succeeded")
+        self.assertEqual(tuple(seen_zero), pipeline_mod.PIPELINE_STAGES)
+        self.assertIn("save_level", [c[0] for c in session_zero.calls])
+
+    def test_prepare_scatter_async_deadline_unregisters_and_reports_timeout(self) -> None:
+        ticks: dict[int, Callable[[float], None]] = {}
+        unregistered: list[int] = []
+        now = [0.0]
+
+        fake_unreal = Mock()
+        fake_unreal.register_slate_post_tick_callback.side_effect = lambda cb: (ticks.__setitem__(1, cb) or 1)
+        fake_unreal.unregister_slate_post_tick_callback.side_effect = lambda h: (
+            unregistered.append(h),
+            ticks.pop(h, None),
+        )
+
+        fake_wirer = Mock()
+        fake_wirer.find_landscape.return_value = (object(), "alpine_lake")
+        fake_pve = Mock()
+        fake_pve.is_pve_available.return_value = False
+        fake_assets = Mock()
+
+        def _fake_sibling(filename: str, _mod_name: str) -> Any:
+            return {
+                "ue5_fab_wirer.py": fake_wirer,
+                "ue5_pve_trees.py": fake_pve,
+                "ue5_biome_assets.py": fake_assets,
+            }[filename]
+
+        session = Mock()
+        session.slug = "alpine_lake"
+        session._pipeline_is_valid = None
+        session._choose_meshes.return_value = ({}, {}, [], [], "summer", {})
+        session._plant_looks.return_value = None
+
+        errors: list[str] = []
+        with patch.dict(sys.modules, {"unreal": fake_unreal}), patch.object(
+            pipeline_mod, "_load_sibling", side_effect=_fake_sibling
+        ):
+            pipeline_mod.prepare_scatter_async(
+                session,
+                errors.append,
+                prepare_frames=2,
+                prepare_timeout_seconds=10.0,
+                monotonic=lambda: now[0],
+            )
+            self.assertIn(1, ticks)
+            ticks[1](0.016)
+            self.assertEqual(errors, [])
+
+            now[0] = 10.5
+            ticks[1](0.016)
+
+        self.assertEqual(unregistered, [1])
+        self.assertEqual(ticks, {})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("timed out", errors[0].lower())
+
+    def test_on_stage_callback_exception_fails_job_instead_of_stranding(self) -> None:
+        session = _StubSession(async_mode=False)
+        seen_stages: list[str] = []
+        pipe = pipeline_mod.BuildPipeline()
+
+        def _boom(stage: str, _ctx: dict[str, Any]) -> None:
+            seen_stages.append(stage)
+            if stage == "import_landscape":
+                raise RuntimeError("UI stage listener crashed")
+
+        result = pipe.run_sync(session, preset="ALPINE_LAKE", on_stage=_boom)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["failed_stage"], "import_landscape")
+        self.assertEqual(result["error"], "UI stage listener crashed")
+        self.assertEqual(seen_stages, ["preflight", "resolve", "generate_pack", "import_landscape"])
+        self.assertIsNone(pipe.active_job_id)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,7 +68,10 @@ def _load_sibling(filename: str, module_name: str):
         sys.path.insert(0, str(python_root))
 
     # Register parent package so `from ..core...` and `from .ue5_...` resolve
-    importlib.import_module("ai_biome_composer.export")
+    try:
+        importlib.import_module("ai_biome_composer.export")
+    except Exception:
+        pass
 
     path = export_dir / filename
     spec = importlib.util.spec_from_file_location(module_name, str(path))
