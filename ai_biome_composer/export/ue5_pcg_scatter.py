@@ -35,7 +35,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-SCATTER_BUILD_VERSION = "21"
+SCATTER_BUILD_VERSION = "23"
 SOLID_SLOTS = {"TreeMeshes", "CliffMeshes", "BoulderMeshes", "DeadwoodMeshes"}
 MACRO_SLOTS = ("TreeMeshes", "CliffMeshes", "BoulderMeshes")
 MICRO_SLOTS = (
@@ -347,7 +347,7 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
                  flow_mask: str | None = None,
                  talus_mask: str | None = None,
                  graph_name_override: str | None = None,
-                 micro_only: bool = False) -> dict[str, Any]:
+                 micro_only: bool = False, partitioned: bool = False) -> dict[str, Any]:
     """Everything the graph builder needs, as plain data (also hashed into the signature).
 
     ``slots`` maps slot name -> {"entries": [(mesh, weight)], "proxy": bool}. Empty slots are dropped.
@@ -360,6 +360,10 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
         if not entries:
             continue
         rule = dict(active_rules[slot])
+        depth = info.get("plant_depth")
+        if slot == "PlantMeshes" and depth is not None:
+            rule.update(sink=(depth, depth), upright=False, tilt_deg=0.0,
+                        gap_layers=((0.012, 135.0, 0.7, 1.4),))
         if is_micro_slot(slot):
             rule["affect_distance_field"] = False
             cull = rule.get("cull_distance") or (0, 0)
@@ -367,6 +371,7 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
                 rule["cull_distance"] = MICRO_DEFAULT_CULL_DISTANCE
         share = max(0.0, float(info.get("density", 1.0)))
         rule["density"] = round(rule["density"] * share * max(0.0, float(density_scale)), 6)
+        rule["extent"] = max(rule["extent"], float(info.get("min_extent", 0.0)))
         proxy = bool(info.get("proxy"))
         if proxy:
             rule["scale"] = TREE_PROXY_SCALE
@@ -376,14 +381,23 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
         rule["avoid_path"] = rule["avoid_path"] and bool(path_mask)
         rule["avoid_water"] = rule["avoid_water"] and water_z_cm is not None
         tiers = rule.pop("tiers", None) or ((1.0, *rule["cull_distance"]),)
-        extra = {"slot_density": share, "looks": dict(info.get("looks") or {}),
+        extra = {**({"plant_depth": depth} if depth is not None else {}),
+                 "slot_density": share, "looks": dict(info.get("looks") or {}),
                  "slot_scale": list(info["scale"]) if info.get("scale") else None, "gap_seed": rule["seed"]}
         for k, (part, start, end) in enumerate(tiers):
             branches.append({"slot": slot, "entries": entries, "proxy": proxy, **rule, **extra, "cull_distance": (start, end),
                              "density": round(rule["density"] * part, 6), "seed": rule["seed"] + 17 * k})
+        if slot == "PlantMeshes" and depth is not None and water_z_cm is not None and not (partitioned or micro_only):
+            # Fill dry banks inside the near cull tier. Leave open pockets between
+            # drifts and use smaller sampler bounds for the closely spaced stems.
+            branches.append({**branches[-len(tiers)], "shore_top_cm": water_z_cm + 350.0,
+                             "density": rule["density"] * 2.0, "extent": rule["extent"] * 0.55,
+                             "seed": rule["seed"] + 101, "gap_seed": rule["seed"] + 311,
+                             "gap_layers": ((0.045, 175.0, 0.75, 1.55),)})
     gname = graph_name_override or graph_name(slug)
     plan = {
         "version": SCATTER_BUILD_VERSION,
+        "partitioned": partitioned or micro_only,
         "slug": slug,
         "biome_id": biome_id,
         "tag": f"{ACTOR_TAG_PREFIX}{slug}",
@@ -427,7 +441,9 @@ def slots_from_nodes(nodes: list[tuple[str, Any]]) -> dict[str, dict[str, Any]]:
 def slots_record(plan: dict[str, Any]) -> str:
     return json.dumps({"density": plan["density_scale"],
                        "slots": {b["slot"]: {"entries": b["entries"], "proxy": b["proxy"], "density": b["slot_density"],
-                                             "looks": b["looks"], "scale": b["slot_scale"]} for b in plan["branches"]}})
+                                             "looks": b["looks"], "scale": b["slot_scale"],
+                                             **({"plant_depth": b["plant_depth"]} if "plant_depth" in b else {})}
+                                 for b in plan["branches"]}})
 
 
 def slots_from_record(raw: str) -> tuple[dict[str, dict[str, Any]], float] | None:
@@ -437,7 +453,8 @@ def slots_from_record(raw: str) -> tuple[dict[str, dict[str, Any]], float] | Non
     data = json.loads(str(raw))
     return ({slot: {"entries": [(str(m), int(w)) for m, w in info["entries"]], "proxy": bool(info["proxy"]),
                     "density": float(info.get("density", 1.0)), "looks": dict(info.get("looks") or {}),
-                    "scale": tuple(info["scale"]) if info.get("scale") else None}
+                    "scale": tuple(info["scale"]) if info.get("scale") else None,
+                    **({"plant_depth": float(info["plant_depth"])} if "plant_depth" in info else {})}
              for slot, info in data["slots"].items()}, float(data["density"]))
 
 
@@ -659,7 +676,9 @@ def _wire_branch_pipeline(
         for d in diffs:
             g.edge(d, diff, "Differences")
         keep, _ = g.node("PCGDensityFilterSettings", 3, row, lower_bound=PATH_KEEP_THRESHOLD, upper_bound=1.0)
-        g.edge(diff, keep, "In")
+        points, _ = g.node("PCGCollapseSettings", 2.5, row)
+        g.edge(diff, points, "In")
+        g.edge(points, keep, "In")
         current = keep
     n2d, _ = g.node("PCGNormalToDensitySettings", 4, row, normal=unreal.Vector(0.0, 0.0, 1.0), offset=0.0,
                     strength=1.0, density_mode=_enum(unreal, "PCGNormalToDensityMode", "SET"))
@@ -858,11 +877,16 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
             continue
         extra_list = [n for n, use in ((path_tex, br["avoid_path"]), (border, br["slot"] in THINNED_SLOTS))
                       if n is not None and use]
+        if "shore_top_cm" in br and plan["z_range_cm"][1] > br["shore_top_cm"]:
+            extra_list.append(_make_z_box(unreal, g, br["shore_top_cm"], plan["z_range_cm"][1] + 1000.0, r + 0.5))
         if corridor_exclusion is not None and br["slot"] in ("TreeMeshes", "ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes"):
             extra_list.append(corridor_exclusion)
         if canopy_node is not None and br.get("canopy_suppress"):
             extra_list.append(canopy_node)
-        pts_out = _wire_branch_pipeline(unreal, g, landscape, None, water_box, tuple(extra_list), br, materials, r, unbounded=True)
+        # Unbounded sampling repeats the entire landscape in each partition cell.
+        bounds = graph.get_input_node() if plan.get("partitioned") else None
+        pts_out = _wire_branch_pipeline(unreal, g, landscape, bounds, water_box, tuple(extra_list), br,
+                                        materials, r, unbounded=bounds is None)
         if br["slot"] == "TreeMeshes" and pts_out is not None and canopy_node is None:
             bm_cls = getattr(unreal, "PCGBoundsModifierSettings", None)
             if bm_cls is not None:
@@ -907,7 +931,9 @@ def _seated_branch(unreal: Any, g: _PCG, br: dict[str, Any], mesh: str, places: 
         g.edge(source, diff, "Source")
         g.edge(path_tex, diff, "Differences")
         keep, _ = g.node("PCGDensityFilterSettings", 3, row, lower_bound=PATH_KEEP_THRESHOLD, upper_bound=1.0)
-        g.edge(diff, keep, "In")
+        points, _ = g.node("PCGCollapseSettings", 2.5, row)
+        g.edge(diff, points, "In")
+        g.edge(points, keep, "In")
         source = keep
     _spawner(unreal, g, br, [(mesh, WEIGHT_UNIT)], {mesh: material} if material else {}, source, row)
 
@@ -978,7 +1004,9 @@ def ensure_scatter_graph(unreal: Any, plan: dict[str, Any], force: bool = False)
     count = _build_graph(unreal, graph, plan)
     eal.set_metadata_tag(graph, SIGNATURE_TAG, plan["signature"])
     eal.set_metadata_tag(graph, SLOTS_TAG, slots_record(plan))
-    eal.save_loaded_asset(graph, False)
+    if not eal.save_loaded_asset(graph, False):
+        eal.remove_metadata_tag(graph, SIGNATURE_TAG)
+        raise RuntimeError(f"Could not save rebuilt scatter graph {plan['graph']}")
     _log(f"Built {plan['graph']} v{SCATTER_BUILD_VERSION} ({count} slot branches).")
     return graph, True
 
@@ -990,7 +1018,14 @@ def read_scatter_slots(unreal: Any, slug: str) -> dict[str, dict[str, Any]]:
         return {}
     record = slots_from_record(unreal.EditorAssetLibrary.get_metadata_tag(unreal.EditorAssetLibrary.load_asset(path), SLOTS_TAG))
     if record:
-        return record[0]
+        slots = record[0]
+        detail = f"{graph_folder(slug)}/{ground_detail_graph_name(slug)}"
+        if unreal.EditorAssetLibrary.does_asset_exist(detail):
+            asset = unreal.EditorAssetLibrary.load_asset(detail)
+            micro = slots_from_record(unreal.EditorAssetLibrary.get_metadata_tag(asset, SLOTS_TAG))
+            if micro:
+                slots.update(micro[0])
+        return slots
     nodes: list[tuple[str, Any]] = []
     for node in unreal.EditorAssetLibrary.load_asset(path).get_editor_property("nodes"):
         settings = node.get_settings()
@@ -1056,7 +1091,8 @@ def enable_editor_viewport_generation_source(unreal: Any) -> bool:
                 actor.set_editor_property(prop, True)
                 return True
             except Exception as exc:
-                _log(f"PCG warning: PCGWorldActor.{prop} failed ({exc}).")
+                last_error = exc
+        _log(f"PCG warning: could not enable viewport generation ({last_error}).")
         return False
     _log("PCG warning: no PCGWorldActor found in level to enable editor viewport generation source.")
     return False
@@ -1067,12 +1103,16 @@ def _configure_runtime_generation_radius(comp: Any, radius_cm: float) -> None:
     try:
         radii = comp.get_editor_property("generation_radii")
         if radii is not None:
-            for field in ("generation_radius", "generation_radius_400", "generation_radius_800", "generation_radius_1600"):
-                try:
-                    radii.set_editor_property(field, float(radius_cm))
-                except Exception as exc:
-                    _log(f"PCG warning: generation_radii.{field} failed ({exc}).")
+            # UE 5.9 exposes PerQualityLevelFloat; GenerationRadius6400 is protected.
+            if hasattr(radii, "radius6400"):
+                for field in ("radius6400", "radius12800"):
+                    value = radii.get_editor_property(field)
+                    value.set_editor_property("default", float(radius_cm))
+                    radii.set_editor_property(field, value)
+            else:
+                radii.set_editor_property("generation_radius", float(radius_cm))
             comp.set_editor_property("generation_radii", radii)
+            comp.set_editor_property("override_generation_radii", True)
             return
     except Exception as exc:
         _log(f"PCG warning: generation_radii not set ({exc}).")
@@ -1161,7 +1201,10 @@ def ensure_ground_detail_volume(
     except Exception as exc:
         _log(f"PCG warning: ground detail is_component_partitioned failed ({exc}).")
     try:
-        comp.set_editor_property("generation_trigger", _enum(unreal, "PCGComponentGenerationTrigger", "GENERATE_AT_RUNTIME"))
+        runtime = _enum(unreal, "PCGComponentGenerationTrigger", "GENERATE_AT_RUNTIME")
+        # UE's property change handler cleans local runtime cells even on reassignment.
+        if comp.get_editor_property("generation_trigger") != runtime:
+            comp.set_editor_property("generation_trigger", runtime)
     except Exception as exc:
         _log(f"PCG warning: ground detail generation_trigger failed ({exc}).")
     _configure_runtime_generation_radius(comp, radius_cm)
@@ -1173,21 +1216,19 @@ def ensure_ground_detail_volume(
 
 
 def generate(unreal: Any, volume: Any) -> dict[str, Any]:
-    """Clean up and regenerate the volume's PCG component; count spawned instances."""
+    """Request regeneration and report the instances currently present on the volume."""
     comp = volume.get_editor_property("pcg_component")
     result: dict[str, Any] = {"generated": False}
-    try:
-        comp.cleanup(True)
-    except Exception:
-        pass
     try:
         sub_cls = getattr(unreal, "PCGEditorSubsystem", None)
         sub = unreal.get_editor_subsystem(sub_cls) if sub_cls is not None else None
         if sub is not None and hasattr(sub, "execute_graph_instance"):
-            sub.execute_graph_instance(comp)
-            if hasattr(sub, "wait_for_graph_instance"):
-                sub.wait_for_graph_instance(comp)
-            result["generated"] = True
+            request = sub.execute_graph_instance(comp)
+            if request.is_complete and request.error:
+                raise RuntimeError(request.error)
+            # This schedules forced regeneration. Cleanup is also asynchronous
+            # and can remove the replacement instances if submitted alongside it.
+            result["pending"] = True
         elif hasattr(comp, "generate_local"):
             comp.generate_local(True)
             result["generated"] = True
@@ -1220,7 +1261,7 @@ def generate(unreal: Any, volume: Any) -> dict[str, Any]:
                     mesh = c.get_editor_property("static_mesh")
                     key = mesh.get_path_name() if mesh else "None"
                     counts[key] = counts.get(key, 0) + int(c.get_instance_count())
-        if not counts and hasattr(unreal, "register_slate_post_tick_callback"):
+        if not counts and not result.get("pending") and hasattr(unreal, "register_slate_post_tick_callback"):
             pending = getattr(generate, "_pending", [])
             handle_box: list[Any] = []
 

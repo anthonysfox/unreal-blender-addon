@@ -351,8 +351,8 @@ def describe_export_support(support: Any) -> dict[str, Any]:
             "Nanite Foliage" if not foliage else "Nanite Voxels"
         )
         warning = (
-            f"{missing} disabled in Project Settings -> Rendering; "
-            "enable both and restart Unreal for crisp distant voxel trees."
+            f"{missing} unavailable. Enable Nanite Foliage (Experimental) in "
+            "Project Settings > Rendering and restart Unreal for foliage assemblies and voxels."
         )
     return {
         "nanite_supported": nanite,

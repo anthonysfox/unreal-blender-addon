@@ -304,7 +304,11 @@ def load_optional_module(search_dir: Path | None, file_name: str) -> Any | None:
     path = (Path(search_dir) if search_dir else default_pack_dir()) / file_name
     if not path.is_file():
         return None
-    spec = importlib.util.spec_from_file_location(f"aibiome_{path.stem}_runtime", path)
+    # Studio loads this importer by file path. Qualify sibling scripts for relative imports.
+    name = f"aibiome_{path.stem}_runtime"
+    if __package__ and path.parent.resolve() == Path(__file__).resolve().parent:
+        name = f"{__package__}.{name}"
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -313,6 +317,27 @@ def load_optional_module(search_dir: Path | None, file_name: str) -> Any | None:
 def load_lighting_module(search_dir: Path | None = None) -> Any | None:
     """Load optional ue5_lighting.py sibling when present (None for older packs without it)."""
     return load_optional_module(search_dir, LIGHTING_MODULE_FILE)
+
+
+def _upgrade_lake_water(unreal: Any, plan: dict[str, Any], here: Path, mi: Any) -> None:
+    """Limit lakebed visibility at the tile seam, including on reimport of older generated lakes."""
+    if not plan.get("surroundings") or str((plan.get("layout_water") or {}).get("type") or "WATER").upper() != "WATER":
+        return
+    slug = plan["slug"]
+    if mi.get_path_name().split(".")[0] != f"{CONTENT_ROOT}/{slug}/MI_{slug}_Water":
+        return
+    water = load_optional_module(here, WATER_MODULE_FILE)
+    if water is None or not hasattr(water, "build_material"):
+        return
+    parent = mi.get_editor_property("parent")
+    if not parent or parent.get_path_name().split(".")[0] != f"{CONTENT_ROOT}/{water.MATERIAL_NAME}":
+        return
+    water.build_material(unreal, here)
+    mel = unreal.MaterialEditingLibrary
+    if mel.get_material_instance_scalar_parameter_value(mi, "OpticalDensity") == 1.0:
+        mel.set_material_instance_scalar_parameter_value(mi, "OpticalDensity", 5.0)
+        mel.update_material_instance(mi)
+        unreal.EditorAssetLibrary.save_loaded_asset(mi, False)
 
 
 def _ensure_water_instance(unreal: Any, plan: dict[str, Any], folder_path: Path) -> Any:
@@ -463,6 +488,7 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
         water_material = old_water.static_mesh_component.get_material(0) if old_water else None
         if not isinstance(water_material, unreal.MaterialInstanceConstant):
             water_material = _ensure_water_instance(unreal, plan, here)
+        _upgrade_lake_water(unreal, plan, here, water_material)
 
     hills_mod = load_optional_module(here, SURROUNDINGS_MODULE_FILE)
     hills_mesh = None

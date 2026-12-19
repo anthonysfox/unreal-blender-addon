@@ -180,6 +180,12 @@ class TestAssetCatalog(unittest.TestCase):
 
 
 class TestPVEParametricFactory(unittest.TestCase):
+    def test_pve_warning_identifies_ue59_renderer_setting(self):
+        flags = SimpleNamespace(nanite_supported=True, nanite_foliage_supported=False, nanite_voxels_supported=False)
+        self.assertIn("Nanite Foliage (Experimental)", pve_mod.describe_export_support(flags)["warning"])
+        flags.nanite_foliage_supported = flags.nanite_voxels_supported = True
+        self.assertFalse(pve_mod.describe_export_support(flags)["warning"])
+
     def test_parametric_plan_seeds_winter_bare_and_material_overrides(self):
         jobs = pve_mod.build_parametric_tree_plan(
             {"biome_id": "temperate_deciduous_forest", "season": "winter"},

@@ -14,7 +14,11 @@ import json
 import re
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+import queue
+import threading
+import time
+import uuid
 
 DEFAULT_CRITIQUE_MODEL = "google/gemini-2.5-flash"
 VERCEL_AI_GATEWAY_URL = "https://ai-gateway.vercel.sh/v1/chat/completions"
@@ -42,13 +46,13 @@ def build_critique_prompt(context: dict[str, Any] | None = None) -> str:
     return (
         "You are an Unreal Engine environment lookdev director reviewing a live viewport frame.\n"
         f"Current state: {ctx}\n"
-        "Check sky/highlight clipping, water realism, foliage density, fog balance, and lighting contrast.\n"
+        "Check sky/highlight clipping, water realism, fog balance, and lighting contrast.\n"
         "Respond with ONLY a single JSON object matching this shape:\n"
         '{"summary": "<1-2 sentence critique>", "sky": {"hour": ..., "clouds": ..., "fog": ..., '
         '"brightness": ..., "saturation": ...}, "lookdev": {"water_roughness": ..., '
-        '"water_opacity": ..., "water_ripple_strength": ..., "density_scale": ...}, '
+        '"water_opacity": ..., "water_ripple_strength": ...}, '
         '"auto_exposure_bias": <float in -1.2..0.8>}\n'
-        "Only include keys that genuinely need improvement."
+        "Skip sky if inactive. Only include keys that genuinely need improvement."
     )
 
 
@@ -88,43 +92,8 @@ def parse_critique_adjustments(raw_text: str) -> dict[str, Any]:
     return out
 
 
-# ----------------------------------------------------------------------------
-# Unreal side
-# ----------------------------------------------------------------------------
-
-def capture_and_critique(
-    unreal: Any,
-    session: Any,
-    slug: str,
-    api_key: str,
-    *,
-    model: str = DEFAULT_CRITIQUE_MODEL,
-) -> dict[str, Any]:
-    """Capture the current editor viewport, ask the vision model, and apply bounded refinements.
-
-    ``api_key`` stays strictly in memory in the HTTPS request header and is never written or logged.
-    """
-    key = str(api_key or "").strip()
-    if not key:
-        raise RuntimeError("Enter an API key first to run Critique & Refine (the key is kept in memory only).")
-    out_img = Path(unreal.Paths.project_saved_dir()) / "AIBiome" / "critique_frame.png"
-    out_img.parent.mkdir(parents=True, exist_ok=True)
-    # Use UE5 high-res screenshot helper cleanly via console command / AutomationLibrary
-    try:
-        unreal.AutomationLibrary.take_high_res_screenshot(1280, 720, str(out_img), None, False, False)
-    except Exception:
-        pass
-    if not out_img.is_file():
-        raise RuntimeError("Could not capture viewport image for Critique & Refine.")
-
-    b64 = base64.b64encode(out_img.read_bytes()).decode("ascii")
-    state = session.scan_level(slug)
-    sky_state = {}
-    try:
-        sky_state = session.read_sky() or {}
-    except Exception:
-        pass
-    prompt = build_critique_prompt({"slug": slug, "sky": sky_state, "lookdev": {k: state.get(k) for k in LOOKDEV_BOUNDS}})
+def _request(frame: bytes, prompt: str, key: str, model: str) -> dict[str, Any]:
+    b64 = base64.b64encode(frame).decode("ascii")
     payload = {
         "model": model,
         "max_tokens": 512,
@@ -145,18 +114,122 @@ def capture_and_critique(
     with urllib.request.urlopen(req, timeout=45.0) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
     content = str((((raw.get("choices") or [{}])[0].get("message") or {}).get("content")) or "")
-    parsed = parse_critique_adjustments(content)
-    if parsed["sky"]:
-        merged_sky = {**sky_state, **parsed["sky"]}
-        session.apply_sky(merged_sky)
+    if not content.strip():
+        raise ValueError("Empty vision response")
+    return parse_critique_adjustments(content)
+
+
+def _discard_late_capture(image: Path) -> None:
+    """A minimized editor can write its uncancellable screenshot after Slate times out.
+
+    Only the unique path crosses to this worker. Never retain the request or API key.
+    """
+    delay = threading.Event()
+    for _ in range(120):
+        delay.wait(1.0)
+        try:
+            image.unlink()
+            return
+        except (FileNotFoundError, PermissionError):
+            continue
+        except OSError:
+            return
+
+
+# ---- Unreal side ----
+
+def _apply(unreal: Any, session: Any, slug: str, parsed: dict[str, Any]) -> None:
+    sky = session.sky_state()["sky"]
+    if parsed["sky"] and sky:
+        session.set_sky({**sky, **parsed["sky"]})
     if parsed["lookdev"]:
-        session.apply_lookdev(parsed["lookdev"])
+        session.apply_water_patch(slug, parsed["lookdev"])
     if "auto_exposure_bias" in parsed:
-        eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
-        for a in eas.get_all_level_actors():
-            if isinstance(a, unreal.PostProcessVolume) and f"AI_Biome_{slug}_LookGrade" in a.get_actor_label():
-                s = a.get_editor_property("settings")
-                s.set_editor_property("override_auto_exposure_bias", True)
-                s.set_editor_property("auto_exposure_bias", float(parsed["auto_exposure_bias"]))
-                a.set_editor_property("settings", s)
-    return parsed
+        actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
+        label = f"AI_Biome_{slug}_" + ("LookGrade" if sky else "PostProcess")
+        for actor in actors:
+            if isinstance(actor, unreal.PostProcessVolume) and actor.get_actor_label() == label:
+                actor.modify()
+                settings = actor.get_editor_property("settings")
+                settings.set_editor_property("override_auto_exposure_bias", True)
+                settings.set_editor_property("auto_exposure_bias", parsed["auto_exposure_bias"])
+                actor.set_editor_property("settings", settings)
+                break
+
+
+def capture_and_critique(
+    unreal: Any, session: Any, slug: str, api_key: str,
+    on_done: Callable[[dict[str, Any], str], None], *,
+    is_current: Callable[[], bool], model: str = DEFAULT_CRITIQUE_MODEL,
+) -> None:
+    """Only Slate touches the editor. Each request owns a fresh capture and result queue."""
+    key = api_key.strip()
+    if not key:
+        raise ValueError("Enter an API key first.")
+    world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    scan = session.scan_level(slug)
+    if scan["slug"] != slug:
+        raise RuntimeError("Selected biome is no longer available.")
+    prompt = build_critique_prompt({
+        "slug": slug, "sky": session.sky_state()["sky"],
+        "lookdev": {k: scan["state"].get(k) for k in LOOKDEV_BOUNDS},
+    })
+    folder = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())) / "AIBiome"
+    folder.mkdir(parents=True, exist_ok=True)
+    image = folder / f"critique_{uuid.uuid4().hex}.png"
+    task = unreal.AutomationLibrary.take_high_res_screenshot(1280, 720, str(image))
+    results = queue.SimpleQueue()
+    deadline = time.monotonic() + 20
+    requesting = False
+
+    def worker(frame: bytes) -> None:
+        try:
+            results.put((_request(frame, prompt, key, model), ""))
+        except Exception as exc:
+            results.put(({}, f"Vision request failed ({type(exc).__name__})."))
+
+    def tick(_delta: float) -> None:
+        nonlocal deadline, requesting
+        result, error = {}, ""
+        try:
+            if (not is_current() or session.slug != slug or
+                    unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world() != world):
+                raise RuntimeError("Scene changed. Critique discarded.")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Vision request timed out." if requesting else
+                                   "Screenshot timed out. Bring the level viewport to the foreground and retry.")
+            if not requesting:
+                if hasattr(task, "is_task_done") and not task.is_task_done():
+                    return
+                try:
+                    frame = image.read_bytes()
+                except (FileNotFoundError, PermissionError):
+                    return
+                if not frame.startswith(b"\x89PNG\r\n\x1a\n") or not frame.endswith(b"IEND\xaeB\x60\x82"):
+                    return
+                requesting = True
+                deadline = time.monotonic() + 60
+                threading.Thread(target=worker, args=(frame,), daemon=True).start()
+                return
+            try:
+                result, error = results.get_nowait()
+            except queue.Empty:
+                return
+            if not error:
+                _apply(unreal, session, slug, result)
+        except Exception as exc:
+            result, error = {}, str(exc) or type(exc).__name__
+        unreal.unregister_slate_post_tick_callback(handle)
+        try:
+            image.unlink()
+        except (FileNotFoundError, PermissionError) as exc:
+            if not requesting or isinstance(exc, PermissionError):
+                try:
+                    threading.Thread(target=_discard_late_capture, args=(image,), daemon=True).start()
+                except RuntimeError:
+                    unreal.log_warning("Could not schedule temporary screenshot cleanup.")
+        except OSError:
+            unreal.log_warning("Could not remove temporary critique screenshot.")
+        on_done(result, error)
+
+    handle = unreal.register_slate_post_tick_callback(tick)

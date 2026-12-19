@@ -2994,7 +2994,7 @@ class TestUE5WirerAndScatter(unittest.TestCase):
                                projection=from_mat, z_range_cm=(1400.0, 4400.0), density_scale=0.5)
         self.assertEqual([b["slot"] for b in plan["branches"]], ["TreeMeshes", *["GrassMeshes"] * 3])
         tree, grass, *farther = plan["branches"]
-        self.assertEqual(sc.SCATTER_BUILD_VERSION, "21")
+        self.assertEqual(sc.SCATTER_BUILD_VERSION, "23")
         self.assertTrue({"TreeMeshes", "CliffMeshes", "BoulderMeshes", "DeadwoodMeshes"}.issubset(sc.SOLID_SLOTS))
         self.assertTrue(tree["collision"])
         self.assertFalse(grass.get("collision"))
@@ -3053,9 +3053,10 @@ class TestUE5WirerAndScatter(unittest.TestCase):
 
     def test_ue5_lighting_plan_and_cli_flags(self):
         defaults = ue5_lighting.lighting_plan(None, biome_name="woodland")
-        self.assertEqual(defaults["sun_pitch_deg"], -20.0)
-        self.assertEqual(defaults["sun_intensity_lux"], 100000.0)
-        self.assertEqual(defaults["sun_temperature_k"], 5800.0)
+        self.assertEqual(defaults["pbl_preset"], "crisp_morning")
+        self.assertEqual(defaults["sun_pitch_deg"], -26.0)
+        self.assertEqual(defaults["sun_intensity_lux"], 55000.0)
+        self.assertEqual(defaults["sun_temperature_k"], 4800.0)
         self.assertGreaterEqual(defaults["exposure_min_ev100"], 4.5)
         self.assertLessEqual(defaults["exposure_max_ev100"], 15.5)
         self.assertTrue(defaults["sky_light_real_time_capture"])
@@ -3072,7 +3073,7 @@ class TestUE5WirerAndScatter(unittest.TestCase):
                 "exposure": -3.0,
             },
         })
-        self.assertEqual(clamped["sun_pitch_deg"], -38.0)
+        self.assertEqual(clamped["sun_pitch_deg"], -65.0)
         self.assertEqual(clamped["sun_yaw_deg"], 270.0)
         self.assertEqual(clamped["sun_intensity_lux"], 110000.0)
         self.assertEqual(clamped["fog_density"], 0.035)
@@ -3374,9 +3375,12 @@ class _FakeSession:
     def read_recipe(self, slug): return self.recipe
     def write_spec_file(self, slug, spec): return f"{slug}.json"
 
-    def critique_and_refine(self, slug, api_key):
+    def get_pending_build_state(self):
+        return {}
+
+    def critique_and_refine(self, slug, api_key, on_done, *, is_current):
         self.calls.append(("critique", slug, bool(api_key)))
-        return {"summary": "Darkened sky slightly.", "sky": {"clouds": 4.0}, "lookdev": {}}
+        on_done({"summary": "Darkened sky slightly.", "sky": {"clouds": 4.0}, "lookdev": {}}, "")
 
     def import_new(self, pack, **kwargs):
         self.calls.append(("import_new", pack, kwargs))
@@ -3472,7 +3476,7 @@ class _FakeSession:
     def has_flyover(self, slug):
         return self.flight is not None
 
-    def make_flyover(self, slug, style, seconds, hours):
+    def make_flyover(self, slug, style, seconds, hours, lens_preset=None):
         self.flight = (slug, style, seconds, hours)
         return {"sequence": f"/Game/AIBiome/{slug}/LS.LS", "seconds": seconds, "keys": 5, "timelapse": hours > 0}
 
@@ -4366,9 +4370,8 @@ class TestResearchMatrixAndFabBOM(unittest.TestCase):
     def test_biome_rules_matrix_units_and_matching(self):
         ids = biome_rules.list_biome_ids()
         self.assertEqual(len(ids), 10)
-        docs_matrix = json.loads((ROOT / "docs" / "research" / "biome_rules_matrix.json").read_text(encoding="utf-8"))
         core_matrix = json.loads((CORE_DIR / "biome_rules_matrix.json").read_text(encoding="utf-8"))
-        self.assertEqual(docs_matrix, core_matrix)
+        self.assertEqual(biome_rules.load_biome_matrix(), core_matrix)
         self.assertEqual(biome_rules.density_per_100m2_to_per_m2(22.0), 0.22)
         lo, hi = biome_rules.slope_deg_to_normal_z_range((0.0, 25.0))
         self.assertAlmostEqual(lo, math.cos(math.radians(25.0)), places=4)

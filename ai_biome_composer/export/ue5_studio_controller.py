@@ -581,37 +581,50 @@ def native_pack_environment(api_key: str = "", base: dict[str, str] | None = Non
 class ToolsetAsyncRunner:
     """Non-blocking dispatcher around unreal.ToolsetRegistry.execute_tool via Slate post-tick."""
 
-    def __init__(self) -> None:
-        self._pending: list[tuple[Any, Callable[[str, str], None]]] = []
+    def __init__(self, timeout_seconds: float = 600.0) -> None:
+        self.timeout_seconds = timeout_seconds
+        self._pending: list[tuple[Any, Callable[[str, str], None], float]] = []
         self._tick_handle: Any = None
 
     def run(self, toolset_name: str, tool_name: str, payload: dict[str, Any],
             on_done: Callable[[str, str], None]) -> None:
         import unreal
 
-        async_res = unreal.ToolsetRegistry.execute_tool(toolset_name, tool_name, json.dumps(payload))
-        self._pending.append((async_res, on_done))
-        if self._tick_handle is None:
-            self._tick_handle = unreal.register_slate_post_tick_callback(self._on_tick)
+        try:
+            res = unreal.ToolsetRegistry.execute_tool(toolset_name, tool_name, json.dumps(payload))
+            if self._tick_handle is None:
+                self._tick_handle = unreal.register_slate_post_tick_callback(self._on_tick)
+        except Exception as exc:
+            on_done("", f"{tool_name} failed: {exc}")
+            return
+        self._pending.append((res, on_done, time.monotonic() + self.timeout_seconds))
 
     def _on_tick(self, _delta: float) -> None:
         import unreal
 
-        still_waiting: list[tuple[Any, Callable[[str, str], None]]] = []
-        completed: list[tuple[Any, Callable[[str, str], None]]] = []
-        for res, cb in self._pending:
-            if res.get_editor_property("is_complete"):
-                completed.append((res, cb))
-            else:
-                still_waiting.append((res, cb))
-        self._pending = still_waiting
-        if not self._pending and self._tick_handle is not None:
+        waiting, completed = [], []
+        for res, cb, deadline in self._pending:
+            try:
+                if res.get_editor_property("is_complete"):
+                    value = str(res.get_editor_property("value") or "")
+                    error = str(res.get_editor_property("error") or "")
+                elif time.monotonic() >= deadline:
+                    value, error = "", "Toolset timed out. Check operation status before retrying."
+                else:
+                    waiting.append((res, cb, deadline))
+                    continue
+            except Exception as exc:
+                value, error = "", f"Toolset polling failed: {exc}"
+            completed.append((cb, value, error))
+        self._pending = waiting
+        if not waiting and self._tick_handle is not None:
             unreal.unregister_slate_post_tick_callback(self._tick_handle)
             self._tick_handle = None
-        for res, cb in completed:
-            val = str(res.get_editor_property("value") or "")
-            err = str(res.get_editor_property("error") or "")
-            cb(val, err)
+        for cb, value, error in completed:
+            try:
+                cb(value, error)
+            except Exception as exc:
+                unreal.log_error(f"[AI Biome] Toolset callback failed: {exc}")
 
 
 class StudioSession:
@@ -624,6 +637,7 @@ class StudioSession:
         self._bg_done: list[tuple[Callable[[str, str], None], str, str]] = []
         self._bg_lock = threading.Lock()
         self._bg_tick_handle: Any = None
+        self._bg_running = 0
         self._watch_id = 0
         self._quixel_seller_id: str = ""
 
@@ -1086,7 +1100,7 @@ class StudioSession:
             disable_foliage_nanite=True,
             slot_options=options,
         )
-        res = fab_wirer.apply_fab_scene(unreal, plan, landscape_slug=slug, lighting=False)
+        res = fab_wirer.apply_fab_scene(unreal, plan, landscape_slug=slug, lighting=False, biome_spec=spec)
 
         self._rebind_scatter(slug)
         valley = self.rebuild_valley_detail(slug, density_scale=float(merged["density_scale"]))
@@ -1448,7 +1462,9 @@ class StudioSession:
                 g = comp.get_graph()
                 comp.set_graph(None)
                 comp.set_graph(g)
-                if hasattr(sub, "execute_graph_instance"):
+                if lbl.endswith("_PCG_GroundDetail"):
+                    comp.refresh_pcg_runtime_component()
+                elif hasattr(sub, "execute_graph_instance"):
                     sub.execute_graph_instance(comp)
 
     @staticmethod
@@ -1468,7 +1484,8 @@ class StudioSession:
         return None, False, 0
 
     def watch_scatter(self, slug: str, on_done: Callable[[int | None], None]) -> None:
-        """Report the instance count once PCG has really generated, or None if it never does.
+        """Report confirmed instances, zero for generated partitioned graphs with unknown counts,
+        or None when placement could not be confirmed.
 
         Unreal drops a generate request made in the same frame a new volume is set up, so the first
         scatter of a biome would silently stay empty. Ask again when nothing has appeared after a while.
@@ -1487,19 +1504,31 @@ class StudioSession:
             elapsed = now - started
             result: int | None = None
             if watch_id == self._watch_id:
-                comp, generated, count = self._scatter_status(slug)
-                if comp is not None and not generated:
-                    if retries and elapsed >= retries[0]:
-                        retries.pop(0)
-                        unreal.get_editor_subsystem(unreal.PCGEditorSubsystem).execute_graph_instance(comp)
-                    if elapsed < SCATTER_GIVE_UP_SECONDS:
-                        return
-                if generated:
-                    if steady[0] != count:
-                        steady[:] = [count, now]
-                    if now - steady[1] < SCATTER_SETTLE_SECONDS and elapsed < SCATTER_GIVE_UP_SECONDS:
-                        return
-                    result = count
+                try:
+                    comp, generated, count = self._scatter_status(slug)
+                    # Partitioned ISMs live on shared cell actors. Counting all cells would
+                    # attribute unrelated graphs to this biome. Report generation only.
+                    partitioned = False
+                    if generated and not count and hasattr(comp, "get_editor_property"):
+                        try:
+                            partitioned = bool(comp.get_editor_property("is_component_partitioned"))
+                        except Exception:
+                            pass
+                    if comp is not None and (not generated or (not count and not partitioned)):
+                        steady[:] = [None, now]
+                        if not generated and retries and elapsed >= retries[0]:
+                            retries.pop(0)
+                            unreal.get_editor_subsystem(unreal.PCGEditorSubsystem).execute_graph_instance(comp)
+                        if elapsed < SCATTER_GIVE_UP_SECONDS:
+                            return
+                    if generated and (count > 0 or partitioned):
+                        if steady[0] != count:
+                            steady[:] = [count, now]
+                        if now - steady[1] < SCATTER_SETTLE_SECONDS and elapsed < SCATTER_GIVE_UP_SECONDS:
+                            return
+                        result = count
+                except Exception as exc:
+                    unreal.log_warning(f"[AI Biome] Scatter watch failed: {exc}")
             unreal.unregister_slate_post_tick_callback(handle[0])
             if watch_id == self._watch_id:
                 on_done(result)
@@ -1670,12 +1699,29 @@ class StudioSession:
         prof = fx.fx_profile(assets.biome_climate(spec_obj), assets.season_of(spec_obj), has_water=water_z is not None)
         return fx.ensure_ambient_fx(unreal, slug, prof, water_z_cm=water_z)
 
-    def critique_and_refine(self, slug: str, api_key: str) -> dict[str, Any]:
-        """Capture a live viewport screenshot and let the vision model refine sky/lookdev/exposure."""
+    def apply_water_patch(self, slug: str, patch: dict[str, float]) -> None:
+        """A critique must never reset unrelated material or lighting controls."""
+        import unreal
+
+        _, water = self._biome_materials(slug)
+        params = {"water_roughness": "Roughness", "water_opacity": "Opacity",
+                  "water_ripple_strength": "RippleStrength"}
+        keys = params.keys() & patch.keys()
+        if not water or not keys:
+            return
+        mel = unreal.MaterialEditingLibrary
+        with unreal.ScopedEditorTransaction("AI Biome Water Critique"):
+            water.modify()
+            for key in keys:
+                mel.set_material_instance_scalar_parameter_value(water, params[key], patch[key])
+            mel.update_material_instance(water)
+
+    def critique_and_refine(self, slug: str, api_key: str, on_done: Callable[[dict[str, Any], str], None],
+                            *, is_current: Callable[[], bool]) -> None:
         import unreal
 
         crit = _load_sibling("ue5_critique.py", "aibiome_critique_studio")
-        return crit.capture_and_critique(unreal, self, slug, api_key)
+        crit.capture_and_critique(unreal, self, slug, api_key, on_done, is_current=is_current)
 
     def set_sky(self, sky: dict[str, float]) -> dict[str, float]:
         import unreal
@@ -2184,7 +2230,12 @@ class StudioSession:
 
         if self._bg_tick_handle is None:
             self._bg_tick_handle = unreal.register_slate_post_tick_callback(self._poll_bg_queue)
-        threading.Thread(target=_worker, daemon=True).start()
+        self._bg_running += 1
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except Exception as exc:
+            with self._bg_lock:
+                self._bg_done.append((on_done, "", str(exc)))
 
     def _poll_bg_queue(self, _delta: float) -> None:
         import unreal
@@ -2194,7 +2245,12 @@ class StudioSession:
             self._bg_done.clear()
         if not items:
             return
-        unreal.unregister_slate_post_tick_callback(self._bg_tick_handle)
-        self._bg_tick_handle = None
+        self._bg_running -= len(items)
+        if not self._bg_running:
+            unreal.unregister_slate_post_tick_callback(self._bg_tick_handle)
+            self._bg_tick_handle = None
         for cb, out_dir, err in items:
-            cb(out_dir, err)
+            try:
+                cb(out_dir, err)
+            except Exception as exc:
+                unreal.log_error(f"[AI Biome] Background callback failed: {exc}")

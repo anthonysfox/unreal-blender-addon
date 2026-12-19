@@ -7,6 +7,8 @@ import random
 import struct
 import sys
 from array import array
+from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -130,6 +132,10 @@ def spawn(unreal: Any, mesh: Any, plan: dict[str, Any]) -> Any:
     comp.set_collision_enabled(unreal.CollisionEnabled.QUERY_AND_PHYSICS)
     comp.set_collision_profile_name("BlockAll")
     let_light_through(comp)
+    # Coarse shadows from the distant ring produce stair steps on Single Layer Water.
+    # Keep local landscape and foliage shadows, including those on the shoreline.
+    if plan.get("water"):
+        comp.set_cast_shadow(False)
     actor.set_actor_label(f"AI_Biome_{plan['slug']}{LABEL_END}")
     actor.set_editor_property("tags", [unreal.Name(plan["tag"])])
     actor.set_folder_path(plan["folder"])
@@ -526,15 +532,65 @@ def _foliage_folder(slug: str) -> str:
     return f"{CONTENT_ROOT}/{slug}/Distant"
 
 
+@contextmanager
+def foliage_cells(unreal: Any):
+    """Hold saved foliage actors while removing and repopulating their instances.
+
+    UE 5.9 RemoveAllInstances visits only resident actors. AddInstancesInternal
+    dereferences the cell actor even when a saved but unloaded cell returns null.
+    ActorInstanceGuid can be zero in the editor, so match level actors by ActorGuid.
+    """
+    library = unreal.WorldPartitionBlueprintLibrary
+    descriptors = library.get_actor_descs()
+    if not descriptors:  # Non-partitioned level or a new, empty world.
+        yield
+        return
+    foliage = unreal.InstancedFoliageActor
+    cls = foliage.static_class()
+    saved = {desc.guid.to_string(): desc.guid for desc in descriptors
+             if desc.native_class == cls and desc.guid == desc.instance_guid}
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+
+    def resident():
+        return {actor.actor_guid.to_string() for actor in actors.get_all_level_actors()
+                if isinstance(actor, foliage)}
+
+    missing = saved.keys() - resident()
+    if not missing:
+        yield
+        return
+    requested = [saved[key] for key in missing]
+    try:
+        library.load_actors(requested)
+        unavailable = saved.keys() - resident()
+        if unavailable:
+            raise RuntimeError(f"Cannot update foliage. Unavailable partition cells: {len(unavailable)}.")
+        yield
+    finally:
+        library.unload_actors(requested)
+
+
+def _with_foliage_cells(operation):
+    @wraps(operation)
+    def guarded(unreal, *args, **kwargs):
+        with foliage_cells(unreal):
+            return operation(unreal, *args, **kwargs)
+    return guarded
+
+
+@_with_foliage_cells
 def clear_trees(unreal: Any, slug: str) -> None:
     eal = unreal.EditorAssetLibrary
     if not eal.does_directory_exist(_foliage_folder(slug)):
         return
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
     for path in eal.list_assets(_foliage_folder(slug), recursive=False):
-        unreal.InstancedFoliageActor.remove_all_instances(world, eal.load_asset(path))
+        kind = eal.load_asset(path)
+        if isinstance(kind, unreal.FoliageType_InstancedStaticMesh):
+            unreal.InstancedFoliageActor.remove_all_instances(world, kind)
 
 
+@_with_foliage_cells
 def plant_trees(unreal: Any, slug: str, spots: list[tuple[float, ...]], tree_paths: list[str],
                 looks: dict[str, list[str]] | None = None, *, water_z_cm: float | None = None) -> int:
     """Plant the hills with the biome's own trees as solid foliage instances, staying clear of flood sandbars."""
@@ -578,6 +634,10 @@ def plant_trees(unreal: Any, slug: str, spots: list[tuple[float, ...]], tree_pat
     groups: list[list[Any]] = [[] for _ in kinds]
     min_tree_z = (float(water_z_cm) + 150.0) if water_z_cm is not None else -1.0e9
     kept = 0
+    # Full PVE assemblies overflow the visible part buffer at the old 30k valley density.
+    # Subsample deterministically across the entire valley, leaving the hero tile alone.
+    if any(voxel_flags.get(path) for path in kinds) and len(spots) > 8000:
+        spots = random.Random(1907).sample(spots, 8000)
     for x, y, z, yaw, scale, pick in spots:
         if z < min_tree_z:
             continue
@@ -595,6 +655,8 @@ def plant_trees(unreal: Any, slug: str, spots: list[tuple[float, ...]], tree_pat
             unreal.AssetToolsHelpers.get_asset_tools().create_asset(
                 name, _foliage_folder(slug), unreal.FoliageType_InstancedStaticMesh, None)
         kind.set_editor_property("mesh", eal.load_asset(path))
+        # Long low-angle shadows from the backdrop streak across Single Layer Water.
+        kind.set_editor_property("cast_shadow", water_z_cm is None)
         cull = unreal.Int32Interval()
         cull.set_editor_property("min", 0)
         cull.set_editor_property("max", 0)
@@ -739,6 +801,7 @@ def near_spots(placement: Any, heights: Any, tile: float, slots: dict[str, dict[
     return out
 
 
+@_with_foliage_cells
 def plant_near(unreal: Any, slug: str, spots: dict[tuple[str, str], list[tuple[float, ...]]], rules: dict[str, dict[str, Any]],
                looks: dict[str, Any]) -> int:
     """Add full-valley small plants & shrubs as HISM foliage (``clear_trees`` removes it with the rest)."""
@@ -798,6 +861,7 @@ def plant_near(unreal: Any, slug: str, spots: dict[tuple[str, str], list[tuple[f
     return total
 
 
+@_with_foliage_cells
 def plant_rocks(unreal: Any, slug: str, spots: dict[str, list[Any]], materials: dict[str, str]) -> int:
     """Add seated rocks as solid foliage, next to the trees (``clear_trees`` removes both)."""
     eal, total = unreal.EditorAssetLibrary, 0

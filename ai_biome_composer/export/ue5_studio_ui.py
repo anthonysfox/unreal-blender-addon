@@ -681,6 +681,7 @@ class StudioUI:
         self.sky: dict[str, Any] = {"installed": False, "active": False, "sky": None}
         self.sky_rules = self.session._sky().rules
         self.sky_busy = False
+        self.critiquing = False
         self.rendering = False
         self._next_watch = 0.0
         self._closed = False
@@ -1388,7 +1389,7 @@ class StudioUI:
         self.widget("btn_fly_play").set_is_enabled(made)
         self.widget("btn_fly_render").set_is_enabled(made and not self.rendering)
         self.widget("btn_walk").set_is_enabled(ready and not self.rendering)
-        self.widget("btn_critique").set_is_enabled(ready and not self.rendering)
+        self.widget("btn_critique").set_is_enabled(ready and not self.rendering and not self.critiquing)
         self.widget("cmb_quality").set_is_enabled(not self.rendering)
         self.widget("spin_fly_hours").set_is_enabled(active)
 
@@ -1559,11 +1560,31 @@ class StudioUI:
         if not key:
             self.say(f"Critique & Refine needs an API key (or {API_KEY_ENV}). Kept in memory only.")
             return
+        if self.critiquing:
+            return
+        slug = self.scan["slug"]
+
+        def current() -> bool:
+            return not self._closed and bool(self.scan and self.scan["slug"] == slug) and not self.generating
+
+        def done(result: dict[str, Any], error: str) -> None:
+            self.critiquing = False
+            self._refresh_sky()
+            if error:
+                self.say(error)
+                return
+            self._scan(slug)
+            self.say(str(result.get("summary") or "Vision critique complete."))
+
         self.say("Capturing frame for vision critique...")
-        res = self.session.critique_and_refine(self.scan["slug"], key)
-        self._scan(self.scan["slug"])
-        self._refresh_sky()
-        self.say(str(res.get("summary") or "Applied vision critique refinements."))
+        self.critiquing = True
+        self.widget("btn_critique").set_is_enabled(False)
+        try:
+            self.session.critique_and_refine(slug, key, self._guard(done), is_current=current)
+        except Exception:
+            self.critiquing = False
+            self._refresh_sky()
+            raise
 
     def on_walk(self) -> None:
         if self.scan is None:
@@ -1627,10 +1648,12 @@ class StudioUI:
         self.say(f"{message} Placing them...")
 
         def _done(count: int | None) -> None:
-            if save and slug in self.session.level_biomes():
+            if save and count is not None and slug in self.session.level_biomes():
                 self.session.save_level()
             if count is None:
-                self.say(f"{message} Nothing was placed: select the {slug} PCG volume and press Generate in Details.")
+                self.say(f"{message} Placement unconfirmed. Check the {slug} PCG volume and Output Log.")
+            elif count == 0:
+                self.say(f"{message} Partitioned PCG generated. Cell instance count unavailable.")
             else:
                 self.say(f"{message} {count:,} placed.")
 

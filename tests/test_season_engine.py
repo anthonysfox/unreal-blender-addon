@@ -101,6 +101,14 @@ def _make_fake_unreal(mpc: _FakeMPC | None = None, gf_actor: _FakeGlobalFoliageA
 
 
 class TestSeasonEngine(unittest.TestCase):
+    def test_studio_importer_loads_season_with_package_context(self):
+        from ai_biome_composer.export import ue5_studio_controller as controller
+
+        importer = controller._load_sibling("ue5_import.py", "aibiome_test_import")
+        self.addCleanup(sys.modules.pop, "aibiome_test_import", None)
+        loaded = importer.load_optional_module(Path(importer.__file__).parent, importer.SEASON_MODULE_FILE)
+        self.assertIs(loaded.match_biome_id, biome_rules.match_biome_id)
+
     def test_matrix_has_all_10_biomes_with_4_seasons(self):
         biome_ids = biome_rules.list_biome_ids()
         self.assertEqual(len(biome_ids), 10)

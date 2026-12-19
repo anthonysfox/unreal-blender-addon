@@ -335,6 +335,10 @@ def apply_scene_lighting(unreal: Any, plan: dict[str, Any], *, tag: str, folder:
         for prop, val in (
             ("override_auto_exposure_bias", True),
             ("auto_exposure_bias", float(plan["exposure_bias"])),
+            ("override_local_exposure_shadow_contrast_scale", True),
+            ("local_exposure_shadow_contrast_scale", 0.58 if abs(plan["sun_pitch_deg"]) < 20 else 0.85),
+            ("override_local_exposure_highlight_contrast_scale", True),
+            ("local_exposure_highlight_contrast_scale", 0.65),
             ("override_auto_exposure_min_brightness", True),
             ("auto_exposure_min_brightness", float(plan["exposure_min_ev100"])),
             ("override_auto_exposure_max_brightness", True),

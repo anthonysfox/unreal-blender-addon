@@ -15,7 +15,7 @@ CONTENT_ROOT = "/Game/AIBiome"
 MATERIAL_NAME = "M_AIBiome_LakeWater"
 TEXTURE_NAME = "T_AIBiome_WaterWaves_N"
 TEXTURE_FILE = "water_waves_normal.png"
-GRAPH_VERSION = "4"
+GRAPH_VERSION = "5"
 VERSION_TAG = "AIBiomeWaterGraph"
 DEFAULT_FLOW_SPEED_CM_S = 22.0
 DEFAULT_FOAM_STRENGTH = 0.28
@@ -108,9 +108,12 @@ def build_material(unreal: Any, source_dir: Path, *, force: bool = False) -> Any
     foam_radius = node("ScalarParameter", -1250, -80, parameter_name="FoamRadiusCm", default_value=DEFAULT_ROCK_FOAM_RADIUS_CM)
 
     # Volume: what the water does to light on the way to the bottom and back.
+    # Scale both coefficients together so deeper water hides lakebed seams without
+    # changing its colour balance or the user's opacity control.
+    optical = node("ScalarParameter", -1200, -550, parameter_name="OpticalDensity", default_value=1.0)
     volume = node("SingleLayerWaterMaterialOutput", 0, -600)
-    link(op("Multiply", -500, -700, color, const(SCATTER_PER_CM, -700, -600)), volume, "ScatteringCoefficients")
-    link(op("Multiply", -500, -450, const3(ABSORPTION_PER_CM, -700, -500), murk), volume, "AbsorptionCoefficients")
+    link(op("Multiply", -500, -700, color, op("Multiply", -720, -600, optical, const(SCATTER_PER_CM, -950, -600))), volume, "ScatteringCoefficients")
+    link(op("Multiply", -500, -450, const3(ABSORPTION_PER_CM, -700, -500), op("Multiply", -700, -380, optical, murk)), volume, "AbsorptionCoefficients")
     link(const(0.0, -300, -350), volume, "PhaseG")
 
     # Waves: downstream flow offset + three world-space ripple layers drifting across each other.

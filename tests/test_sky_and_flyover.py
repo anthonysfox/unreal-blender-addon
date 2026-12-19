@@ -23,6 +23,65 @@ uds, fly = load("ue5_sky"), load("ue5_flyover")
 sky = uds.rules
 
 
+class TestPartitionFoliage(unittest.TestCase):
+    def setUp(self):
+        self.hills = load("ue5_surroundings")
+        ns = types.SimpleNamespace
+
+        class Foliage:
+            @classmethod
+            def static_class(cls):
+                return cls
+
+            def __init__(self, guid):
+                self.actor_guid = guid
+                self.actor_instance_guid = None  # zero in the editor
+
+        self.first = ns(to_string=lambda: "first")
+        self.second = ns(to_string=lambda: "second")
+        self.loaded = [Foliage(self.first)]
+        self.events = []
+        self.descs = [ns(native_class=Foliage, guid=g, instance_guid=g) for g in (self.first, self.second)]
+        self.descs.append(ns(native_class=object))
+
+        def request(ids):
+            self.events.append(("load", ids))
+            self.loaded.extend(Foliage(g) for g in ids)
+
+        def release(ids):
+            self.events.append(("release", ids))
+            self.loaded[:] = [a for a in self.loaded if a.actor_guid not in ids]
+
+        self.lib = ns(get_actor_descs=lambda: self.descs, load_actors=request, unload_actors=release)
+        self.u = ns(WorldPartitionBlueprintLibrary=self.lib, InstancedFoliageActor=Foliage,
+                    EditorActorSubsystem=object, get_editor_subsystem=lambda _: ns(get_all_level_actors=lambda: self.loaded))
+
+    def test_repeated_updates_hold_only_missing_cells(self):
+        for _ in range(2):
+            with self.hills.foliage_cells(self.u):
+                with self.hills.foliage_cells(self.u):
+                    self.assertEqual(len(self.loaded), 2)
+            self.assertEqual([a.actor_guid for a in self.loaded], [self.first])
+        self.assertEqual(self.events, [("load", [self.second]), ("release", [self.second])] * 2)
+
+    def test_unavailable_cell_stops_before_removal(self):
+        self.lib.load_actors = lambda ids: None
+        with self.assertRaisesRegex(RuntimeError, "Unavailable partition cells: 1"):
+            self.hills.clear_trees(self.u, "test")
+        self.assertEqual(self.events, [("release", [self.second])])
+
+    def test_exception_releases_only_requested_cells(self):
+        with self.assertRaisesRegex(ValueError, "write failed"):
+            with self.hills.foliage_cells(self.u):
+                raise ValueError("write failed")
+        self.assertEqual([a.actor_guid for a in self.loaded], [self.first])
+
+    def test_non_partitioned_world_needs_no_loader(self):
+        self.descs = None
+        with self.hills.foliage_cells(self.u):
+            self.assertEqual(self.events, [])
+
+
 class TestSky(unittest.TestCase):
     def words(self, text, **start):
         before = sky.clean_sky(start)
@@ -368,9 +427,9 @@ class TestFlightWeatherAndSurroundings(unittest.TestCase):
         for p in picked:
             self.assertTrue(flags[p], f"Non-Nanite tree leaked into limit=6 pick: {p}")
 
-    def test_water_graph_v4_and_ui_v9_controls(self):
+    def test_water_graph_v5_and_ui_v9_controls(self):
         water = load("ue5_water")
-        self.assertEqual(water.GRAPH_VERSION, "4")
+        self.assertEqual(water.GRAPH_VERSION, "5")
         self.assertGreater(water.DEFAULT_FLOW_SPEED_CM_S, 0.0)
         self.assertGreater(water.DEFAULT_FOAM_STRENGTH, 0.0)
         self.assertGreater(water.DEFAULT_FOAM_DEPTH_CM, 0.0)

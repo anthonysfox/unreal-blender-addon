@@ -149,6 +149,17 @@ class _FakeUnreal:
 
 
 class TestPCGMacroMicro(unittest.TestCase):
+    def test_quality_level_radii_for_runtime_grids(self):
+        comp = _FakeComp()
+        radii = comp.props["generation_radii"]
+        radii.radius6400 = _FakeRadii()
+        radii.radius12800 = _FakeRadii()
+        radii.get_editor_property = lambda name: getattr(radii, name)
+        scatter._configure_runtime_generation_radius(comp, 14000)
+        self.assertTrue(comp.props["override_generation_radii"])
+        for name in ("radius6400", "radius12800"):
+            self.assertEqual(radii.props[name].props["default"], 14000)
+
     def test_extent_threshold_single_tile_vs_1km(self):
         self.assertFalse(scatter.is_partitioned_extent(9000.0, 9000.0))
         self.assertFalse(scatter.is_partitioned_extent(14999.0, 14999.0))
@@ -191,6 +202,13 @@ class TestPCGMacroMicro(unittest.TestCase):
             "demo", slots, water_z_cm=None, path_mask=None, projection=None, z_range_cm=(0.0, 1000.0)
         )
         self.assertTrue(single_plan["graph"].endswith("/PCG_demo_Scatter"))
+        self.assertFalse(single_plan["partitioned"])
+        macro = scatter.scatter_plan(
+            "demo", slots, water_z_cm=None, path_mask=None, projection=None,
+            z_range_cm=(0.0, 1000.0), partitioned=True,
+        )
+        self.assertTrue(macro["partitioned"])
+        self.assertNotEqual(macro["signature"], single_plan["signature"])
         by_slot = {}
         for br in single_plan["branches"]:
             by_slot.setdefault(br["slot"], []).append(br)
@@ -208,6 +226,7 @@ class TestPCGMacroMicro(unittest.TestCase):
             micro_only=True,
         )
         self.assertTrue(micro_plan["graph"].endswith("/PCG_demo_GroundDetail"))
+        self.assertTrue(micro_plan["partitioned"])
         for br in micro_plan["branches"]:
             self.assertFalse(br["affect_distance_field"])
             self.assertGreater(br["cull_distance"][1], 0)

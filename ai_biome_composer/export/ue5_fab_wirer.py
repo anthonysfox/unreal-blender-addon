@@ -238,12 +238,41 @@ def _seat_rocks(unreal: Any, scatter: Any, mat_mod: Any, landscape: Any, slug: s
     plan["signature"] = scatter.plan_signature(plan)
 
 
+def _offline_meadow(unreal: Any, slots: dict[str, Any], scatter: Any) -> None:
+    sample = "/ProceduralVegetationEditor/SampleAssets/StarterContent/Plant_01/Instances/"
+    micro = scatter.split_macro_micro_slots(slots)[1]
+    existing = micro.get("PlantMeshes", {}).get("entries", [])
+    baked = "/Game/AIBiome/BakedPlants"
+    if any(name != "PlantMeshes" for name in micro) or any(
+        not path.startswith((sample, baked + "/")) for path, _ in existing
+    ):
+        return
+    assets = unreal.EditorAssetLibrary
+    candidates = sorted(assets.list_assets(baked)) if assets.does_directory_exist(baked) else []
+    for path in [*candidates, sample + "Tip_Cluster", sample + "Leaf_01"]:
+        if not assets.does_asset_exist(path):
+            continue
+        mesh = assets.load_asset(path)
+        if not isinstance(mesh, unreal.StaticMesh):
+            continue
+        box = mesh.get_bounding_box()
+        width = max(box.max.x - box.min.x, box.max.y - box.min.y)
+        if width <= 0 or box.max.z <= box.min.z:
+            continue
+        # Use a fixed scale so the correction for a raised or centred pivot is exact.
+        size = min(3.0, max(0.35, 36.0 / width))
+        depth = -size * box.min.z - min(2.0, size * (box.max.z - box.min.z) * 0.10)
+        slots["PlantMeshes"] = {"entries": [(path, 1)], "density": 1.8,
+                                "scale": (size, size), "plant_depth": depth}
+        return
+
+
 def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str, list[list[str]]],
                  tree_meshes: list[str], slug_hint: str | None, density_scale: float,
                  fern_meshes: list[str] | None = None,
                  slots_override: dict[str, dict[str, Any]] | None = None, tree_proxy: bool = True,
                  slot_options: dict[str, dict[str, Any]] | None = None,
-                 biome_id: str | None = None) -> dict[str, Any]:
+                 biome_id: str | None = None, groundcover: str | None = None) -> dict[str, Any]:
     """Build and generate the PCG scatter. ``slots_override`` replaces the mesh arguments."""
     landscape, slug = find_landscape(unreal, slug_hint)
     tag = f"AIBiome:{slug}"
@@ -275,6 +304,14 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
         if slots.get(slot):
             slots[slot] = {**slots[slot], **options}
     slots = rock_piles_to_boulders(slots, lambda path: _mesh_size(unreal, path))
+    # Broad PVE crowns need more room than the generic sapling sampler.
+    trees = slots.get("TreeMeshes") or {}
+    widths = [_mesh_size(unreal, mesh)[0] for mesh, _ in trees.get("entries", [])
+              if mesh.startswith("/Game/AIBiome/BakedTrees/")]
+    if widths:
+        slots["TreeMeshes"] = {**trees, "min_extent": min(400.0, 0.30 * max(widths))}
+    if groundcover == "MEADOW_GRASS" and widths:
+        _offline_meadow(unreal, slots, scatter)
     plan_kwargs: dict[str, Any] = {}
     if biome_id:
         plan_kwargs["biome_id"] = biome_id
@@ -300,7 +337,7 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
     macro_plan = scatter.scatter_plan(
         slug, macro_slots, water_z_cm=_water_z(unreal, scatter, tag), path_mask=mask_path,
         projection=projection, z_range_cm=(origin.z - half.z, origin.z + half.z),
-        density_scale=density_scale, area=None, **plan_kwargs,
+        density_scale=density_scale, area=None, partitioned=True, **plan_kwargs,
     )
     _seat_rocks(unreal, scatter, mat_mod, landscape, slug, macro_plan)
     macro_graph, macro_rebuilt = scatter.ensure_scatter_graph(unreal, macro_plan)
@@ -320,7 +357,10 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
         ground_volume = scatter.ensure_ground_detail_volume(
             unreal, ground_plan, ground_graph, bounds, radius_cm=scatter.GROUND_DETAIL_DEFAULT_RADIUS_CM
         )
-        ground_result = scatter.generate(unreal, ground_volume)
+        if ground_rebuilt:
+            ground_volume.get_editor_property("pcg_component").refresh_pcg_runtime_component(False)
+        # Runtime PCG owns cell generation and eviction around streaming sources.
+        ground_result = {"runtime": True}
         ground_detail = {
             "graph": ground_plan["graph"],
             "graph_rebuilt": ground_rebuilt,
@@ -435,7 +475,7 @@ def apply_fab_scene(
         unreal, scatter, mat_mod, slots_payload, tree_meshes,
         landscape_slug or plan["slug"], plan["density_scale"], fern_meshes=fern_meshes,
         tree_proxy=plan.get("tree_proxy", True), slot_options=plan.get("slot_options"),
-        biome_id=biome_id,
+        biome_id=biome_id, groundcover=(biome_spec or {}).get("groundcover_style"),
     )
 
     light_res = None

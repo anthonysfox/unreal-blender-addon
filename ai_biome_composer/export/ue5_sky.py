@@ -98,8 +98,11 @@ def sky_from_settings(main: dict[str, float], weather: dict[str, float] | None) 
 # ----------------------------------------------------------------------------
 
 def class_path(unreal: Any, name: str) -> str | None:
+    # EditorAssetLibrary logs an error for an unmounted optional plugin root.
+    # The registry can query both package names without resolving a disk path.
+    registry = unreal.AssetRegistryHelpers.get_asset_registry()
     for folder in FOLDERS:
-        if unreal.EditorAssetLibrary.does_asset_exist(f"{folder}/{name}"):
+        if registry.get_assets_by_package_name(f"{folder}/{name}"):
             return f"{folder}/{name}"
     return None
 

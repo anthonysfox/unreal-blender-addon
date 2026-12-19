@@ -530,6 +530,11 @@ def build_sequence(unreal: Any, slug: str, keys: list[Key], *, sky_actor: Any = 
     camera.set_display_name("Flyover Camera")
     cam_tmpl = camera.get_object_template()
     lens = cam_tmpl.get_editor_property("camera_component")
+    # Keep rapid sweeps readable without changing the level's post process.
+    post = lens.get_editor_property("post_process_settings")
+    post.set_editor_property("override_motion_blur_amount", True)
+    post.set_editor_property("motion_blur_amount", 0.05)
+    lens.set_editor_property("post_process_settings", post)
     try:
         filmback = lens.get_editor_property("filmback")
         filmback.set_editor_property("sensor_width", SENSOR_WIDTH_MM)
