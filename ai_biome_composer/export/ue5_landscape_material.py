@@ -51,7 +51,7 @@ DEFAULTS_FOLDER = f"{CONTENT_ROOT}/Defaults"
 MASTER_MATERIAL_NAME = "M_AIBiome_Landscape_Auto"
 ACTIVE_INSTANCE_NAME = "MI_AIBiome_Landscape_Active"
 GROUND_MATERIAL_NAME = "M_AIBiome_Ground"   # what biomes made in the Studio tab use; the one above stays as it is
-GROUND_BUILD_VERSION = "4"   # 4: optional second ground surface in noise patches, soil value/desaturation
+GROUND_BUILD_VERSION = "5"   # Independent scale for the second surface's larger sample.
 SEASON_MPC_PATH = f"{CONTENT_ROOT}/MPC_AIBiome_SeasonSnow"
 
 LAYERS = ("Ground", "Cliff", "Path", "Shoreline")
@@ -148,6 +148,7 @@ GROUND_BLEND_PARAMS: tuple[tuple[str, str, Any, str | None], ...] = (   # name, 
     (GROUND_BLEND_SWITCH, "switch", False, None),
     ("GroundB_Tint", "vector", (0.5, 0.5, 0.5, 1.0), None),
     ("GroundB_Tiling", "scalar", DEFAULT_LAYER_TILING, None),
+    ("GroundB_MacroScale", "scalar", 0.23, None),
     ("GroundB_RoughnessMult", "scalar", 1.0, None),
     ("GroundB_Amount", "scalar", 0.5, None),     # roughly the share of the ground the second surface covers
     ("SoilValue", "scalar", 1.0, None),          # brightness of the first surface
@@ -763,7 +764,8 @@ def flat_layer(g: _Graph, f: dict[str, Any], layer: str, *, mid: bool, height: b
     uv = g.mul(f["xy"], g.param(f"{layer}_Tiling"), 2)
     out = {"bc": g.free_tex(f"{layer}_BaseColor", uv, f["cut"], "RGB", 4), "n": g.free_tex(f"{layer}_Normal", uv, f["cut"], "RGB", 4)}
     if mid:  # a larger copy takes over with distance and in patches
-        wide = g.mul(uv, 0.23, 3)
+        # Recognisable leaves need a much smaller scale change than generic soil.
+        wide = g.mul(uv, g.param("GroundB_MacroScale") if layer == GROUND_BLEND_LAYER else 0.23, 3)
         share = g.sat(g.add(g.mul(f["off"], 0.5, 3), g.mul(f["patch"], g.param("MacroBlendStrength"), 3), 4), 5)
         for key, slot in (("bc", "BaseColor"), ("n", "Normal")):
             out[key] = g.lerp(out[key], g.free_tex(f"{layer}_{slot}", wide, f["cut_mid"], "RGB", 4), share, 6)

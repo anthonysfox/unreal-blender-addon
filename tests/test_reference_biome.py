@@ -157,6 +157,19 @@ class ReferenceBiomeTests(unittest.TestCase):
                                     z_range_cm=(0, 100), exclusions=boxes)
         self.assertEqual(plan["exclusions"], [[-6500, -5000, 450], [800, -1400, 450]])
 
+    def test_reference_leaf_repeats_and_soil(self):
+        for surface, repeat, macro in (("Fallen_Leaves_rmqljcp0", 60, 75), ("Other", 200, 200 / 0.23)):
+            ue = Mock()
+            palette = {"ground": {}, "ground_secondary": {"base_color": surface}, "missing": []}
+            with patch.dict(sys.modules, unreal=ue), patch.object(reference, "_project_palette", return_value=palette):
+                reference._materials({"slug": "tile", "recipe": {}})
+            calls = ue.MaterialEditingLibrary.set_material_instance_scalar_parameter_value.call_args_list
+            values = {call.args[1]: call.args[2] for call in calls}
+            self.assertAlmostEqual(1 / values["GroundB_Tiling"], repeat)
+            self.assertAlmostEqual(repeat / values["GroundB_MacroScale"], macro)
+            self.assertEqual(values["GroundB_Amount"], 0.50)
+            self.assertLess(values["SoilValue"], 0.70)
+
     def test_reference_groundcover_reaches_the_wide_shot(self):
         rules = scatter.biome_slot_rules("temperate_deciduous_forest")
         for slot in ("GrassMeshes", "FernMeshes"):
@@ -199,16 +212,30 @@ class ReferenceBiomeTests(unittest.TestCase):
         recipe = {"placements": {"rock_foliage": {"mesh": "rock", "location_cm": (100, 0, 0)}},
                   "cameras": [{"id": name, "position_cm": (-300, 0, 80), "look_at_cm": (100, 0, 40)}
                               for name in ("wide_establishing", "rock_foliage", "trunk_contact")]}
-        original = [(b["density"], b["cull_distance"]) for b in plan["branches"]]
+        original = [(b["density"], b["cull_distance"], b["scale"]) for b in plan["branches"]]
         reference._configure_scatter(plan, recipe, bounds, (0, 0))
-        self.assertEqual(original, [(b["density"], b["cull_distance"]) for b in plan["branches"]])
         masks = plan["exclusion_boxes"]
-        self.assertEqual(len(masks["foreground"]), 14)
-        self.assertEqual(masks["foreground"][0][2], 80)
+        self.assertEqual(len(masks["foreground"]), 8)
+        self.assertEqual(masks["foreground"][0], (-270, 0, 65, 45, 0))
+        self.assertEqual(masks["foreground"][1][2], 80)
+        self.assertEqual([box[3] for box in masks["wide"]], [250, 375, 500])
+        self.assertEqual(masks["wide"][-1][0] + masks["wide"][-1][2], -300 + 1800)
         by_slot = {b["slot"]: b for b in plan["branches"]}
-        for b in plan["branches"]:
+        for b, (density, cull, scale) in zip(plan["branches"], original):
+            slot = b["slot"]
+            factor = {"GrassMeshes": 1.55, "FernMeshes": 1.8, "LeafMeshes": 1.2}.get(slot, 1)
+            self.assertAlmostEqual(b["density"], density * factor, places=6)
+            self.assertEqual(b["cull_distance"], (7000, 10000) if slot in ("LeafMeshes", "LitterMeshes") else cull)
+            if slot == "LeafMeshes":
+                for old, new in zip(scale, b["scale"]):
+                    self.assertEqual(new, tuple(v * 1.45 for v in old))
             if b["slot"] in ("GrassMeshes", "FernMeshes"):
+                cell_m = 2 * b["extent"] * (1 + b["looseness"]) / 100
+                self.assertLessEqual(b["density"] * cell_m ** 2, 1)
                 self.assertEqual([box[0] for box in masks[b["exclude"][1]]], [500, 100])
+                scattered, hero = masks[b["exclude"][1]]
+                self.assertEqual(scattered, reference._padded_box((500, 0, 45, 45, 0), b["reach_cm"], b["extent"]))
+                self.assertGreaterEqual(hero[2], 30)
                 path = b["entries"][0][0]
                 self.assertLessEqual(b["scale"][1][0] * heights[path], 72.001)
                 if path == "tuft":
@@ -250,7 +277,7 @@ class ReferenceBiomeTests(unittest.TestCase):
         views = [{"id": "trunk_contact", "look_at_cm": [2300, 700, 135]},
                  {"id": "rock_foliage", "look_at_cm": [-1200, 1400, 140]}]
         for slot, name, pos in [("TreeMeshes", "trunk_contact", [2300, 700, 100]),
-                                ("BoulderMeshes", "rock_foliage", [-1200, 1400, 75])]:
+                                ("BoulderMeshes", "rock_foliage", [-1200, 1400, 63])]:
             placed = reference._place_subjects(ue, "tile", {slot: ["/Game/Subject"]},
                                                lambda x, y: 100, placement, views)
             self.assertEqual(placed, {name: {"mesh": "/Game/Subject", "location_cm": pos}})

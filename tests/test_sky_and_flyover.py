@@ -452,7 +452,7 @@ class TestFlightWeatherAndSurroundings(unittest.TestCase):
         self.assertLess(dawn["local_exposure_highlight_contrast_scale"], 1.0)
         self.assertEqual(surr.GRAPH_VERSION, "9")
         self.assertEqual(surr.TREE_KINDS, 8)
-        self.assertEqual(rock_mat.GRAPH_VERSION, "5")
+        self.assertEqual(rock_mat.GRAPH_VERSION, "6")
         self.assertIn("ReedMeshes", scatter.SLOT_RULES)
         self.assertIn("ReedMeshes", scatter.VALLEY_DETAIL_SLOTS)
         self.assertGreaterEqual(scatter.TREE_WATER_MARGIN_CM, 150.0)

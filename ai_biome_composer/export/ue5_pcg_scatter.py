@@ -181,6 +181,24 @@ BIOME_RULE_OVERRIDES: dict[str, dict[str, dict[str, Any]]] = {
 SCANNED_DEADWOOD_RULE = {"lay": False, "upright": False, "tilt_deg": 4.0, "sink": (-2.0, 0.0)}
 
 
+def tune_reference_groundcover(branches: list[dict[str, Any]]) -> None:
+    """Adjust only the reference tile, preserving tier shares and plant heights."""
+    # Measured post-filter densities were 2.06 and 0.55 per m². Smaller
+    # sampler cells keep the increased requests below one point per cell.
+    cover = {"GrassMeshes": (1.55, 11.0), "FernMeshes": (1.80, 19.0)}
+    for branch in branches:
+        slot = branch["slot"]
+        if slot in cover:
+            factor, extent = cover[slot]
+            branch.update(density=round(branch["density"] * factor, 6), extent=extent)
+        elif slot in ("LeafMeshes", "LitterMeshes"):
+            branch["cull_distance"] = (7000, 10000)
+            if slot == "LeafMeshes":
+                branch.update(density=round(branch["density"] * 1.2, 6),
+                              scale=tuple(tuple(v * 1.45 for v in xyz) for xyz in branch["scale"]),
+                              sink=(0.65, 1.15), tilt_deg=0.0, upright=False)
+
+
 def _load_biome_rules() -> Any | None:
     name = "aibiome_core_biome_rules"
     if name in sys.modules:

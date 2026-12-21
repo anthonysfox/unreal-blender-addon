@@ -14,7 +14,7 @@ from typing import Any
 
 CONTENT_ROOT = "/Game/AIBiome"
 MATERIAL_NAME = "M_AIBiome_GroundedRock"
-GRAPH_VERSION = "5"
+GRAPH_VERSION = "6"
 VERSION_TAG = "AIBiomeRockGraph"
 # Texture parameters of the Megascans/Fab materials -> ours.
 ROCK_TEXTURES = {"BaseColorTexture": "Rock_BaseColor", "NormalTexture": "Rock_Normal",
@@ -99,7 +99,10 @@ def _build_graph(unreal: Any, mat_mod: Any, mat: Any, height_tex: Any) -> None:
     up = g.mask((g.node("MaterialExpressionVertexNormalWS", 0), ""), "b", 1)
     dust = g.mul(g.mul(g.sat(g.mul(g.sub(up, 0.72, 2), 4.0, 3), 4), g.sat(g.add(g.mul(ragged, 3.0, 3), 0.5, 4), 5), 6),
                  scalar("Dust", 0.2), 7)
-    cover = g.max(base, dust, 13)
+    # The soil samples use world XY. Keep the scan's own UVs and normals on
+    # vertical faces and undersides, fading in soil from normal Z 0.30 to 0.70.
+    slope_mask = g.sat(g.mul(g.sub(up, 0.30, 2), 2.5, 3), 4)
+    cover = g.max(g.mul(base, slope_mask, 13), dust, 13)
 
     f = mat_mod.ground_fields(g, world)
     layer = mat_mod.flat_layer(g, f, "Ground", mid=True, height=False)

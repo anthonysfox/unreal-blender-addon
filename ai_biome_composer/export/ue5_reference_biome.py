@@ -41,8 +41,9 @@ ANCHORS = {"trunk_contact": "TreeMeshes", "rock_foliage": "BoulderMeshes"}
 # Half-width of the no-tree, no-shrub box around each camera. The point's own extent (0.7-1.55 m) adds to it.
 CAMERA_CLEARANCE_CM = 450.0
 # Damp humus: the soil scan alone reads as orange clay.
-SOIL_TONE = {"SoilValue": 0.70, "SoilDesaturation": 0.38, "MacroBlendStrength": 0.26,
-             "GroundB_Amount": 0.33}
+SOIL_TONE = {"SoilValue": 0.58, "SoilDesaturation": 0.46, "MacroBlendStrength": 0.26,
+             "GroundB_Amount": 0.50, "MoistureDarken": 0.68, "CoverAmount": 0.36}
+HERO_SINK_CM = 12.0
 MORNING = {"sun_temperature_k": 5400.0, "sun_color": (1.0, 1.0, 1.0),
            "fog_density": 0.016, "fog_start_cm": 2200.0,
            "fog_tint": (0.31, 0.34, 0.30)}
@@ -165,11 +166,25 @@ def is_broadleaf(path):
     return bool(re.search("deciduous|broadleaf|oak|beech|birch|aspen|alder|maple|hornbeam", path, re.I))
 
 
+def _forward_box(view, start, end, half_width):
+    """Oriented XY box at signed distances along the camera heading, in cm."""
+    x, y, _ = view["position_cm"]
+    tx, ty, _ = view["look_at_cm"]
+    yaw = math.atan2(ty - y, tx - x)
+    mid = (start + end) / 2
+    return (x + mid * math.cos(yaw), y + mid * math.sin(yaw),
+            (end - start) / 2, half_width, math.degrees(yaw))
+
+
 def _sightlines(cameras):
     """Taper the cleared foreground towards each subject. All distances in cm."""
     boxes = []
     for view in cameras:
         if view["id"] not in ANCHORS:
+            continue
+        if view["id"] == "rock_foliage":
+            # Sampler bounds add another 11-19 cm beyond the lens box.
+            boxes.append(_forward_box(view, -35, 95, 45))
             continue
         x, y, _ = view["position_cm"]
         tx, ty, _ = view["look_at_cm"]
@@ -232,6 +247,9 @@ def _cover_tiers(branches, bounds, height_limit):
             return hi * math.hypot(max(abs(low[0]), abs(high[0])), max(abs(low[1]), abs(high[1])))
 
         branch["reach_cm"] = max(reach(path) for path, _ in group)
+        # The hero previously cleared the entire swept corner of the largest
+        # plant. Retain at least its longest axis, even for off-centre pivots.
+        branch["axis_cm"] = hi * max(abs(v) for path, _ in group for corner in bounds[path] for v in corner[:2])
 
 
 def _configure_scatter(plan, recipe, bounds, centre):
@@ -246,24 +264,26 @@ def _configure_scatter(plan, recipe, bounds, centre):
     # Leave a sheltered transition between the open centre and the 22 m treeline.
     masks["interior"] = [(*centre, 950, 950, 0), (*centre, 950, 950, 45)]
     wide = next(v for v in recipe["cameras"] if v["id"] == "wide_establishing")
-    x, y, _ = wide["position_cm"]
-    tx, ty, _ = wide["look_at_cm"]
-    yaw = math.degrees(math.atan2(ty - y, tx - x))
-    masks["wide"] = [(x + 0.10 * (tx - x), y + 0.10 * (ty - y), 600, 325, yaw)]
+    masks["wide"] = [_forward_box(wide, start, start + 500, width)
+                     for start, width in ((300, 250), (800, 375), (1300, 500))]
+    _load_sibling("ue5_pcg_scatter").tune_reference_groundcover(plan["branches"])
     for slot in ("GrassMeshes", "FernMeshes", "PlantMeshes"):
         branches = [b for b in plan["branches"] if b["slot"] == slot]
         _cover_tiers(branches, bounds, limit)
         for b in branches:
             b["exclude"] = ["foreground"]
             if rocks:
-                key = f"rocks_{slot}_{b['reach_cm']:.2f}"
+                key = f"rocks_{slot}_{b['reach_cm']:.2f}_{b['axis_cm']:.2f}"
                 if key not in masks:
                     masks[key] = [_padded_box(box, b["reach_cm"], b["extent"]) for box in rocks]
+                    if hero and slot in ("GrassMeshes", "FernMeshes"):
+                        # Only the last box is the hero. Leave scattered rock protection intact.
+                        inset, minimum = (14, 13) if slot == "GrassMeshes" else (40, 18)
+                        reach = max(minimum, b["axis_cm"], b["reach_cm"] - inset)
+                        masks[key][-1] = _padded_box(rocks[-1], reach, b["extent"])
                 b["exclude"].append(key)
     for b in plan["branches"]:
-        if b["slot"] == "LeafMeshes":
-            b.update(sink=(0.65, 1.15), tilt_deg=0.0, upright=False)
-        elif b["slot"] == "TreeMeshes":
+        if b["slot"] == "TreeMeshes":
             b["entries"] = [(p, w * (2 if is_broadleaf(p) else 1)) for p, w in b["entries"]]
             b["exclude"] = ["wide"]
         elif b["slot"] in ("ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes"):
@@ -363,11 +383,13 @@ def _materials(ctx):
         mat.apply_layer_wiring(unreal, mi, wiring)
     mat.apply_layer_wiring(unreal, mi, mat.ground_blend_updates(palette["ground"] and palette["ground_secondary"]))
     mel = unreal.MaterialEditingLibrary
-    # 1.5 m repeat for the dense fallen-leaf scan, 2 m for other secondary surfaces.
+    # At 0.23 the original 150 cm repeat also sampled a 652 cm copy.
+    # Keep both leaf samples close to physical scale (60 and 75 cm).
     secondary = palette["ground_secondary"].get("base_color", "")
-    tiling = 1 / 150 if "rmqljcp0" in secondary.lower() else 0.005
-    for name, value in {**SOIL_TONE, "GroundB_Tiling": tiling}.items():
+    tiling, macro = (1 / 60, 0.8) if "rmqljcp0" in secondary.lower() else (0.005, 0.23)
+    for name, value in {**SOIL_TONE, "GroundB_Tiling": tiling, "GroundB_MacroScale": macro}.items():
         mel.set_material_instance_scalar_parameter_value(mi, name, value)
+    mel.set_material_instance_vector_parameter_value(mi, "CoverColor", unreal.LinearColor(0.036, 0.061, 0.032, 1.0))
     mel.set_material_instance_static_switch_parameter_value(mi, mat.USE_TEXTURES_PARAM, bool(palette["ground"]))
     mel.update_material_instance(mi)
     return palette
@@ -389,6 +411,7 @@ def _place_subjects(unreal, slug, slots, heights, placement, cameras, subjects=N
         else:
             shape = placement.read_shape(unreal, mesh)
             z, _ = placement.seat(heights, shape, x, y, placement.axes((0, 0, 1), 0), 1.0)
+            z -= HERO_SINK_CM
         actor = actors.spawn_actor_from_object(mesh, unreal.Vector(x, y, z))
         actor.set_actor_label(f"{slug}_{name}")
         actor.set_folder_path(f"AI_Biome/{slug}")
