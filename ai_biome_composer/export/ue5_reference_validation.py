@@ -11,6 +11,7 @@ import time
 
 from . import ue5_reference_biome as reference
 from . import ue5_validation_report as reports
+from ..core.spatial_ecology import SpatialSurvey
 
 _active = None
 
@@ -131,6 +132,7 @@ def _inspect(ue, slug, assets, views, report):
     v = views["rock_foliage"]
     x, y = v["position_cm"][:2]
     cx, cy = (p - 100 * m for p, m in zip((x, y), v["position_m"]))
+    survey = SpatialSurvey(cx, cy)
     actors = ue.get_editor_subsystem(ue.EditorActorSubsystem)
     start = time.monotonic()
     for actor in actors.get_all_level_actors():
@@ -160,12 +162,14 @@ def _inspect(ue, slug, assets, views, report):
                 if abs(p.x - cx) > 12500 or abs(p.y - cy) > 12500:
                     continue
                 counts[slot]["tile"] += 1
+                survey.add(slot, p.x, p.y)
                 counts[slot]["local"] += (p.x - x)**2 + (p.y - y)**2 <= 500**2
                 if slot in heights:
                     heights[slot].append(abs(t.scale3d.z) * (box.max.z - box.min.z))
                     plants.append((p.x, p.y))
                 elif slot == "BoulderMeshes":
                     rocks.append(_rock(t, box))
+    report["spatial"] = yield from survey.measure()
     report.update(missing_asset_slots=missing, megaplant_selected=selected, megaplant_spawned=sorted(spawned),
                   shaders=_shaders(ue), slots={}, clearance={})
     for slot, scopes in counts.items():

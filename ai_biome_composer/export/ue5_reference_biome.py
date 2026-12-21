@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 
 from ..core.presets import REFERENCE_SEED, get_builtin_preset
+from ..core.spatial_ecology import plan_ecology
 
 
 def _load_sibling(name):
@@ -290,6 +291,44 @@ def _configure_scatter(plan, recipe, bounds, centre):
             b.update(ignore_corridor=True, exclude=["interior"])
 
 
+def _configure_ecology(plan, recipe, bounds, centre, half, heights):
+    """Only the reference single-tile callback enables the extra PCG pass."""
+    if plan.get("partitioned"):
+        return
+    close = next(v for v in recipe["cameras"] if v["id"] == "rock_foliage")
+    local = close["position_cm"][:2]
+    rocks = _rock_boxes(plan, recipe["placements"].get("rock_foliage"), bounds)
+    radius = recipe["spec"]["zones"][0]["radius_m"] * 100
+    ecology = plan_ecology(plan["biome_id"], recipe["seed"], centre, half, radius, local, rocks, heights)
+    if not ecology:
+        return
+    # Retain the original shrubs behind the rock, including those beyond the survey disk.
+    ecology["boxes"]["frame"] = [_forward_box(close, 350, 1200, 600)]
+    trunk = recipe["placements"].get("trunk_contact")
+    if trunk:
+        ecology["boxes"]["trunk"] = [(*trunk["location_cm"][:2], 35, 35, 0)]
+    plan["ecology"] = ecology
+    recipe["spatial_ecology"] = {"version": ecology["version"], "profile": ecology["profile"]}
+    masks = plan["exclusion_boxes"]
+    # Keep original plant exclusions untouched, especially around the hero.
+    # Only the second grass draw can expand. Protect the full swept footprint
+    # there, without the original hero inset or small-rock padding cap.
+    for branch in plan["branches"]:
+        slot = branch["slot"]
+        if slot == "GrassMeshes" and rocks:
+            reach = branch["reach_cm"] * (1 + ecology["profile"]["grass_xy"])
+            key = f"drift_clearance_{branch['seed']}"
+            masks[key] = [(x, y, w + reach, h + reach, yaw) for x, y, w, h, yaw in rocks]
+            branch["candidate_exclude"] = [key]
+        elif slot in ("ShrubMeshes", "DeadwoodMeshes"):
+            branch["candidate_exclude"] = ["wide", "foreground"]
+        elif slot in ("LeafMeshes", "LitterMeshes") and rocks:
+            branch["candidate_exclude"] = ["foreground"]
+    # Woody debris provides shelter points for both sizes of litter.
+    priority = {"TreeMeshes": 0, "DeadwoodMeshes": 1}
+    plan["branches"].sort(key=lambda b: priority.get(b["slot"], 2))
+
+
 def _reference_recipe(spec, request):
     return {"spec": spec, "resolution": request["resolution"], "tier": request["tier"],
             "world_size": request["world_size"], "history": [], "preset": PRESET,
@@ -466,6 +505,7 @@ def _scatter_scene(ctx):
                 bounds[path] = [(v.x, v.y, v.z) for v in (box.min, box.max)]
         recipe["mesh_bounds_cm"] = bounds
         _configure_scatter(plan, recipe, bounds, (cx, cy))
+        _configure_ecology(plan, recipe, bounds, (cx, cy), half_x, heights)
         hero = recipe["placements"].get("rock_foliage")
         if hero and plan["materials"].get(hero["mesh"]):
             material = unreal.EditorAssetLibrary.load_asset(plan["materials"][hero["mesh"]])

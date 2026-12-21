@@ -650,7 +650,8 @@ def _wire_branch_pipeline(
     row: float,
     *,
     unbounded: bool,
-) -> None:
+    spawn: bool = True,
+) -> Any:
     """Wire one scatter branch from surface sampling through pruning and spawner."""
     sampler, ss = g.node(
         "PCGSurfaceSamplerSettings", 1, row,
@@ -774,7 +775,8 @@ def _wire_branch_pipeline(
             ps.set_editor_property("randomized_pruning", True)
         g.edge(spawner_src, prune, "In")
         spawner_src = prune
-    _spawner(unreal, g, br, br["entries"], materials, spawner_src, row)
+    if spawn:
+        _spawner(unreal, g, br, br["entries"], materials, spawner_src, row)
     return spawner_src
 
 
@@ -935,6 +937,15 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
     masks = {name: exclusion_node(boxes, 6 + i)
              for i, (name, boxes) in enumerate(plan.get("exclusion_boxes", {}).items()) if boxes}
 
+    ecology = None
+    if plan.get("ecology") and not plan.get("partitioned"):
+        # The Fab wirer also loads scatter by filename without a parent package.
+        path = Path(__file__).with_name("ue5_pcg_ecology.py")
+        spec = importlib.util.spec_from_file_location("aibiome_pcg_ecology", path)
+        companion = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(companion)
+        ecology = companion.EcologyGraph(g, plan["ecology"], exclusion_node)
+
     spawned = 0
     canopy_node = None
     for row, br in enumerate(plan["branches"]):
@@ -956,12 +967,30 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
             extra_list.append(corridor_exclusion)
         if keep_out is not None and br["slot"] in ("TreeMeshes", "ShrubMeshes", "ScrubMeshes"):
             extra_list.append(keep_out)
+        # Preserve the original shrub sampler/pruning neighbourhood. Only its
+        # alternate draw excludes the wider local and framing masks.
+        if ecology and br["slot"] == "TreeMeshes":
+            extra_list.append(ecology.targets["local"])
         if canopy_node is not None and br.get("canopy_suppress"):
             extra_list.append(canopy_node)
         # Unbounded sampling repeats the entire landscape in each partition cell.
         bounds = graph.get_input_node() if plan.get("partitioned") else None
         pts_out = _wire_branch_pipeline(unreal, g, landscape, bounds, water_box, tuple(extra_list), br,
-                                        materials, r, unbounded=bounds is None)
+                                        materials, r, unbounded=bounds is None, spawn=ecology is None)
+        if ecology:
+            if br["slot"] == "TreeMeshes":
+                pts_out = ecology.screen_trees(pts_out, masks["wide"], keep_out, r)
+
+            def draw(guards):
+                extra = [masks[k] for k in br.get("candidate_exclude", ()) if k in masks]
+                if keep_out is not None and br["slot"] == "DeadwoodMeshes":
+                    extra.append(keep_out)
+                return _wire_branch_pipeline(
+                    unreal, g, landscape, bounds, water_box, (*extra_list, *guards, *extra),
+                    companion.candidate_branch(br, plan["ecology"]), materials, r + 1, unbounded=True, spawn=False)
+
+            source = ecology.apply(br, pts_out, draw, r)
+            _spawner(unreal, g, br, br["entries"], materials, source, r, column=ecology.column)
         if br["slot"] == "TreeMeshes" and pts_out is not None and canopy_node is None:
             bm_cls = getattr(unreal, "PCGBoundsModifierSettings", None)
             if bm_cls is not None:
@@ -1015,8 +1044,8 @@ def _seated_branch(unreal: Any, g: _PCG, br: dict[str, Any], mesh: str, places: 
 
 
 def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, int]], materials: dict[str, Any],
-             source: Any, row: float) -> None:
-    spawner, sps = g.node("PCGStaticMeshSpawnerSettings", 8, row)
+             source: Any, row: float, column: int = 8) -> None:
+    spawner, sps = g.node("PCGStaticMeshSpawnerSettings", column, row)
     selector = sps.get_editor_property("mesh_selector_parameters")
     slot_name = str(br.get("slot") or "")
     micro = is_micro_slot(slot_name)

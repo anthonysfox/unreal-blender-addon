@@ -121,6 +121,42 @@ def promote_baseline(report_path, name):
     return path
 
 
+def _spatial_summary(report, diff):
+    data = report.get("spatial")
+    if not data:
+        return []
+    cover = data["cover_5m"]
+    lines = ["", "## Spatial diagnostics (unscored)", "",
+             f"{data['total_instances']:,} instances. Canopy proxy covers {data['canopy_area_m2']:,} m² "
+             "(1 m cells within 5 m of an instanced tree). Open means outside that radius.", "",
+             "| Slot | Canopy / m² | Open / m² | Canopy / open | Fraction near trees |", "|---|---:|---:|---:|---:|"]
+    for slot, row in data["associations"].items():
+        ratio = row.get("canopy_to_open")
+        if ratio is None and row["canopy_per_m2"] is not None and row["open_per_m2"]:
+            ratio = row["canopy_per_m2"] / row["open_per_m2"]
+        contrast = f"{ratio:.2f}×" if ratio is not None else "—"
+        lines.append(f"| {slot} | {row['canopy_per_m2']} | {row['open_per_m2']} | {contrast} | {row['near_tree_fraction']} |")
+    lines += ["", "Shrubs per m² by distance from clearing centre", ""]
+    for band, row in data["shrub_bands_m"].items():
+        lines.append(f"- {band} m — {row['per_m2']} ({row['count']} shrubs)")
+    lines += ["", f"Grass and ferns per 5 m square — coefficient of variation {cover['cv']}, "
+              f"95th percentile {cover['p95']}, peak {cover['max']}, empty cells {cover['empty_cells']}.",
+              f"Central 20 × 20 m — {cover['centre_per_m2']:.2f}/m², {cover['centre_empty_cells']} of 16 cells empty."]
+    notes = []
+    if not 300000 <= data["total_instances"] <= 318000:
+        notes.append("Outside the 300k–318k reference budget")
+    height = report["slots"].get("GrassMeshes", {}).get("median_height_cm")
+    if height is not None and abs(height - 48.75) > 48.75 * .05:
+        notes.append(f"Grass median {height} cm outside ±5% of 48.75 cm")
+    if report["performance"]["wide_establishing"]["fps"] < 83:
+        notes.append("Wide cadence below 83 FPS")
+    for entry in diff:
+        if entry["metric"].endswith(".local.count") and entry["status"] == "FAIL":
+            notes.append(f"5 m rock_foliage drift in {entry['metric']} ({entry['baseline']} → {entry['value']})")
+    data["notes"] = notes
+    return lines + [""] + [f"- **Review** {note}" for note in notes]
+
+
 def publish(folder, report, baseline=None):
     gates = evaluate_gates(report)
     diff = compare_validation_runs(baseline, report) if baseline else []
@@ -133,6 +169,7 @@ def publish(folder, report, baseline=None):
     lines += ["", "| Slot | Tile count | Local count | Median height cm |", "|---|---:|---:|---:|"]
     for name, s in report["slots"].items():
         lines.append(f"| {name} | {s['tile']['count']} | {s['local']['count']} | {s.get('median_height_cm', '—')} |")
+    lines.extend(_spatial_summary(report, diff))
     for name, rows in (("Gates", gates), ("Regression", diff)):
         if not rows:
             continue
