@@ -36,6 +36,10 @@ VIEWS = (
     ("rock_foliage", (-15, 12, 0.5), (-12, 14, 0.4), 50),
 )
 ANCHORS = {"trunk_contact": "TreeMeshes", "rock_foliage": "BoulderMeshes"}
+# Half-width of the no-tree, no-shrub box around each camera. The point's own extent (0.7-1.55 m) adds to it.
+CAMERA_CLEARANCE_CM = 450.0
+# Damp humus: the soil scan alone reads as orange clay.
+SOIL_TONE = {"SoilValue": 0.72, "SoilDesaturation": 0.3}
 
 
 def reference_cameras():
@@ -44,11 +48,16 @@ def reference_cameras():
             for name, pos, target, lens in VIEWS]
 
 
+def camera_exclusions(cameras):
+    """(x, y, half width) in world cm around every camera that has been placed on the tile."""
+    return [(*view["position_cm"][:2], CAMERA_CLEARANCE_CM) for view in cameras]
+
+
 def _ground_sets(paths):
     # Match siblings by full package prefix, never mix unrelated maps in a folder.
     groups = {}
     for path in sorted(paths):
-        if not re.search(r"forest|moss|soil|leaf.?litter|woodland|ground|dirt", path, re.I):
+        if not re.search(r"forest|moss|soil|leaf.?litter|(?:fallen|dead).?leaves|woodland|ground|dirt", path, re.I):
             continue
         if re.search(r"/(3d|3d_plants|3d_assets|bakedtrees|props|foliage)/|/sm_", path, re.I):
             continue
@@ -91,7 +100,7 @@ def select_assets(meshes, textures, usable):
     classified = _load_sibling("ue5_studio_controller").auto_classify_project_assets(paths)
     # The Studio classifier favours known scan packs. Also accept plain project names.
     extra = {
-        "LeafMeshes": r"leaf_?litter|fallen_?leaves|leaf_?cluster",
+        "LeafMeshes": r"leaf_?litter|(?:fallen|dead)_?leaves|leaf_?cluster",
         "LitterMeshes": r"debris|ground_?litter|twigs",
         # Before grass and trees: scan packs are named e.g. Grassland_..._Tree_Branch_...
         "DeadwoodMeshes": r"deadwood|stump|branch|fallen_?log",
@@ -133,11 +142,16 @@ def select_assets(meshes, textures, usable):
             slots[slot] = selected
         if len(by_pack) < minimum:
             missing.append(slot)
-    ground = next((maps for maps in _ground_sets(local(textures))
-                   if all(usable("Ground", path) for path in maps.values())), {})
+    surfaces = (maps for maps in _ground_sets(local(textures))
+                if all(usable("Ground", path) for path in maps.values()))
+    ground = next(surfaces, {})
     if not ground:
         missing.append("Ground")
-    return {"slots": slots, "ground": ground, "missing": missing}
+    # Optional second surface, blended over the first. Scanned surfaces only, fallen leaves first.
+    others = [maps for maps in surfaces if "/surfaces/" in maps["base_color"].lower()
+              and _pack_key(maps["base_color"]) != _pack_key(ground["base_color"])]
+    secondary = min(others, key=lambda maps: not re.search("leaves|litter", maps["base_color"], re.I), default={})
+    return {"slots": slots, "ground": ground, "ground_secondary": secondary, "missing": missing}
 
 
 def _reference_recipe(spec, request):
@@ -231,7 +245,10 @@ def _materials(ctx):
         wiring = (mat.layer_wiring_updates(layer, palette["ground"], 0.0025, None)
                   if layer == "Ground" and palette["ground"] else mat.layer_unwired_updates(layer))
         mat.apply_layer_wiring(unreal, mi, wiring)
+    mat.apply_layer_wiring(unreal, mi, mat.ground_blend_updates(palette["ground"] and palette["ground_secondary"]))
     mel = unreal.MaterialEditingLibrary
+    for name, value in SOIL_TONE.items():
+        mel.set_material_instance_scalar_parameter_value(mi, name, value)
     mel.set_material_instance_static_switch_parameter_value(mi, mat.USE_TEXTURES_PARAM, bool(palette["ground"]))
     mel.update_material_instance(mi)
     return palette
@@ -298,7 +315,8 @@ def _scatter_scene(ctx):
     return wirer.wire_scatter(unreal, _load_sibling("ue5_pcg_scatter"),
                               _load_sibling("ue5_landscape_material"), groups,
                               slots.get("TreeMeshes", []), slug, 1.0, tree_proxy=False,
-                              biome_id=recipe["spec"]["biome_id"])
+                              biome_id=recipe["spec"]["biome_id"],
+                              exclusions=camera_exclusions(recipe["cameras"]))
 
 
 def _scatter(ctx, done, fail):

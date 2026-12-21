@@ -162,10 +162,18 @@ _SLOT_TO_BUCKET = {
 # Ground-layer tuning applied over the biome matrix, so beds overlap instead of dotting bare soil.
 BIOME_RULE_OVERRIDES: dict[str, dict[str, dict[str, Any]]] = {
     "temperate_deciduous_forest": {
-        "GrassMeshes": {"density": 7.0, "scale": (1.15, 1.75), "gap_layers": ((0.0015, 110.0, 0.6, 1.1),)},
-        # Ferns self-prune at extent * bounds_multiplier (0.5 from the matrix): about 22 cm before scaling.
-        "FernMeshes": {"density": 1.4, "extent": 44.0, "scale": (0.85, 1.55), "gap_layers": ((0.003, 200.0, 0.6, 1.1),)},
-        "ShrubMeshes": {"density": 0.07, "extent": 110.0, "scale": (0.75, 1.35), "gap_layers": ((0.009, 450.0, 0.8, 1.6),)},
+        # Grass grows up to this multiple of a tree's footprint (1.8 elsewhere), which left most of the floor bare.
+        "TreeMeshes": {"canopy_halo": 1.3},
+        "GrassMeshes": {"density": 7.0, "scale": (1.3, 1.7), "gap_layers": ((0.0015, 110.0, 0.6, 1.1),),
+                        "tiers": ((0.45, 10000, 14000), (0.30, 13000, 17000), (0.25, 16000, 20000))},
+        # The sampler places at most one point per 2 * extent * (1 + looseness) square, so a large extent
+        # caps the density before self-pruning (extent * bounds_multiplier) ever does.
+        "FernMeshes": {"density": 1.2, "extent": 24.0, "scale": (1.0, 1.7), "gap_layers": ((0.003, 200.0, 0.6, 1.1),),
+                       "tiers": ((0.5, 11000, 15000), (0.5, 15000, 20000))},
+        "ShrubMeshes": {"density": 0.065, "extent": 70.0, "scale": (0.75, 1.35), "gap_layers": ((0.004, 350.0, 0.8, 1.6),)},
+        "LitterMeshes": {"density": 0.45, "extent": 22.0, "cull_distance": (12000, 16000)},
+        # Flat leaf mats rest on the soil.
+        "LeafMeshes": {"density": 0.8, "extent": 18.0, "sink": (-0.3, 0.2), "cull_distance": (12000, 16000)},
         "DeadwoodMeshes": {"density": 0.035, "extent": 90.0},
     },
 }
@@ -365,7 +373,8 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
                  flow_mask: str | None = None,
                  talus_mask: str | None = None,
                  graph_name_override: str | None = None,
-                 micro_only: bool = False, partitioned: bool = False) -> dict[str, Any]:
+                 micro_only: bool = False, partitioned: bool = False,
+                 exclusions: list[tuple[float, float, float]] | None = None) -> dict[str, Any]:
     """Everything the graph builder needs, as plain data (also hashed into the signature).
 
     ``slots`` maps slot name -> {"entries": [(mesh, weight)], "proxy": bool}. Empty slots are dropped.
@@ -434,6 +443,8 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
         "seated": {},            # {slot: {mesh: [placement]}} from ue5_rock_placement
         "materials": {},         # {mesh: material} overrides from ue5_rock_material
     }
+    if exclusions:  # (x, y, half width) boxes kept free of trees and shrubs
+        plan["exclusions"] = [[round(float(v), 1) for v in box] for box in exclusions]
     plan["signature"] = plan_signature(plan)
     return plan
 
@@ -884,6 +895,22 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         bs.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
         bs.set_editor_property("cull_points_outside_volume", False)
 
+    keep_out = None
+    if plan.get("exclusions"):
+        points = []
+        for x, y, half in plan["exclusions"]:
+            point = unreal.PCGPoint()
+            point.set_editor_property("transform", unreal.Transform(unreal.Vector(x, y, sum(plan["z_range_cm"]) / 2.0)))
+            point.set_editor_property("bounds_min", unreal.Vector(-half, -half, -1.0e5))
+            point.set_editor_property("bounds_max", unreal.Vector(half, half, 1.0e5))
+            point.set_editor_property("steepness", 1.0)
+            point.set_editor_property("density", 1.0)
+            points.append(point)
+        keep_out, ks = g.node("PCGCreatePointsSettings", 0, 5)
+        _set_first_property(ks, ("points_to_create", "points"), points)
+        ks.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
+        ks.set_editor_property("cull_points_outside_volume", False)
+
     spawned = 0
     canopy_node = None
     for row, br in enumerate(plan["branches"]):
@@ -901,6 +928,8 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
             extra_list.append(_make_z_box(unreal, g, br["shore_top_cm"], plan["z_range_cm"][1] + 1000.0, r + 0.5))
         if corridor_exclusion is not None and br["slot"] in ("TreeMeshes", "ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes"):
             extra_list.append(corridor_exclusion)
+        if keep_out is not None and br["slot"] in ("TreeMeshes", "ShrubMeshes", "ScrubMeshes"):
+            extra_list.append(keep_out)
         if canopy_node is not None and br.get("canopy_suppress"):
             extra_list.append(canopy_node)
         # Unbounded sampling repeats the entire landscape in each partition cell.
@@ -912,8 +941,9 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
             if bm_cls is not None:
                 try:
                     cmod, cms = g.node("PCGBoundsModifierSettings", 7.5, r + 0.5)
-                    cms.set_editor_property("bounds_min", unreal.Vector(1.8, 1.8, 1.0))
-                    cms.set_editor_property("bounds_max", unreal.Vector(1.8, 1.8, 1.0))
+                    halo = float(br.get("canopy_halo", 1.8))
+                    cms.set_editor_property("bounds_min", unreal.Vector(halo, halo, 1.0))
+                    cms.set_editor_property("bounds_max", unreal.Vector(halo, halo, 1.0))
                     cms.set_editor_property("mode", _enum(unreal, "PCGBoundsModifierMode", "SCALE"))
                     g.edge(pts_out, cmod, "In")
                     canopy_node = cmod

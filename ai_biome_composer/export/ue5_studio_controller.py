@@ -232,7 +232,7 @@ def auto_classify_project_assets(
         if "/pn_groundfoliage/" in low:
             slots["PlantMeshes"].append(raw)
             continue
-        if "fallen_leaves" in low:
+        if "fallen_leaves" in low or "dead_leaves" in low:
             slots["LeafMeshes"].append(raw)
             continue
         if re.search(r"ground_root|ground_rock|rocky_ground|/debris_mossy_(tree_roots|pebble)", low):

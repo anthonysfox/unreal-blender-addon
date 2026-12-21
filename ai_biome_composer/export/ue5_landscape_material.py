@@ -51,7 +51,7 @@ DEFAULTS_FOLDER = f"{CONTENT_ROOT}/Defaults"
 MASTER_MATERIAL_NAME = "M_AIBiome_Landscape_Auto"
 ACTIVE_INSTANCE_NAME = "MI_AIBiome_Landscape_Active"
 GROUND_MATERIAL_NAME = "M_AIBiome_Ground"   # what biomes made in the Studio tab use; the one above stays as it is
-GROUND_BUILD_VERSION = "3"   # 3: optional Z-up snow/weather blend from MPC_AIBiome_SeasonSnow
+GROUND_BUILD_VERSION = "4"   # 4: optional second ground surface in noise patches, soil value/desaturation
 SEASON_MPC_PATH = f"{CONTENT_ROOT}/MPC_AIBiome_SeasonSnow"
 
 LAYERS = ("Ground", "Cliff", "Path", "Shoreline")
@@ -137,6 +137,30 @@ GROUND_EXTRAS: tuple[tuple[str, str, str, Any], ...] = (
     ("DustColor", "vector", GROUP_WEATHER, (0.36, 0.27, 0.17, 1.0)),
 )
 WEATHER_PARAMS = ("Wetness", "Snow", "Dust")
+# A second surface laid over the Ground layer in world-space patches (off unless wired), and the soil's own tone.
+GROUND_BLEND_LAYER = "GroundB"
+GROUND_BLEND_SWITCH = f"{GROUND_BLEND_LAYER}_{LAYER_TEXTURED_SUFFIX}"
+GROUP_GROUND_BLEND = "9. Ground Blend"
+GROUND_BLEND_PARAMS: tuple[tuple[str, str, Any, str | None], ...] = (   # name, kind, default, texture slot
+    ("GroundB_BaseColor", "texture", "color", "color"),
+    ("GroundB_Normal", "texture", "normal", "normal"),
+    ("GroundB_ORM", "texture", "orm", "orm"),
+    (GROUND_BLEND_SWITCH, "switch", False, None),
+    ("GroundB_Tint", "vector", (0.5, 0.5, 0.5, 1.0), None),
+    ("GroundB_Tiling", "scalar", DEFAULT_LAYER_TILING, None),
+    ("GroundB_RoughnessMult", "scalar", 1.0, None),
+    ("GroundB_Amount", "scalar", 0.5, None),     # roughly the share of the ground the second surface covers
+    ("SoilValue", "scalar", 1.0, None),          # brightness of the first surface
+    ("SoilDesaturation", "scalar", 0.0, None),
+)
+
+
+def ground_blend_updates(textures: dict[str, str] | None) -> dict[str, Any]:
+    """Instance values that wire (or switch off) the second ground surface, for apply_layer_wiring."""
+    slot_names = {"base_color": "BaseColor", "normal": "Normal", "orm": "ORM"}
+    wired = {f"{GROUND_BLEND_LAYER}_{slot_names[k]}": v for k, v in (textures or {}).items() if k in slot_names and v}
+    return {"textures": wired, "scalars": {}, "switches": {GROUND_BLEND_SWITCH: len(wired) == len(slot_names)},
+            "reset_height": False}
 # Everything the ground next to a surface depends on: copied to the surroundings and the rocks so they match it.
 SHARED_TEXTURES = ("Ground_BaseColor", "Ground_Normal", "Ground_ORM")
 SHARED_SCALARS = ("Ground_Tiling", "MacroBlendStrength", "Ground_RoughnessMult", "TextureTintStrength", "DryRoughnessMin", "CoverAmount",
@@ -464,6 +488,9 @@ class _Graph:
         self.params = {p["name"]: p for p in landscape_material_parameters()}
         self.params.update({name: {"name": name, "kind": kind, "group": group, "default": default, "priority": i, "slot": None}
                             for i, (name, kind, group, default) in enumerate(GROUND_EXTRAS)})
+        self.params.update({name: {"name": name, "kind": kind, "group": GROUP_GROUND_BLEND, "default": default,
+                                   "priority": i, "slot": slot}
+                            for i, (name, kind, default, slot) in enumerate(GROUND_BLEND_PARAMS)})
         self.cache: dict[Any, Any] = {}
 
     def node(self, cls: str, col: int, **props: Any) -> Any:
@@ -855,7 +882,16 @@ def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
                  "r": g.mul(UNTEXTURED_ROUGHNESS[layer], g.param(f"{layer}_RoughnessMult"), 5)}
         layers[layer] = {k: g.switch(g.switch(tex[k], plain[k], 10, name=f"{layer}_{LAYER_TEXTURED_SUFFIX}"), plain[k], 11)
                          for k in plain}
-    layers["Ground"]["bc"] = covered(g, f, g.mul(layers["Ground"]["bc"], variation, 12), 13)
+    soil = layers["Ground"]
+    grey = g.dot(soil["bc"], g.const3(LUMA, 1), 11)
+    soil["bc"] = g.mul(g.lerp(soil["bc"], grey, g.param("SoilDesaturation"), 11), g.param("SoilValue"), 12)
+    # Patches a few metres wide, computed in world space so they hold at any distance.
+    second = flat_layer(g, f, GROUND_BLEND_LAYER, mid=True, height=False)
+    ragged = g.add(f["patch"], g.mul(g.sub(f["fine"], 0.5, 2), 0.5, 3), 4)
+    share = g.sat(g.add(g.mul(g.sub(ragged, g.sub(1.0, g.param("GroundB_Amount"), 4), 5), 4.0, 6), 0.5, 7), 8)
+    for key in ("bc", "n", "r", "ao"):
+        soil[key] = g.switch(g.lerp(soil[key], second[key], share, 12), soil[key], 12, name=GROUND_BLEND_SWITCH)
+    soil["bc"] = covered(g, f, g.mul(soil["bc"], variation, 12), 13)
     for layer in ("Cliff", "Path"):
         layers[layer]["bc"] = g.mul(layers[layer]["bc"], variation, 12)
 

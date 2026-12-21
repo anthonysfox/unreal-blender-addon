@@ -272,7 +272,8 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
                  fern_meshes: list[str] | None = None,
                  slots_override: dict[str, dict[str, Any]] | None = None, tree_proxy: bool = True,
                  slot_options: dict[str, dict[str, Any]] | None = None,
-                 biome_id: str | None = None, groundcover: str | None = None) -> dict[str, Any]:
+                 biome_id: str | None = None, groundcover: str | None = None,
+                 exclusions: list[tuple[float, float, float]] | None = None) -> dict[str, Any]:
     """Build and generate the PCG scatter. ``slots_override`` replaces the mesh arguments."""
     landscape, slug = find_landscape(unreal, slug_hint)
     tag = f"AIBiome:{slug}"
@@ -315,6 +316,8 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
     plan_kwargs: dict[str, Any] = {}
     if biome_id:
         plan_kwargs["biome_id"] = biome_id
+    if exclusions:
+        plan_kwargs["exclusions"] = exclusions
     if flow_mask:
         plan_kwargs["flow_mask"] = flow_mask
     if talus_mask:

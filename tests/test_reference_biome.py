@@ -115,6 +115,60 @@ class ReferenceBiomeTests(unittest.TestCase):
         self.assertEqual((scanned["sink"], scanned["lay"]), ((-2.0, 0.0), False))
         self.assertTrue(deadwood("/Game/PVE/Branch_Dead_01")["lay"])
 
+    def test_dead_leaves_are_flat_leaf_mats_not_deadwood(self):
+        mesh = "/Game/Fab/Megascans/Plants/Dead_Leaves_rbtnZ/High/rbtnZ_tier_1/StaticMeshes/SM_rbtnZ_VarA"
+        ue = Mock()
+        ue.StaticMesh = type("StaticMesh", (), {})
+        flat = ue.StaticMesh()
+        flat.get_bounding_box = lambda: SimpleNamespace(
+            min=SimpleNamespace(x=0, y=0, z=0), max=SimpleNamespace(x=40, y=30, z=0.5))
+        registry = ue.AssetRegistryHelpers.get_asset_registry.return_value
+        registry.is_loading_assets.return_value = False
+        registry.get_assets_by_path.return_value = [
+            SimpleNamespace(package_name=mesh, asset_class_path=SimpleNamespace(asset_name="StaticMesh"))]
+        ue.EditorAssetLibrary.load_asset.return_value = flat
+        with patch.dict(sys.modules, unreal=ue):
+            self.assertEqual(reference._project_palette()["slots"], {"LeafMeshes": [mesh]})
+
+    def test_secondary_surface_and_single_surface_fallback(self):
+        def maps(pack):
+            return [f"/Game/Fab/Megascans/Surfaces/{pack}/T_x_{suffix}" for suffix in ("B", "N", "ORM")]
+        floor, leaves = maps("Forest_Floor_a"), maps("Fallen_Leaves_b")
+        both = reference.select_assets([], leaves + floor, lambda *_: True)
+        self.assertIn("Forest_Floor", both["ground"]["base_color"])
+        self.assertIn("Fallen_Leaves", both["ground_secondary"]["base_color"])
+        single = reference.select_assets([], floor, lambda *_: True)
+        self.assertEqual(single["ground"], both["ground"])
+        self.assertEqual(single["ground_secondary"], {})
+        material = reference._load_sibling("ue5_landscape_material")
+        on = material.ground_blend_updates(both["ground_secondary"])
+        self.assertTrue(on["switches"]["GroundB_UseTextures"])
+        self.assertEqual(sorted(on["textures"]), ["GroundB_BaseColor", "GroundB_Normal", "GroundB_ORM"])
+        self.assertFalse(material.ground_blend_updates({})["switches"]["GroundB_UseTextures"])
+
+    def test_camera_sightlines_are_kept_clear(self):
+        cameras = [{"position_cm": [-6500, -5000, 1900]}, {"position_cm": [800, -1400, 170]}]
+        boxes = reference.camera_exclusions(cameras)
+        self.assertEqual(boxes, [(-6500, -5000, 450.0), (800, -1400, 450.0)])
+        slots = {"TreeMeshes": {"entries": [("/Game/Oak", 60)]}}
+        plan = scatter.scatter_plan("t", slots, water_z_cm=None, path_mask=None, projection=None,
+                                    z_range_cm=(0, 100), exclusions=boxes)
+        self.assertEqual(plan["exclusions"], [[-6500, -5000, 450], [800, -1400, 450]])
+
+    def test_reference_groundcover_reaches_the_wide_shot(self):
+        rules = scatter.biome_slot_rules("temperate_deciduous_forest")
+        for slot in ("GrassMeshes", "FernMeshes"):
+            self.assertTrue(all(14000 <= end <= 20000 for _, _, end in rules[slot]["tiers"]), slot)
+        for slot in ("LeafMeshes", "LitterMeshes"):
+            self.assertGreaterEqual(rules[slot]["cull_distance"][1], 14000)
+        self.assertEqual(rules["LeafMeshes"]["sink"], (-0.3, 0.2))
+        # The sampler cannot place more than one point per cell; keep the configured densities reachable.
+        for slot in ("GrassMeshes", "FernMeshes", "LitterMeshes", "LeafMeshes", "ShrubMeshes"):
+            rule = rules[slot]
+            cell_m = 2 * rule["extent"] * (1 + rule["looseness"]) / 100
+            share = max((part for part, _, _ in rule.get("tiers", ())), default=1.0)
+            self.assertLessEqual(rule["density"] * share, 1 / cell_m ** 2, slot)
+
     def test_registry_missing_and_unloadable_assets(self):
         ue = Mock()
         ue.StaticMesh = type("StaticMesh", (), {})
