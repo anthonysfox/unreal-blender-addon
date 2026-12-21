@@ -17,7 +17,8 @@ r = v.reports
 def report():
     return dict(run_id="original", missing_asset_slots=[], megaplant_selected=[], megaplant_spawned=[],
                 shaders={k: dict(errors=0, pixel=300, vertex=100, version="5") for k in r.SHADERS},
-                slots={"GrassMeshes": {k: dict(count=100, per_m2=100 / area) for k, area in r.AREAS.items()}},
+                slots={slot: {k: dict(count=100, per_m2=100 / area) for k, area in r.AREAS.items()}
+                       for slot in r.REQUIRED_SLOTS},
                 performance={k: dict(ms=20, fps=50) for k in r.TIMED},
                 clearance={k: r.clearance([(0, 0, 100)], [(105, 0)]) for k in ("hero", "scatter")})
 
@@ -74,7 +75,7 @@ class Gates(unittest.TestCase):
             self.assertEqual(worst(r.compare_validation_runs(report(), data)), relative)
 
     def test_clearance(self):
-        for n, status in [(0, "PASS"), (1, "WARN"), (3, "FAIL")]:
+        for n, status in [(0, "PASS"), (1, "FAIL"), (3, "FAIL")]:
             sample = r.clearance([(0, 0, 100)], [(65, 0), (0, 99)] + [(3, 4)] * n)
             self.assertEqual(sample["deep_pairs"], n)
             self.assertEqual(sample["min_cm"], -95 if n else -35)

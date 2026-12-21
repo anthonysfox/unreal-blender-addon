@@ -52,6 +52,11 @@ MASTER_MATERIAL_NAME = "M_AIBiome_Landscape_Auto"
 ACTIVE_INSTANCE_NAME = "MI_AIBiome_Landscape_Active"
 GROUND_MATERIAL_NAME = "M_AIBiome_Ground"   # what biomes made in the Studio tab use; the one above stays as it is
 GROUND_BUILD_VERSION = "5"   # Independent scale for the second surface's larger sample.
+REFERENCE_GROUND_NAME = "M_AIBiome_Ground_Phase4D"
+REFERENCE_GROUND_VERSION = "2"
+MEADOW_TURF = (0.92, 1.08, 0.53)
+WOODLAND_MOSS = (0.47, 0.69, 0.32)
+ECOLOGY_MASKS = {"clearing": "Mask_Clearing", "curvature": "Mask_Curvature"}
 SEASON_MPC_PATH = f"{CONTENT_ROOT}/MPC_AIBiome_SeasonSnow"
 
 LAYERS = ("Ground", "Cliff", "Path", "Shoreline")
@@ -359,9 +364,7 @@ def mask_asset_name(slug: str, stem: str) -> str:
     return f"T_{slug}_Mask_{stem.title()}"
 
 
-# ----------------------------------------------------------------------------
-# Unreal side
-# ----------------------------------------------------------------------------
+# ---- Unreal side ----
 
 def _log(message: str) -> None:
     line = f"[AI Biome] {message}"
@@ -461,11 +464,12 @@ def ensure_default_textures(unreal: Any) -> dict[str, Any]:
     return out
 
 
-def import_mask_textures(unreal: Any, mask_files: dict[str, str], slug: str) -> dict[str, Any]:
+def import_mask_textures(unreal: Any, mask_files: dict[str, str], slug: str,
+                         mask_params: dict[str, str] = MASK_PARAMS) -> dict[str, Any]:
     """Import (or re-import over) the Blender masks as linear, clamped TC_MASKS textures."""
     folder = f"{CONTENT_ROOT}/{slug}"
     out: dict[str, Any] = {}
-    for stem in MASK_PARAMS:
+    for stem in mask_params:
         source = mask_files.get(stem)
         if not source or not Path(source).is_file():
             continue
@@ -737,12 +741,13 @@ def _build_graph(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
     return unreal.MaterialEditingLibrary.get_num_material_expressions(material)
 
 
-def ground_fields(g: _Graph, world: Any) -> dict[str, Any]:
+def ground_fields(g: _Graph, world: Any, *, ecology=False) -> dict[str, Any]:
     """Noise, slope and distance that the ground shaders share. Same numbers everywhere, so neighbours agree."""
     xyz = (world, "XYZ")
+    patch_xyz = g.mul(xyz, g.max(g.param("EcologyMacroScale"), 0.05, 1), 2) if ecology else xyz
     depth = (g.node("MaterialExpressionPixelDepth", 0), "")
     return {"xy": (world, "XY"), "xyz": xyz, "up": g.mask((g.node("MaterialExpressionVertexNormalWS", 0), ""), "b", 1),
-            "broad": g.noise(xyz, 0.00022, 3, 1), "patch": g.noise(xyz, 0.0011, 3, 1), "fine": g.noise(xyz, 0.006, 3, 1),
+            "broad": g.noise(xyz, 0.00022, 3, 1), "patch": g.noise(patch_xyz, 0.0011, 3, 1), "fine": g.noise(xyz, 0.006, 3, 1),
             "off": g.sat(g.div(depth, 7000.0, 1), 2), "cut": g.cut(xyz, 0.0009), "cut_mid": g.cut(xyz, 0.00025)}
 
 
@@ -861,11 +866,41 @@ def weathered(g: _Graph, f: dict[str, Any], s: dict[str, Any], col: int, *, pudd
     return out
 
 
-def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
+def _surface_response(g, uv, moisture, flow, ragged, distance):
+    """Reuse the two ground scans and patch field. Clearing falloff approximates woodland shade."""
+    for i, name in enumerate(ECOLOGY_MASKS.values()):
+        g.params[name] = dict(group=GROUP_BOUNDS, priority=7 + i, slot="mask")
+    clearing = (g.texture("Mask_Clearing", uv, 5, clamp=True), "R")
+    curvature = (g.texture("Mask_Curvature", uv, 5, clamp=True), "R")
+    # The exported Laplacian is positive in a bowl, with flat encoded at 0.5.
+    dip = g.sat(g.mul(g.sub(curvature, 0.5, 6), 2.0, 7), 8)
+    water = g.sat(g.add(moisture, g.mul(g.max(flow, dip, 9), 0.45, 10), 11), 12)
+    patch = g.sat(g.mul(g.sub(ragged, 0.20, 5), 1.7, 6), 7)
+    woodland = g.sub(1.0, clearing, 6)
+    edge = g.mul(g.mul(clearing, woodland, 7), 4.0, 8)
+    shade = g.sat(g.add(g.mul(woodland, g.lerp(0.52, 1.0, patch, 8), 9),
+                        g.mul(edge, g.sub(patch, 0.35, 8), 9), 10), 11)
+    strength = g.sat(g.param("EcologyStrength"), 1)
+    damp = g.sat(g.add(water, g.mul(shade, 0.70, 12), 13), 14)
+    humus = g.mul(g.sat(g.param("HumusStrength"), 1), g.max(damp, shade, 15), 16)
+    # Recolour the scan by luminance so orange soil cannot dominate the distant
+    # meadow. Keep more of the original colour and leaf detail close to the lens.
+    olive = g.lerp(g.const3(MEADOW_TURF, 1), g.const3(WOODLAND_MOSS, 1), humus, 17)
+    wet = g.mul(g.sat(g.param("DampPatchStrength"), 1), damp, 15)
+    tint = g.mul(olive, g.lerp(1.0, 0.68, wet, 16), 18)
+    coverage = g.lerp(0.42, 0.84, distance, 6)
+    blend = g.mul(strength, g.max(coverage, humus, 17), 18)
+    leaves = g.mul(g.sub(shade, 0.38, 12), g.mul(strength, g.param("LeafAccumulationStrength"), 2), 13)
+    return leaves, tint, blend, g.mul(g.mul(wet, strength, 16), 0.18, 17)
+
+
+def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any], ecology=None) -> int:
     """The material of generated landscapes: the same layers, masks and parameters as the master, better shaded."""
     g = _Graph(unreal, material, defaults)
     world = g.node("MaterialExpressionWorldPosition", 0)
-    f = ground_fields(g, world)
+    for i, (name, value) in enumerate((ecology or {}).items()):
+        g.params[name] = dict(kind="scalar", group="10. Surface Ecology", priority=i, default=value)
+    f = ground_fields(g, world, ecology=bool(ecology))
     breakup = g.add(g.mul(g.sub(f["fine"], 0.5, 2), 0.14, 3), g.mul(g.sub(f["patch"], 0.5, 2), 0.16, 3), 4)
     slope_t = g.sat(g.mul(g.sub(g.param("RockStartNormalZ"), g.add(f["up"], breakup, 5), 6), g.param("RockSharpness"), 7), 8)
     origin = g.mask(g.param("LandscapeOriginXY"), "rg", 1)
@@ -890,10 +925,17 @@ def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
     # Patches a few metres wide, computed in world space so they hold at any distance.
     second = flat_layer(g, f, GROUND_BLEND_LAYER, mid=True, height=False)
     ragged = g.add(f["patch"], g.mul(g.sub(f["fine"], 0.5, 2), 0.5, 3), 4)
-    share = g.sat(g.add(g.mul(g.sub(ragged, g.sub(1.0, g.param("GroundB_Amount"), 4), 5), 4.0, 6), 0.5, 7), 8)
+    amount = g.param("GroundB_Amount")
+    if ecology:
+        leaves, tint, blend, soften = _surface_response(g, uv, m_moist, m_flow, ragged, f["off"])
+        amount = g.sat(g.add(amount, leaves, 14), 15)
+    share = g.sat(g.add(g.mul(g.sub(ragged, g.sub(1.0, amount, 4), 5), 4.0, 6), 0.5, 7), 8)
     for key in ("bc", "n", "r", "ao"):
         soil[key] = g.switch(g.lerp(soil[key], second[key], share, 12), soil[key], 12, name=GROUND_BLEND_SWITCH)
     soil["bc"] = covered(g, f, g.mul(soil["bc"], variation, 12), 13)
+    if ecology:
+        value = g.dot(soil["bc"], g.const3(LUMA, 1), 14)
+        soil["bc"] = g.lerp(soil["bc"], g.mul(value, tint, 19), blend, 20)
     for layer in ("Cliff", "Path"):
         layers[layer]["bc"] = g.mul(layers[layer]["bc"], variation, 12)
 
@@ -906,6 +948,9 @@ def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
     damp_mask = g.sat(g.add(m_moist, g.mul(m_flow, g.param("FlowWetnessStrength"), 11), 12), 12)
     damp = g.mul(g.lerp(1.0, g.param("WetDarkenFactor"), wet, 13), g.lerp(1.0, g.param("MoistureDarken"), damp_mask, 13), 14)
     rough = g.max(g.mul(mix["r"], g.lerp(1.0, g.param("MoistureRoughnessMult"), damp_mask, 13), 17), g.param("DryRoughnessMin"), 18)
+    if ecology:
+        soil_weight = g.mul(g.sub(1.0, rock_mix, 11), g.sub(1.0, m_path, 6), 12)
+        rough = g.sub(rough, g.mul(soften, soil_weight, 18), 19)
     s = weathered(g, f, {"bc": g.mul(mix["bc"], damp, 17), "n": mix["n"], "r": g.lerp(rough, g.param("WetRoughness"), wet, 19)}, 20)
     g.output(s["bc"], "MP_BASE_COLOR")
     g.output(s["n"], "MP_NORMAL")
@@ -918,21 +963,31 @@ def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any]) -> int:
 
 def ensure_ground_material(unreal: Any, defaults: dict[str, Any] | None = None, force: bool = False) -> Any:
     """Create or update the landscape material of generated biomes."""
+    return _ensure_ground(unreal, defaults, force, GROUND_MATERIAL_NAME, GROUND_BUILD_VERSION, None)[0]
+
+
+def ensure_reference_ground(unreal, defaults, ecology, force=False):
+    return _ensure_ground(unreal, defaults, force, REFERENCE_GROUND_NAME, REFERENCE_GROUND_VERSION, ecology)
+
+
+def _ensure_ground(unreal, defaults, force, name, version, ecology):
     eal, mel = unreal.EditorAssetLibrary, unreal.MaterialEditingLibrary
-    mat, created = _get_or_create(unreal, GROUND_MATERIAL_NAME, unreal.Material, unreal.MaterialFactoryNew())
-    if not created and not force and eal.get_metadata_tag(mat, VERSION_TAG) == GROUND_BUILD_VERSION:
-        return mat
+    mat, created = _get_or_create(unreal, name, unreal.Material, unreal.MaterialFactoryNew())
+    if not created and not force and eal.get_metadata_tag(mat, VERSION_TAG) == version:
+        return mat, False
     mel.delete_all_material_expressions(mat)
     configure_tessellation(unreal, mat)
-    count = _build_ground(unreal, mat, defaults or ensure_default_textures(unreal))
-    errors = compile_errors(unreal, mat)
+    count = _build_ground(unreal, mat, defaults or ensure_default_textures(unreal), ecology)
+    errors = list(mel.recompile_material(mat) or []) if ecology else compile_errors(unreal, mat)
     LAST_COMPILE_ERRORS[:] = errors
-    eal.set_metadata_tag(mat, VERSION_TAG, GROUND_BUILD_VERSION)
+    if ecology and (errors or mel.get_material_error_expressions(mat)):
+        raise RuntimeError(f"{name} failed to compile: {errors}")
+    eal.set_metadata_tag(mat, VERSION_TAG, version)
     eal.save_loaded_asset(mat, False)
-    _log(f"Built {GROUND_MATERIAL_NAME} v{GROUND_BUILD_VERSION} ({count} expressions, {len(errors)} compile errors).")
+    _log(f"Built {name} v{version} ({count} expressions, {len(errors)} compile errors).")
     for err in errors:
         _log(f"  material error: {err}")
-    return mat
+    return mat, True
 
 
 def copy_ground(unreal: Any, source: Any, target: Any) -> None:
@@ -1024,13 +1079,14 @@ def biome_instance_path(slug: str) -> str:
     return f"{CONTENT_ROOT}/{slug}/MI_{slug}_Landscape"
 
 
-def ensure_biome_instance(unreal: Any, master: Any, slug: str) -> Any:
+def ensure_biome_instance(unreal: Any, master: Any, slug: str, *, reference=False) -> Any:
     """This biome's own landscape instance, so biomes in other levels keep their look.
 
     A new one starts as a copy of the shared instance, which carries the surfaces already wired in this project.
-    It always uses the ground material; ``master`` is what the shared instance keeps using.
+    Only reference imports pass an isolated ground master directly.
     """
-    master = ensure_ground_material(unreal)
+    if not reference:
+        master = ensure_ground_material(unreal)
     eal = unreal.EditorAssetLibrary
     path = biome_instance_path(slug)
     if eal.does_asset_exist(path):

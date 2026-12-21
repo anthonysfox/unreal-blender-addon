@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import re
 
+from ..core.ecology_rules import REFERENCE_SURFACE
 from ..core.presets import REFERENCE_SEED, get_builtin_preset
 from ..core.spatial_ecology import plan_ecology
 
@@ -263,7 +264,9 @@ def _configure_scatter(plan, recipe, bounds, centre):
     limit = min(75, max(50, 0.6 * hero_height))
     masks = plan["exclusion_boxes"] = {"foreground": _sightlines(recipe["cameras"])}
     # Leave a sheltered transition between the open centre and the 22 m treeline.
-    masks["interior"] = [(*centre, 950, 950, 0), (*centre, 950, 950, 45)]
+    masks["interior"] = [(*centre, 1000, 1000, 0), (*centre, 1000, 1000, 45)]
+    close = next(v for v in recipe["cameras"] if v["id"] == "rock_foliage")
+    masks["shrub_local"] = [(*close["position_cm"][:2], 500, 500, 0)]
     wide = next(v for v in recipe["cameras"] if v["id"] == "wide_establishing")
     masks["wide"] = [_forward_box(wide, start, start + 500, width)
                      for start, width in ((300, 250), (800, 375), (1300, 500))]
@@ -289,6 +292,8 @@ def _configure_scatter(plan, recipe, bounds, centre):
             b["exclude"] = ["wide"]
         elif b["slot"] in ("ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes"):
             b.update(ignore_corridor=True, exclude=["interior"])
+            if b["slot"] == "ShrubMeshes":
+                b["exclude"].extend(["shrub_local", "wide", "foreground"])
 
 
 def _configure_ecology(plan, recipe, bounds, centre, half, heights):
@@ -310,17 +315,21 @@ def _configure_ecology(plan, recipe, bounds, centre, half, heights):
     plan["ecology"] = ecology
     recipe["spatial_ecology"] = {"version": ecology["version"], "profile": ecology["profile"]}
     masks = plan["exclusion_boxes"]
-    # Keep original plant exclusions untouched, especially around the hero.
-    # Only the second grass draw can expand. Protect the full swept footprint
-    # there, without the original hero inset or small-rock padding cap.
+    # Growth runs after pruning. Bound the full tilted mesh (including off-centre
+    # pivots) and leave plants inside that distance at their original size.
     for branch in plan["branches"]:
         slot = branch["slot"]
+        guild = ecology["profile"]["guilds"].get(slot, {})
+        if "growth" in guild:
+            radius = max(math.hypot(*(max(abs(a), abs(b)) for a, b in zip(*bounds[path])))
+                         for path, _ in branch["entries"])
+            branch["growth_reach_cm"] = radius * branch["scale"][1][0] * max(guild["growth"])
         if slot == "GrassMeshes" and rocks:
-            reach = branch["reach_cm"] * (1 + ecology["profile"]["grass_xy"])
+            reach = branch["growth_reach_cm"]
             key = f"drift_clearance_{branch['seed']}"
             masks[key] = [(x, y, w + reach, h + reach, yaw) for x, y, w, h, yaw in rocks]
             branch["candidate_exclude"] = [key]
-        elif slot in ("ShrubMeshes", "DeadwoodMeshes"):
+        elif slot == "DeadwoodMeshes":
             branch["candidate_exclude"] = ["wide", "foreground"]
         elif slot in ("LeafMeshes", "LitterMeshes") and rocks:
             branch["candidate_exclude"] = ["foreground"]
@@ -333,6 +342,7 @@ def _reference_recipe(spec, request):
     return {"spec": spec, "resolution": request["resolution"], "tier": request["tier"],
             "world_size": request["world_size"], "history": [], "preset": PRESET,
             "seed": REFERENCE_SEED, "lighting_preset": LIGHTING,
+            "surface_ecology": dict(REFERENCE_SURFACE), "validation_profile": "walkable_cinematic",
             "camera_space": "UE tile-centred XY metres, Z metres above terrain at each XY",
             "cameras": reference_cameras()}
 
@@ -399,7 +409,7 @@ def _import_tile(ctx):
         raise RuntimeError("Save the open level before importing the reference tile.")
     session._create_level(slug)
     report = importer.run(pack, slug=slug, water=False, markers=False, camera=False,
-                          pilot=False, lighting=False)
+                          pilot=False, lighting=False, surface_ecology=REFERENCE_SURFACE)
     session.slug = ctx["slug"] = slug
     ctx["recipe"] = _reference_recipe(spec, ctx["request"])
     ctx["recipe_dirty"] = True
@@ -519,7 +529,24 @@ def _scatter_scene(ctx):
                               exclusions=camera_exclusions(recipe["cameras"]), configure_tile=configure_tile)
 
 
+def _apply_cover_lods(unreal, slug, slots):
+    """UE 5.9 copies descriptor LOD scale only to HISM. Also handle plain PCG ISMs."""
+    scatter = _load_sibling("ue5_pcg_scatter")
+    scales = {path.split(".")[0]: scale for key, scale in scatter.REFERENCE_LOD_SCALES.items()
+              for path in slots.get(key, ())}
+    for volume in scatter.find_tagged(unreal, f"AIBiome:{slug}", unreal.PCGVolume):
+        if volume.get_actor_label() != scatter.volume_label(slug):
+            continue
+        for component in volume.get_components_by_class(unreal.InstancedStaticMeshComponent):
+            mesh = component.get_editor_property("static_mesh")
+            scale = scales.get(mesh.get_path_name().split(".")[0]) if mesh else None
+            if scale and not math.isclose(component.get_lod_distance_scale(), scale, abs_tol=1e-5):
+                component.set_lod_distance_scale(scale)
+
+
 def _scatter(ctx, done, fail):
+    import unreal
+
     ctx["scatter_result"] = _scatter_scene(ctx)
 
     def finished(count):
@@ -529,6 +556,12 @@ def _scatter(ctx, done, fail):
         elif count is None:
             fail("Reference PCG scatter completion could not be confirmed.")
         else:
+            if count:
+                try:
+                    _apply_cover_lods(unreal, ctx["slug"], ctx["recipe"]["assets"]["slots"])
+                except Exception as exc:
+                    fail(f"Reference groundcover LOD setup failed: {exc}")
+                    return
             ctx["scatter_count"] = count
             done({"count": count})
 

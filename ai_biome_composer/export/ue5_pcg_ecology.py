@@ -115,7 +115,8 @@ class EcologyGraph:
             close = self._filter(self._distance(candidates, inner, 100), .05)
             skirt = self._distance(close, [self.targets["rocks"]], 320)
             close = self._taper(skirt, seed + 7)
-            streams.extend(self._exchange(donors, close, guild["fraction"], seed + 10))
+            local_fraction = guild.get("local_fraction", guild["fraction"])
+            streams.extend(self._exchange(donors, close, local_fraction, seed + 10))
             candidates = self._filter(self._distance(candidates, local, 100), .05, True)
 
         # Existing shade plants are never donors. Match the validation canopy proxy
@@ -134,6 +135,21 @@ class EcologyGraph:
             candidates = self._taper(distance, seed + 1)
         streams.extend(self._exchange(donors, candidates, guild["fraction"], seed))
         return self._merge((protected, None), (shade, None), *streams)
+
+    def _grow_cover(self, points, branch, guild, seed):
+        """Scale in place after exchange, preserving near-rock plants and camera framing."""
+        reach = branch.get("growth_reach_cm")
+        if not reach:
+            return points
+        guards = [self.targets[k] for k in ("local", "rocks") if k in self.targets]
+        distance = self._distance(points, guards, reach + 1)
+        original, clear = self._split(distance, reach / (reach + 1))
+        lo, hi = guild["growth"]
+        fern = branch["slot"] == "FernMeshes"
+        grown = self._node("PCGTransformPointsSettings", clear, uniform_scale=fern,
+                           scale_min=self.ue.Vector(lo, lo, lo if fern else 1),
+                           scale_max=self.ue.Vector(hi, hi, hi if fern else 1), seed=seed + 2)
+        return self._merge((original, None), (grown, None))
 
     def _edge_trees(self, points):
         self.targets["trees"] = points
@@ -168,7 +184,7 @@ class EcologyGraph:
             if slot == "DeadwoodMeshes":
                 self.targets["wood"] = self._node("PCGRandomChoiceSettings", result, fixed_mode=False,
                                                   ratio=self.config["wood_nurse_fraction"], seed=seed + 5)
-            return result
+            return self._grow_cover(result, branch, guild, seed)
         if not targets:
             return original
         guards = [self.targets["local"]]
@@ -185,12 +201,18 @@ class EcologyGraph:
         # Add seeded jitter to normalized distance. Acceptance tapers continuously
         # from full strength at 40% of the radius to zero at 95%.
         distance = self._distance(candidates, targets, guild["radius_cm"])
-        candidates = self._taper(distance, seed + 1, .55, .95)
+        if slot == "ShrubMeshes" and "trees" in self.targets:
+            # Only a seeded subset of trees hosts secondary islands. Separate
+            # the streams before testing skirts so overlapping beds never double-spawn.
+            edge, outside = self._split(distance, .98)
+            hosts = self._node("PCGSelectPointsSettings", self.targets["trees"],
+                               ratio=guild["tree_fraction"], seed=seed + 5)
+            skirt = self._distance(outside, [hosts], guild["skirt_cm"], boxes=False)
+            candidates = self._merge((self._taper(edge, seed + 1), None),
+                                     (self._taper(skirt, seed + 6), None))
+        else:
+            candidates = self._taper(distance, seed + 1, .55, .95)
         spacing = self._distance(candidates, [original], guild["spacing_cm"], boxes=False)
         candidates = self._filter(spacing, .99, True)
-        if slot == "GrassMeshes":
-            d = self.config["grass_xy"]
-            candidates = self._node("PCGTransformPointsSettings", candidates, uniform_scale=False,
-                                    scale_min=self.ue.Vector(1-d, 1-d, 1),
-                                    scale_max=self.ue.Vector(1+d, 1+d, 1), seed=seed + 2)
-        return self._merge((protected, None), *self._exchange(available, candidates, guild["fraction"], seed))
+        result = self._merge((protected, None), *self._exchange(available, candidates, guild["fraction"], seed))
+        return self._grow_cover(result, branch, guild, seed)

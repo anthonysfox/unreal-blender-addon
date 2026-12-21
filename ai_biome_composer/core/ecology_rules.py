@@ -9,6 +9,15 @@ from .schema import PropLayerSpec, TerrainMaterialSpec
 VEGETATED_GROUNDCOVER_STYLES = frozenset({"FOREST_MOSS_FERNS", "MEADOW_GRASS", "AUTUMN_LEAF_LITTER"})
 _VEGETATED_GROUNDCOVER_STYLES = VEGETATED_GROUNDCOVER_STYLES
 
+# Only the reference importer opts in. Macro scale is a frequency multiplier.
+REFERENCE_SURFACE = {
+    "EcologyStrength": 0.95,
+    "HumusStrength": 0.88,
+    "DampPatchStrength": 0.78,
+    "LeafAccumulationStrength": 0.32,
+    "EcologyMacroScale": 0.85,
+}
+
 # --- surface_story: shared wind lean (degrees at wind_strength = 1.0) -------------------------------------------
 # Flexible groundcover bends hard; woody plants only take a gentle set. Rocks, debris & logs never lean.
 WIND_LEAN_RANGES_DEG: dict[str, tuple[float, float]] = {

@@ -181,6 +181,9 @@ BIOME_RULE_OVERRIDES: dict[str, dict[str, dict[str, Any]]] = {
 SCANNED_DEADWOOD_RULE = {"lay": False, "upright": False, "tilt_deg": 4.0, "sink": (-2.0, 0.0)}
 
 
+REFERENCE_LOD_SCALES = {"GrassMeshes": 1.65, "FernMeshes": 1.75, "LeafMeshes": 1.4, "LitterMeshes": 1.4}
+
+
 def tune_reference_groundcover(branches: list[dict[str, Any]]) -> None:
     """Adjust only the reference tile, preserving tier shares and plant heights."""
     # Measured post-filter densities were 2.06 and 0.55 per m². Smaller
@@ -188,11 +191,15 @@ def tune_reference_groundcover(branches: list[dict[str, Any]]) -> None:
     cover = {"GrassMeshes": (1.55, 11.0), "FernMeshes": (1.80, 19.0)}
     for branch in branches:
         slot = branch["slot"]
+        if slot in REFERENCE_LOD_SCALES:
+            branch["instance_lod_distance_scale"] = REFERENCE_LOD_SCALES[slot]
         if slot in cover:
             factor, extent = cover[slot]
             branch.update(density=round(branch["density"] * factor, 6), extent=extent)
+            start, end = branch["cull_distance"]
+            branch["cull_distance"] = (start + 2500, end + 3000)
         elif slot in ("LeafMeshes", "LitterMeshes"):
-            branch["cull_distance"] = (7000, 10000)
+            branch["cull_distance"] = (9500, 13000)
             if slot == "LeafMeshes":
                 branch.update(density=round(branch["density"] * 1.2, 6),
                               scale=tuple(tuple(v * 1.45 for v in xyz) for xyz in branch["scale"]),
@@ -1063,6 +1070,8 @@ def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, i
         ("visible_in_ray_tracing", bool(br.get("visible_in_ray_tracing", True))),
         ("affect_dynamic_indirect_lighting", bool(br.get("affect_dynamic_indirect_lighting", True))),
     )
+    if "instance_lod_distance_scale" in br:
+        desc_props += (("instance_lod_distance_scale", br["instance_lod_distance_scale"]),)
     solid = bool(br.get("collision") or slot_name in SOLID_SLOTS)
     entries = []
     for mesh_path, weight in meshes:

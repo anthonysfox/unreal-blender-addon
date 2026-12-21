@@ -225,7 +225,14 @@ class ReferenceBiomeTests(unittest.TestCase):
             slot = b["slot"]
             factor = {"GrassMeshes": 1.55, "FernMeshes": 1.8, "LeafMeshes": 1.2}.get(slot, 1)
             self.assertAlmostEqual(b["density"], density * factor, places=6)
-            self.assertEqual(b["cull_distance"], (7000, 10000) if slot in ("LeafMeshes", "LitterMeshes") else cull)
+            expected = (9500, 13000) if slot in ("LeafMeshes", "LitterMeshes") else cull
+            if slot in ("GrassMeshes", "FernMeshes"):
+                expected = (cull[0] + 2500, cull[1] + 3000)
+            self.assertEqual(b["cull_distance"], expected)
+            if slot in scatter.REFERENCE_LOD_SCALES:
+                self.assertGreater(b["instance_lod_distance_scale"], 1)
+            else:
+                self.assertNotIn("instance_lod_distance_scale", b)
             if slot == "LeafMeshes":
                 for old, new in zip(scale, b["scale"]):
                     self.assertEqual(new, tuple(v * 1.45 for v in old))
@@ -246,10 +253,31 @@ class ReferenceBiomeTests(unittest.TestCase):
         self.assertNotIn("exclude", by_slot["LitterMeshes"])
         self.assertEqual(by_slot["TreeMeshes"]["entries"], [("Conifer", 60), ("Deciduous", 120)])
         self.assertTrue(by_slot["ShrubMeshes"]["ignore_corridor"])
+        self.assertEqual(set(by_slot["ShrubMeshes"]["exclude"]),
+                         {"interior", "shrub_local", "wide", "foreground"})
+        self.assertTrue(all(min(box[2:4]) >= 1000 for box in masks["interior"]))
+        self.assertEqual(masks["shrub_local"], [(-300, 0, 500, 500, 0)])
         restored, _ = scatter.slots_from_record(scatter.slots_record(plan))
         self.assertEqual([p for p, _ in restored["GrassMeshes"]["entries"]], slots["GrassMeshes"])
         self.assertNotEqual(plan["signature"], scatter.plan_signature(plan))
         self.assertEqual(reference._rock_boxes({"seated": {}}, None, {}), [])
+
+    def test_lod_scale_only_applies_to_the_reference_volume_and_selected_meshes(self):
+        ue, volume, other = Mock(), Mock(), Mock()
+        volume.get_actor_label.return_value = scatter.volume_label("tile")
+        other.get_actor_label.return_value = scatter.volume_label("other")
+        grass, fern, tree = Mock(), Mock(), Mock()
+        volume.get_components_by_class.return_value = [grass, fern, tree]
+        for component, path in ((grass, "/Game/Tuft.Tuft"), (fern, "/Game/Fern.Fern"), (tree, "/Game/Oak.Oak")):
+            component.get_editor_property.return_value.get_path_name.return_value = path
+            component.get_lod_distance_scale.return_value = 1.0
+        with patch.object(reference._load_sibling("ue5_pcg_scatter"), "find_tagged", return_value=[volume, other]):
+            reference._apply_cover_lods(ue, "tile", {"GrassMeshes": ["/Game/Tuft"], "FernMeshes": ["/Game/Fern"],
+                                                      "TreeMeshes": ["/Game/Oak"]})
+        grass.set_lod_distance_scale.assert_called_once_with(1.65)
+        fern.set_lod_distance_scale.assert_called_once_with(1.75)
+        tree.set_lod_distance_scale.assert_not_called()
+        other.get_components_by_class.assert_not_called()
 
     def test_registry_missing_and_unloadable_assets(self):
         ue = Mock()

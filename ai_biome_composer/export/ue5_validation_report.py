@@ -8,6 +8,10 @@ import re
 
 TIMED = ("wide_establishing", "rock_foliage")
 SHADERS = ("M_AIBiome_Ground", "M_AIBiome_GroundedRock")
+LEGACY_ROLES = dict(zip(SHADERS, ("ground", "rock")))
+REQUIRED_SLOTS = frozenset(("TreeMeshes", "BoulderMeshes", "FernMeshes", "GrassMeshes",
+                            "LitterMeshes", "LeafMeshes", "DeadwoodMeshes", "ShrubMeshes"))
+PROFILES = {"realtime_strict": (15, 30), "walkable_cinematic": (30, 45)}
 AREAS = {"tile": 62500, "local": math.pi * 25}
 ORDER = ("PASS", "WARN", "FAIL")
 
@@ -24,8 +28,16 @@ def clearance(rocks, plants):
     return dict(rocks=len(rocks), plants=len(plants), min_cm=worst, deep_pairs=deep)
 
 
-def evaluate_gates(report):
+def profile_name(report, profile=None):
+    name = profile if profile is not None else report.get("profile", "realtime_strict")
+    if name not in PROFILES:
+        raise ValueError(f"Expected one of {tuple(PROFILES)}, got {name!r}")
+    return name
+
+
+def evaluate_gates(report, profile=None):
     rows = []
+    fail_fps, warn_fps = PROFILES[profile_name(report, profile)]
 
     def gate(name, value, rule, fail, warn=False):
         rows.append(dict(metric=name, value=value, threshold=rule,
@@ -33,14 +45,20 @@ def evaluate_gates(report):
 
     for key in ("missing_asset_slots", "megaplant_selected", "megaplant_spawned"):
         gate(key, report.get(key), "must be empty", report.get(key) != [])
-    for name in SHADERS:
-        shader = report.get("shaders", {}).get(name, {})
+    shaders = report.get("shaders", {})
+    # Reports from 4B/4C used asset names as keys without an explicit role.
+    roles = {row.get("role", LEGACY_ROLES.get(name)) for name, row in shaders.items()}
+    for role in ("ground", "rock"):
+        if role not in roles:
+            gate(role, None, "assigned material required", True)
+    for name, shader in shaders.items():
         errors = shader.get("errors")
         gate(name, errors, "0 error expressions", errors != 0)
         gate(name + " metadata", shader.get("version"), "warn if version or instruction counts unavailable",
              False, not shader.get("version") or any(shader.get(k) is None for k in ("pixel", "vertex")))
     slots = report.get("slots", {})
-    gate("active slots", len(slots), "at least one", not slots)
+    active = {k for k, s in slots.items() if s.get("tile", {}).get("count", 0) > 0}
+    gate("active slots", len(active), "all eight reference slots active", active != REQUIRED_SLOTS)
     for slot, data in slots.items():
         for scope, area in AREAS.items():
             item = data.get(scope, {})
@@ -53,19 +71,20 @@ def evaluate_gates(report):
     for group in ("hero", "scatter"):
         sample = report.get("clearance", {}).get(group, {})
         deep = sample.get("deep_pairs")
-        gate("clearance." + group, deep, "depth >max(20 cm, 35% radius): warn 1–2 pairs, fail ≥3 or no sample",
-             deep is None or deep >= 3 or not sample.get("rocks") or not sample.get("plants"), bool(deep))
+        gate("clearance." + group, deep, "zero deep pairs, nonempty sample",
+             deep != 0 or not sample.get("rocks") or not sample.get("plants"))
     for name in TIMED:
         timing = report.get("performance", {}).get(name, {})
         fps, ms = timing.get("fps", 0), timing.get("ms", 0)
-        gate(name, fps, "valid reciprocal ms/FPS, fail <15 FPS, warn <30",
-             fps < 15 or not math.isclose(fps * ms, 1000, rel_tol=.001), fps < 30)
+        gate(name, fps, f"valid reciprocal ms/FPS, fail <{fail_fps} FPS, warn <{warn_fps}",
+             fps < fail_fps or not math.isclose(fps * ms, 1000, rel_tol=.001), fps < warn_fps)
     return rows
 
 
-def compare_validation_runs(baseline, current):
+def compare_validation_runs(baseline, current, profile=None):
     """Return absolute gate issues and relative changes with strict tolerance boundaries."""
-    rows = [dict(row, baseline=None) for row in evaluate_gates(current) if row["status"] != "PASS"]
+    profile = profile_name(current, profile)
+    rows = [dict(row, baseline=None) for row in evaluate_gates(current, profile) if row["status"] != "PASS"]
 
     def compare(key, old, new, rule, fail, warn=False):
         rows.append(dict(metric=key, baseline=old, value=new, threshold=rule,
@@ -93,8 +112,18 @@ def compare_validation_runs(baseline, current):
         for field, sign in (("fps", -1), ("ms", 1)):
             a, b = (r["performance"][name][field] for r in (baseline, current))
             delta = sign * (b - a) / a
-            compare(name + "." + field, a, b, "warn >5% worse, fail >10% worse",
-                    delta > .10 + 1e-9, delta > .05 + 1e-9)
+            if profile == "walkable_cinematic":
+                # Compare both units against the same budget. A fast close-up
+                # must not turn 45 FPS into a failure via reciprocal ms drift.
+                old = baseline["performance"][name]["fps"]
+                fps = current["performance"][name]["fps"]
+                budget = min(old, 90.0)
+                compare(name + "." + field, a, b, "90 FPS cap, warn below half, fail below one third",
+                        fps < budget / 3, fps < budget / 2)
+            else:
+                compare(name + "." + field, a, b, "warn >5% worse, fail >10% worse",
+                        delta > .10 + 1e-9, delta > .05 + 1e-9)
+            rows[-1].update(delta=b - a, delta_percent=100 * (b - a) / a)
     return rows
 
 
@@ -148,8 +177,9 @@ def _spatial_summary(report, diff):
     height = report["slots"].get("GrassMeshes", {}).get("median_height_cm")
     if height is not None and abs(height - 48.75) > 48.75 * .05:
         notes.append(f"Grass median {height} cm outside ±5% of 48.75 cm")
-    if report["performance"]["wide_establishing"]["fps"] < 83:
-        notes.append("Wide cadence below 83 FPS")
+    target = 45 if profile_name(report) == "walkable_cinematic" else 83
+    if report["performance"]["wide_establishing"]["fps"] < target:
+        notes.append(f"Wide cadence below {target} FPS")
     for entry in diff:
         if entry["metric"].endswith(".local.count") and entry["status"] == "FAIL":
             notes.append(f"5 m rock_foliage drift in {entry['metric']} ({entry['baseline']} → {entry['value']})")
@@ -161,11 +191,19 @@ def publish(folder, report, baseline=None):
     gates = evaluate_gates(report)
     diff = compare_validation_runs(baseline, report) if baseline else []
     status = max((g["status"] for g in gates + diff), key=ORDER.index)
-    lines = [f"# {report['run_id']} — {status}", "", "Foreground Game View · editor viewport cadence", ""]
+    lines = [f"# {report['run_id']} — {status}", "",
+             f"Foreground Game View · editor viewport cadence · {profile_name(report)}", ""]
+    if baseline:
+        lines.append(f"Compared with {baseline.get('slug', '')} ({baseline['run_id']})")
     for name, t in report["performance"].items():
-        lines.append(f"- {name} {t['ms']:.2f} ms / {t['fps']:.2f} FPS")
+        change = ""
+        if baseline:
+            old = baseline["performance"][name]
+            change = f" (Δ {t['ms']-old['ms']:+.3f} ms / {t['fps']-old['fps']:+.3f} FPS)"
+        lines.append(f"- {name} {t['ms']:.2f} ms / {t['fps']:.2f} FPS{change}")
     for name, s in report["shaders"].items():
-        lines.append(f"- {name} v{s.get('version')} · pixel / vertex instructions {s.get('pixel')} / {s.get('vertex')}")
+        lines.append(f"- {s.get('name', name)} v{s.get('version')} · {s.get('errors')} errors · "
+                     f"pixel / vertex instructions {s.get('pixel')} / {s.get('vertex')}")
     lines += ["", "| Slot | Tile count | Local count | Median height cm |", "|---|---:|---:|---:|"]
     for name, s in report["slots"].items():
         lines.append(f"| {name} | {s['tile']['count']} | {s['local']['count']} | {s.get('median_height_cm', '—')} |")

@@ -72,14 +72,14 @@ def _game_view(editor, key):
                 editor.editor_set_game_view(game, key)
 
 
-def _png_ready(path):
+def _png_ready(path, size=(1920, 1080)):
     try:
         with path.open("rb") as stream:
             header = stream.read(24)
             if len(header) < 24:
                 return False
-            if header[:8] != b"\x89PNG\r\n\x1a\n" or struct.unpack(">II", header[16:24]) != (1920, 1080):
-                raise ValueError(f"Expected 1920×1080 PNG at {path}")
+            if header[:8] != b"\x89PNG\r\n\x1a\n" or struct.unpack(">II", header[16:24]) != size:
+                raise ValueError(f"Expected {size[0]}×{size[1]} PNG at {path}")
             stream.seek(-8, 2)
             return stream.read(4) == b"IEND"
     except (FileNotFoundError, PermissionError):
@@ -98,20 +98,36 @@ def _foreground():
     return pid.value == os.getpid()
 
 
-def _shaders(ue):
+def _shaders(ue, landscape, rocks):
     from . import ue5_landscape_material as ground, ue5_rock_material as rock
 
     result = {}
-    for module, name in ((ground, ground.GROUND_MATERIAL_NAME), (rock, rock.MATERIAL_NAME)):
-        mat = ue.EditorAssetLibrary.load_asset(f"{module.CONTENT_ROOT}/{name}")
-        row = result[name] = {}
-        if mat:
-            row["version"] = ue.EditorAssetLibrary.get_metadata_tag(mat, module.VERSION_TAG)
+    for role, module, assigned in (("ground", ground, [landscape.get_editor_property("landscape_material")]),
+                                   ("rock", rock, rocks)):
+        for instance in assigned:
+            mat = instance.get_base_material() if instance else None
+            if not mat:
+                result[f"Missing {role}"] = dict(role=role)
+                continue
+            path = mat.get_path_name()
+            if path in result:
+                continue
+            row = result[path] = dict(role=role, name=mat.get_name(), instance=instance.get_path_name(),
+                                     version=ue.EditorAssetLibrary.get_metadata_tag(mat, module.VERSION_TAG))
             mel = ue.MaterialEditingLibrary
             row["errors"] = len(mel.get_material_error_expressions(mat))
-            stats = mel.get_statistics(mat)
+            try:
+                stats = mel.get_statistics(instance)
+            except Exception as exc:
+                # UE raises on failed instance compilation. Keep the failure in the report.
+                row["statistics_error"] = str(exc)
+                row["errors"] = row["errors"] or None
+                stats = None
+                ue.log_error(f"{path} — {exc}")
             if stats:
                 row.update(pixel=stats.num_pixel_shader_instructions, vertex=stats.num_vertex_shader_instructions)
+            ue.log(f"{role} {row['name']} v{row['version']} · {row['errors']} errors · "
+                   f"pixel / vertex instructions {row.get('pixel')} / {row.get('vertex')}")
     return result
 
 
@@ -123,6 +139,10 @@ def _rock(transform, box):
 
 
 def _inspect(ue, slug, assets, views, report):
+    from .ue5_fab_wirer import find_landscape
+
+    landscape, _ = find_landscape(ue, slug)
+    rock_materials = []
     missing, selected = _palette(assets, ue.EditorAssetLibrary.does_asset_exist)
     slots = assets["slots"]
     lookup = {path: slot for slot, paths in slots.items() for path in paths}
@@ -148,6 +168,8 @@ def _inspect(ue, slug, assets, views, report):
             slot = lookup.get(path)
             if not slot:
                 continue
+            if slot == "BoulderMeshes" and n and (instanced or actor.get_actor_label() == slug + "_rock_foliage"):
+                rock_materials.append(component.get_material(0))
             box = mesh.get_bounding_box()
             if not instanced:
                 if slot == "BoulderMeshes" and actor.get_actor_label() == slug + "_rock_foliage":
@@ -171,7 +193,7 @@ def _inspect(ue, slug, assets, views, report):
                     rocks.append(_rock(t, box))
     report["spatial"] = yield from survey.measure()
     report.update(missing_asset_slots=missing, megaplant_selected=selected, megaplant_spawned=sorted(spawned),
-                  shaders=_shaders(ue), slots={}, clearance={})
+                  shaders=_shaders(ue, landscape, rock_materials), slots={}, clearance={})
     for slot, scopes in counts.items():
         data = report["slots"][slot] = {k: dict(count=n, per_m2=n / reports.AREAS[k]) for k, n in scopes.items()}
         if heights.get(slot):
@@ -247,12 +269,13 @@ def _passes(ue, editor, key, folder, recipe, report):
                     break
 
 
-def run_reference_validation(session=None, *, baseline=None, promote=None, on_done=None):
+def run_reference_validation(session=None, *, baseline=None, profile=None, promote=None, on_done=None):
     """Return the new folder immediately. baseline is a JSON path, promote a fresh name."""
     import unreal as ue
     global _active
-    if _active is not None:
-        raise RuntimeError("Validation already running")
+    from . import ue5_cinematic_render
+    if _active is not None or ue5_cinematic_render._active is not None:
+        raise RuntimeError("Validation or stills render already running")
     world_api = ue.get_editor_subsystem(ue.UnrealEditorSubsystem)
     world = world_api.get_editor_world()
     slug = world.get_name()
@@ -262,7 +285,8 @@ def run_reference_validation(session=None, *, baseline=None, promote=None, on_do
         raise ValueError("Studio selection differs from the open level")
     recipe = session.read_recipe(slug) or {}
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
-    report = dict(run_id=run_id, slug=slug, cameras=_views(recipe), performance={},
+    selected = reports.profile_name({"profile": recipe.get("validation_profile", "realtime_strict")}, profile)
+    report = dict(run_id=run_id, slug=slug, cameras=_views(recipe), performance={}, profile=selected,
                   timing_source="foreground Game View editor viewport cadence")
     locked = reports.read(baseline) if baseline else None
     saved = Path(ue.Paths.convert_relative_path_to_full(ue.Paths.project_saved_dir()))

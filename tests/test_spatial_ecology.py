@@ -43,6 +43,12 @@ class Planning(unittest.TestCase):
 
     def test_edge_and_cluster_scales(self):
         boxes = plan()["boxes"]
+        guilds = plan()["profile"]["guilds"]
+        self.assertEqual(guilds["GrassMeshes"]["radius_cm"], 390)
+        fern = guilds["FernMeshes"]
+        self.assertEqual((fern["fraction"], fern["local_fraction"], fern["draw_scale"]), (.42, .32, 1.90))
+        shrubs = guilds["ShrubMeshes"]
+        self.assertEqual((shrubs["spacing_cm"], shrubs["fraction"], shrubs["draw_scale"]), (95, .32, 2.6))
         radii = [math.hypot(x, y) for x, y, *_ in boxes["edge"]]
         self.assertGreater(len(radii), 10)
         self.assertTrue(1900 <= min(radii) < 2200 < max(radii) <= 2500)
@@ -91,14 +97,17 @@ class Planning(unittest.TestCase):
             alt = pcg.candidate_branch(b, data["ecology"])
             self.assertNotEqual(alt["seed"], b["seed"])
             self.assertEqual(alt["gap_seed"], b["gap_seed"])
-            if b["slot"] in ("FernMeshes", "LitterMeshes", "DeadwoodMeshes", "LeafMeshes"):
+            if b["slot"] in ("FernMeshes", "LitterMeshes", "DeadwoodMeshes", "LeafMeshes", "ShrubMeshes"):
                 self.assertGreater(alt["density"], b["density"])
                 cell = 2 * alt["extent"] * (1 + alt["looseness"]) / 100
                 self.assertLessEqual(alt["density"] * cell**2, 1.000001)
+            if b["slot"] in ("GrassMeshes", "FernMeshes"):
+                factor = 1.24 if b["slot"] == "GrassMeshes" else 1.23
+                self.assertAlmostEqual(b["growth_reach_cm"], math.hypot(20, 25, 45) * b["scale"][1][0] * factor)
             if b["slot"] == "GrassMeshes":
                 self.assertEqual(alt["density"], b["density"])
                 mask = data["exclusion_boxes"][b["candidate_exclude"][0]]
-                self.assertAlmostEqual(mask[0][2], 55 + b["reach_cm"] * 1.08)
+                self.assertAlmostEqual(mask[0][2], 55 + b["growth_reach_cm"])
 
 
 class Graph:
@@ -149,10 +158,13 @@ class Wiring(unittest.TestCase):
         for slot in ("FernMeshes", "LitterMeshes", "LeafMeshes", "ShrubMeshes", "GrassMeshes"):
             start = len(self.graph.edges)
             draw = Mock(return_value="filtered_alternate")
-            self.eco.apply({"slot": slot, "seed": 17}, "pruned", draw, 4)
+            branch = {"slot": slot, "seed": 17}
+            if slot in ("GrassMeshes", "FernMeshes"):
+                branch["growth_reach_cm"] = 95
+            self.eco.apply(branch, "pruned", draw, 4)
             targets = [src for src, _, pin, _ in self.graph.edges[start:] if pin == "Target"]
             guild = self.plan["profile"]["guilds"][slot]
-            self.assertTrue(0 < guild["fraction"] <= .32)
+            self.assertTrue(0 < guild["fraction"] <= .42)
             for name in guild["targets"]:
                 self.assertIn(self.eco.targets[name], targets)
             if "rocks" in guild["targets"]:
@@ -163,12 +175,37 @@ class Wiring(unittest.TestCase):
             if slot == "GrassMeshes":
                 self.assertIn(self.eco.targets["centre"], draw.call_args.args[0])
                 self.assertIn("pruned_trees", targets)
-        young, grass = self.graph.find("PCGTransformPointsSettings")
+        young, fern, grass = self.graph.find("PCGTransformPointsSettings")
         self.assertLess(self.graph.nodes[young][1]["scale_max"][2], 1)
         props = self.graph.nodes[grass][1]
         self.assertFalse(props["uniform_scale"])
-        self.assertEqual(props["scale_min"], (.92, .92, 1))
-        self.assertEqual(props["scale_max"], (1.08, 1.08, 1))
+        self.assertEqual(props["scale_min"], (1.14, 1.14, 1))
+        self.assertEqual(props["scale_max"], (1.24, 1.24, 1))
+        self.assertTrue(self.graph.nodes[fern][1]["uniform_scale"])
+        self.assertEqual(self.graph.nodes[fern][1]["scale_max"], (1.23,) * 3)
+        for grown in (fern, grass):
+            clear, = self.graph.inputs(grown)
+            distance, = self.graph.inputs(clear)
+            self.assertTrue(self.graph.nodes[clear][1]["invert_filter"])
+            self.assertEqual(self.graph.inputs(distance, "Target"),
+                             [self.eco.targets["local"], self.eco.targets["rocks"]])
+            radius = self.graph.nodes[distance][1]["maximum_distance"]
+            self.assertAlmostEqual(radius * self.graph.nodes[clear][1]["upper_bound"], 95)
+
+    def test_shrub_islands_use_sparse_tree_hosts_and_disjoint_edge_candidates(self):
+        self.eco.targets["trees"] = "canopy"
+        result = self.eco.apply({"slot": "ShrubMeshes", "seed": 4}, "old", lambda _: "new", 0)
+        graph = self.graph
+        hosts, = graph.find("PCGSelectPointsSettings")
+        self.assertEqual(graph.inputs(hosts), ["canopy"])
+        self.assertEqual(graph.nodes[hosts][1]["ratio"], .12)
+        self.assertIn(hosts, graph.ancestors(result))
+        skirt, = [n for n in graph.find("PCGDistanceSettings") if graph.inputs(n, "Target") == [hosts]]
+        self.assertEqual(graph.nodes[skirt][1]["maximum_distance"], 270)
+        outside, = graph.inputs(skirt, "Source")
+        self.assertTrue(graph.nodes[outside][1]["invert_filter"])
+        edge, = graph.inputs(outside)
+        self.assertEqual(graph.nodes[edge][1]["maximum_distance"], 360)
 
     def test_woodland_rejects_open_candidates_and_retires_only_open_originals(self):
         for slot in ("FernMeshes", "LeafMeshes", "LitterMeshes", "DeadwoodMeshes"):
@@ -269,7 +306,7 @@ class Wiring(unittest.TestCase):
         budget, accepted, retire = graph.find("PCGRandomChoiceSettings")
         requested, actual = graph.find("PCGNumberOfElementsSettings")
         merge, = graph.find("PCGMergeSettings")
-        self.assertEqual(graph.nodes[budget][1]["ratio"], .14)
+        self.assertEqual(graph.nodes[budget][1]["ratio"], .22)
         for src, count, dst in ((budget, requested, accepted), (accepted, actual, retire)):
             self.assertIn((src, count, "In", "Chosen"), graph.edges)
             self.assertEqual(graph.nodes[count][1]["output_attribute_name"], "FixedNumber")
@@ -354,7 +391,8 @@ class Diagnostics(unittest.TestCase):
     def test_legacy_comparison_is_unmodified(self):
         baseline = dict(run_id="phase3", missing_asset_slots=[], megaplant_selected=[], megaplant_spawned=[],
                         shaders={k: dict(errors=0, pixel=300, vertex=100, version="5") for k in reports.SHADERS},
-                        slots={"GrassMeshes": {k: dict(count=100, per_m2=100/a) for k, a in reports.AREAS.items()}},
+                        slots={slot: {k: dict(count=100, per_m2=100/a) for k, a in reports.AREAS.items()}
+                               for slot in reports.REQUIRED_SLOTS},
                         performance={k: dict(ms=20, fps=50) for k in reports.TIMED},
                         clearance={k: reports.clearance([(0, 0, 100)], [(105, 0)]) for k in ("hero", "scatter")})
         candidate = copy.deepcopy(baseline)

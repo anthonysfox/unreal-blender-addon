@@ -66,7 +66,7 @@ def plan_ecology(biome_id, seed, centre, half, radius, local_xy, rocks, height=N
     # Even the corners of the inner exchange region are inside the measured disk.
     boxes["inner"] = [(*local_xy, 340, 340, 0)]
     boxes["centre"] = [(*centre, radius * .38, radius * .38, 0)]
-    return {"version": 2, "seed": seed, "profile": profile, "boxes": boxes}
+    return {"version": 3, "seed": seed, "profile": profile, "boxes": boxes}
 
 
 class SpatialSurvey:

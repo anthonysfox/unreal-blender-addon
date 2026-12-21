@@ -450,7 +450,7 @@ def _spawn_markers(unreal: Any, plan: dict[str, Any]) -> int:
 def run(pack_dir: Path | str | None = None, *, material: str | None = None, replace: bool = True,
         water: bool = True, camera: bool = True, markers: bool = True, pilot: bool = True,
         lighting: bool = True, rebuild_material: bool = False, slug: str | None = None,
-        clear_slugs: list[str] | None = None) -> dict[str, Any]:
+        clear_slugs: list[str] | None = None, surface_ecology: dict[str, float] | None = None) -> dict[str, Any]:
     """Import a pack. ``clear_slugs`` also removes other biomes from the open level."""
     import unreal
 
@@ -471,11 +471,20 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
     else:
         mat_mod = load_material_module(Path(__file__).resolve().parent if "__file__" in globals() else pack)
         defaults = mat_mod.ensure_default_textures(unreal)
-        master, rebuilt = mat_mod.build_master_material(unreal, defaults, force=rebuild_material)
-        mask_textures = mat_mod.import_mask_textures(unreal, plan["masks"], plan["slug"])
-        previous = _find_previous(unreal, plan["tag"], unreal.Landscape, "") if replace else None
-        instance = mat_mod.landscape_instance(unreal, previous) or \
-            mat_mod.ensure_biome_instance(unreal, master, plan["slug"])
+        mask_params = mat_mod.MASK_PARAMS
+        if surface_ecology:
+            mask_params = {**mask_params, **mat_mod.ECOLOGY_MASKS}
+            missing = mask_params.keys() - plan["masks"].keys()
+            if missing:
+                raise PackError(f"Missing reference terrain masks: {sorted(missing)}")
+            master, rebuilt = mat_mod.ensure_reference_ground(unreal, defaults, surface_ecology, rebuild_material)
+            instance = mat_mod.ensure_biome_instance(unreal, master, plan["slug"], reference=True)
+        else:
+            master, rebuilt = mat_mod.build_master_material(unreal, defaults, force=rebuild_material)
+            previous = _find_previous(unreal, plan["tag"], unreal.Landscape, "") if replace else None
+            instance = mat_mod.landscape_instance(unreal, previous) or \
+                mat_mod.ensure_biome_instance(unreal, master, plan["slug"])
+        mask_textures = mat_mod.import_mask_textures(unreal, plan["masks"], plan["slug"], mask_params)
         mat = instance
         report["material"] = {"master": master.get_path_name(), "rebuilt": rebuilt,
                               "compile_errors": list(mat_mod.LAST_COMPILE_ERRORS) if rebuilt else None,
@@ -524,7 +533,9 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
             projection = mat_mod.mask_projection_params(actual_xyz, spec["scale_cm"], spec["resolution"])
             updates = mat_mod.active_instance_updates(plan["biome_spec"], plan["layout_water"], projection,
                                                       {k: v.get_path_name() for k, v in mask_textures.items()})
-            textures = {mat_mod.MASK_PARAMS[k]: v for k, v in mask_textures.items() if k in mat_mod.MASK_PARAMS}
+            textures = {mask_params[k]: v for k, v in mask_textures.items() if k in mask_params}
+            if surface_ecology:
+                updates["scalars"].update(surface_ecology)
             # Layer textures (BaseColor/Normal/ORM/Height) and <Layer>_HeightFromORM switches belong to the
             # user / ue5_catalog_wirer: a re-import writes only bounds, masks, tints and wetness.
             report["material"].update(mat_mod.apply_instance_updates(unreal, instance, updates, textures))
