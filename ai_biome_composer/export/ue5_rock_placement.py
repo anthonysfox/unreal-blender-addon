@@ -78,6 +78,24 @@ def axes(up: Vec, heading_deg: float) -> tuple[Vec, Vec, Vec]:
     return _cross(y, z), y, z
 
 
+def silhouette_box(bounds, place):
+    """World XY centre, half sizes and yaw of the entire tilted box, including overhangs."""
+    lo, hi = bounds
+    x, z = place["x"], place["z"]
+    frame = (x, _cross(z, x), z)
+    scale = place["scale"]
+    centre = [(a + b) * scale / 2 for a, b in zip(lo, hi)]
+    radii = [(b - a) * scale / 2 for a, b in zip(lo, hi)]
+    xy = [place["at"][i] + sum(c * axis[i] for c, axis in zip(centre, frame)) for i in (0, 1)]
+    yaw = math.atan2(x[1], x[0])
+    u, v = math.cos(yaw), math.sin(yaw)
+
+    def extent(dx, dy):
+        return sum(r * abs(dx * axis[0] + dy * axis[1]) for r, axis in zip(radii, frame))
+
+    return (*xy, extent(u, v), extent(-v, u), math.degrees(yaw))
+
+
 def ground_normal(height: Height, x: float, y: float, radius: float) -> Vec | None:
     """Slope of the ground averaged over a footprint, so a ripple under its centre cannot tip a big rock."""
     sxz = syz = sxx = 0.0

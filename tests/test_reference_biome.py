@@ -46,7 +46,9 @@ class ReferenceBiomeTests(unittest.TestCase):
                 self.assertLess(max(abs(x), abs(y)), 125)
                 self.assertGreater(z, 0)
         views[0]["position_m"][0] = 0
-        self.assertEqual(reference.reference_cameras()[0]["position_m"], [-65, -50, 18])
+        self.assertEqual(reference.reference_cameras()[0]["position_m"], [-65, -50, 12])
+        self.assertEqual(reference.reference_cameras()[-1]["position_m"], [-15, 12, 0.85])
+        self.assertEqual(reference.BASELINE_WIDE, ("wide_establishing", (-65, -50, 18), (0, 0, 3), 24))
 
     def test_local_palette_order_limits_and_matching_maps(self):
         paths = ["/Game/Trees/Oak_" + s for s in "DCBAA"] + [
@@ -169,6 +171,59 @@ class ReferenceBiomeTests(unittest.TestCase):
             share = max((part for part, _, _ in rule.get("tiers", ())), default=1.0)
             self.assertLessEqual(rule["density"] * share, 1 / cell_m ** 2, slot)
 
+    def test_rock_projection_includes_tilt_pivot_and_scale(self):
+        placement = reference._load_sibling("ue5_rock_placement")
+        # Local Z projects along world X. A contact-only box misses this overhang.
+        box = placement.silhouette_box(((-10, -20, 0), (10, 20, 100)),
+                                       {"x": (0, 1, 0), "z": (0.6, 0, 0.8),
+                                        "at": (10, 20, 30), "scale": 2})
+        for value, expected in zip(box, (70, 20, 20, 92, 90)):
+            self.assertAlmostEqual(value, expected)
+        small = reference._padded_box((0, 0, 15, 15, 0), 100, 13.5)
+        self.assertEqual(small[2:4], (15, 15))
+        large = reference._padded_box((0, 0, 90, 80, 0), 60, 13.5)
+        self.assertEqual(large[2:4], (136.5, 126.5))
+
+    def test_reference_masks_and_bounds_calibration(self):
+        heights = {"tuft": 26, "wild": 65, "tall": 155, "fern": 35, "rock": 120}
+        bounds = {p: ((-30, -30, 0), (30, 30, h)) for p, h in heights.items()}
+        slots = {"GrassMeshes": ["tuft", "wild", "tall"], "FernMeshes": ["fern"],
+                 "BoulderMeshes": ["rock"], "TreeMeshes": ["Conifer", "Deciduous"],
+                 "LeafMeshes": ["mat"], "LitterMeshes": ["twig"], "ShrubMeshes": ["bush"]}
+        plan = scatter.scatter_plan("test", {s: {"entries": [(p, 60) for p in paths]}
+                                             for s, paths in slots.items()}, water_z_cm=None,
+                                    path_mask=None, projection=None, z_range_cm=(0, 100),
+                                    biome_id="temperate_deciduous_forest")
+        plan["seated"] = {"BoulderMeshes": {"rock": [
+            {"at": (500, 0, 0), "x": (1, 0, 0), "z": (0, 0, 1), "scale": 1.5}]}}
+        recipe = {"placements": {"rock_foliage": {"mesh": "rock", "location_cm": (100, 0, 0)}},
+                  "cameras": [{"id": name, "position_cm": (-300, 0, 80), "look_at_cm": (100, 0, 40)}
+                              for name in ("wide_establishing", "rock_foliage", "trunk_contact")]}
+        original = [(b["density"], b["cull_distance"]) for b in plan["branches"]]
+        reference._configure_scatter(plan, recipe, bounds, (0, 0))
+        self.assertEqual(original, [(b["density"], b["cull_distance"]) for b in plan["branches"]])
+        masks = plan["exclusion_boxes"]
+        self.assertEqual(len(masks["foreground"]), 14)
+        self.assertEqual(masks["foreground"][0][2], 80)
+        by_slot = {b["slot"]: b for b in plan["branches"]}
+        for b in plan["branches"]:
+            if b["slot"] in ("GrassMeshes", "FernMeshes"):
+                self.assertEqual([box[0] for box in masks[b["exclude"][1]]], [500, 100])
+                path = b["entries"][0][0]
+                self.assertLessEqual(b["scale"][1][0] * heights[path], 72.001)
+                if path == "tuft":
+                    self.assertEqual(b["scale"][1][0], 1.35)
+        self.assertEqual(by_slot["FernMeshes"]["scale"][0][0], 0.85)
+        self.assertEqual(by_slot["LeafMeshes"]["sink"], (0.65, 1.15))
+        self.assertNotIn("exclude", by_slot["LeafMeshes"])
+        self.assertNotIn("exclude", by_slot["LitterMeshes"])
+        self.assertEqual(by_slot["TreeMeshes"]["entries"], [("Conifer", 60), ("Deciduous", 120)])
+        self.assertTrue(by_slot["ShrubMeshes"]["ignore_corridor"])
+        restored, _ = scatter.slots_from_record(scatter.slots_record(plan))
+        self.assertEqual([p for p, _ in restored["GrassMeshes"]["entries"]], slots["GrassMeshes"])
+        self.assertNotEqual(plan["signature"], scatter.plan_signature(plan))
+        self.assertEqual(reference._rock_boxes({"seated": {}}, None, {}), [])
+
     def test_registry_missing_and_unloadable_assets(self):
         ue = Mock()
         ue.StaticMesh = type("StaticMesh", (), {})
@@ -253,7 +308,7 @@ class ReferenceBiomeTests(unittest.TestCase):
                          ("REFERENCE_CLEARING", 50501, "Single Tile", 1009))
         recipe = result["recipe"]
         self.assertEqual(recipe["placements"], {})
-        self.assertEqual(recipe["cameras"][0]["position_cm"], [-6500, -5000, 1900])
+        self.assertEqual(recipe["cameras"][0]["position_cm"], [-6500, -5000, 1300])
         self.assertEqual(recipe["assets"], palette)
         json.dumps(recipe)
         session._write_recipe.assert_called_once_with(session.slug, recipe)

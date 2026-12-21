@@ -319,13 +319,25 @@ def apply_scene_lighting(unreal: Any, plan: dict[str, Any], *, tag: str, folder:
     fog_comp = fog.get_editor_property("component")
     for prop, val in (("fog_density", float(plan["fog_density"])),
                       ("fog_height_falloff", float(plan["fog_height_falloff"])),
-                      ("start_distance", 1200.0),
+                      ("start_distance", float(plan.get("fog_start_cm", 1200.0))),
                       ("enable_volumetric_fog", bool(plan.get("volumetric_fog", True))),
                       ("volumetric_fog_scattering_distribution", float(plan.get("volumetric_fog_scattering_distribution", 0.45)))):
         try:
             fog_comp.set_editor_property(prop, val)
         except Exception:
             pass
+
+    if "fog_tint" in plan:
+        # SkyLight's lower hemisphere affects indirect light, not the visible backdrop.
+        tint = unreal.LinearColor(*plan["fog_tint"], 1.0)
+        for name in ("fog_inscattering_luminance", "fog_inscattering_color"):
+            try:
+                fog_comp.set_editor_property(name, tint)
+                break
+            except Exception:
+                continue
+        else:
+            unreal.log_warning("AI Biome: height fog tint unavailable")
 
     pp = _find_or_spawn(unreal, unreal.PostProcessVolume, tag=tag, folder=folder,
                         label=f"{label_prefix}_PostProcess", prefer_existing_any=False)

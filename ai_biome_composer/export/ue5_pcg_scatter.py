@@ -471,7 +471,7 @@ def slots_from_nodes(nodes: list[tuple[str, Any]]) -> dict[str, dict[str, Any]]:
 
 def slots_record(plan: dict[str, Any]) -> str:
     return json.dumps({"density": plan["density_scale"],
-                       "slots": {b["slot"]: {"entries": b["entries"], "proxy": b["proxy"], "density": b["slot_density"],
+                       "slots": {b["slot"]: {"entries": b.get("slot_entries", b["entries"]), "proxy": b["proxy"], "density": b["slot_density"],
                                              "looks": b["looks"], "scale": b["slot_scale"],
                                              **({"plant_depth": b["plant_depth"]} if "plant_depth" in b else {})}
                                  for b in plan["branches"]}})
@@ -895,21 +895,27 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         bs.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
         bs.set_editor_property("cull_points_outside_volume", False)
 
-    keep_out = None
-    if plan.get("exclusions"):
+    def exclusion_node(boxes, row):
         points = []
-        for x, y, half in plan["exclusions"]:
+        for x, y, wide, deep, yaw in boxes:
             point = unreal.PCGPoint()
-            point.set_editor_property("transform", unreal.Transform(unreal.Vector(x, y, sum(plan["z_range_cm"]) / 2.0)))
-            point.set_editor_property("bounds_min", unreal.Vector(-half, -half, -1.0e5))
-            point.set_editor_property("bounds_max", unreal.Vector(half, half, 1.0e5))
+            origin = unreal.Vector(x, y, sum(plan["z_range_cm"]) / 2.0)
+            point.set_editor_property("transform", unreal.Transform(origin, unreal.Rotator(yaw=yaw)))
+            point.set_editor_property("bounds_min", unreal.Vector(-wide, -deep, -1.0e5))
+            point.set_editor_property("bounds_max", unreal.Vector(wide, deep, 1.0e5))
             point.set_editor_property("steepness", 1.0)
             point.set_editor_property("density", 1.0)
             points.append(point)
-        keep_out, ks = g.node("PCGCreatePointsSettings", 0, 5)
+        keep_out, ks = g.node("PCGCreatePointsSettings", 0, row)
         _set_first_property(ks, ("points_to_create", "points"), points)
         ks.set_editor_property("coordinate_space", _enum(unreal, "PCGCoordinateSpace", "WORLD"))
         ks.set_editor_property("cull_points_outside_volume", False)
+        return keep_out
+
+    cameras = [(x, y, half, half, 0) for x, y, half in plan.get("exclusions", ())]
+    keep_out = exclusion_node(cameras, 5) if cameras else None
+    masks = {name: exclusion_node(boxes, 6 + i)
+             for i, (name, boxes) in enumerate(plan.get("exclusion_boxes", {}).items()) if boxes}
 
     spawned = 0
     canopy_node = None
@@ -926,7 +932,9 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
                       if n is not None and use]
         if "shore_top_cm" in br and plan["z_range_cm"][1] > br["shore_top_cm"]:
             extra_list.append(_make_z_box(unreal, g, br["shore_top_cm"], plan["z_range_cm"][1] + 1000.0, r + 0.5))
-        if corridor_exclusion is not None and br["slot"] in ("TreeMeshes", "ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes"):
+        extra_list.extend(masks[name] for name in br.get("exclude", ()) if name in masks)
+        if (corridor_exclusion is not None and not br.get("ignore_corridor")
+                and br["slot"] in ("TreeMeshes", "ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes")):
             extra_list.append(corridor_exclusion)
         if keep_out is not None and br["slot"] in ("TreeMeshes", "ShrubMeshes", "ScrubMeshes"):
             extra_list.append(keep_out)

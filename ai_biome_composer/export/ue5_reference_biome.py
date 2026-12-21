@@ -28,18 +28,24 @@ LIMITS = {
 # Extra layers wired when the project has them: maximum distinct packs, never reported missing.
 OPTIONAL_SLOTS = {"DeadwoodMeshes": 8, "ShrubMeshes": 2}
 MAX_VARIANTS_PER_PACK = 6  # divides ue5_pcg_scatter.WEIGHT_UNIT (60) evenly
+# Keep the original terrain-relative transform for matched viewport timings.
+BASELINE_WIDE = ("wide_establishing", (-65, -50, 18), (0, 0, 3), 24)
 VIEWS = (
-    ("wide_establishing", (-65, -50, 18), (0, 0, 3), 24),
+    ("wide_establishing", (-65, -50, 12), (0, 0, 3), 24),
     ("clearing_canopy", (-24, -12, 2.2), (12, 8, 5), 35),
     ("forest_edge", (8, -14, 1.7), (28, -8, 2.5), 40),
     ("trunk_contact", (20, 6, 0.65), (23, 7, 0.35), 50),
-    ("rock_foliage", (-15, 12, 0.5), (-12, 14, 0.4), 50),
+    ("rock_foliage", (-15, 12, 0.85), (-12, 14, 0.4), 50),
 )
 ANCHORS = {"trunk_contact": "TreeMeshes", "rock_foliage": "BoulderMeshes"}
 # Half-width of the no-tree, no-shrub box around each camera. The point's own extent (0.7-1.55 m) adds to it.
 CAMERA_CLEARANCE_CM = 450.0
 # Damp humus: the soil scan alone reads as orange clay.
-SOIL_TONE = {"SoilValue": 0.72, "SoilDesaturation": 0.3}
+SOIL_TONE = {"SoilValue": 0.70, "SoilDesaturation": 0.38, "MacroBlendStrength": 0.26,
+             "GroundB_Amount": 0.33}
+MORNING = {"sun_temperature_k": 5400.0, "sun_color": (1.0, 1.0, 1.0),
+           "fog_density": 0.016, "fog_start_cm": 2200.0,
+           "fog_tint": (0.31, 0.34, 0.30)}
 
 
 def reference_cameras():
@@ -57,7 +63,7 @@ def _ground_sets(paths):
     # Match siblings by full package prefix, never mix unrelated maps in a folder.
     groups = {}
     for path in sorted(paths):
-        if not re.search(r"forest|moss|soil|leaf.?litter|(?:fallen|dead).?leaves|woodland|ground|dirt", path, re.I):
+        if not re.search(r"forest|moss|humus|soil|leaf.?litter|(?:fallen|dead).?leaves|woodland|ground|dirt", path, re.I):
             continue
         if re.search(r"/(3d|3d_plants|3d_assets|bakedtrees|props|foliage)/|/sm_", path, re.I):
             continue
@@ -69,7 +75,8 @@ def _ground_sets(paths):
         groups,
         key=lambda p: (
             "/surfaces/" not in p.lower(),
-            not re.search(r"floor|ground|soil|moss|litter", p, re.I),
+            not re.search(r"forest.?floor|humus|moss.*soil|woodland.*soil", p, re.I),
+            not re.search(r"floor|ground|soil|moss", p, re.I),
             "forest" not in p.lower(),
             p,
         ),
@@ -126,7 +133,7 @@ def select_assets(meshes, textures, usable):
     for slot, (minimum, cap) in limits.items():
         by_pack = {}
         def priority(path):
-            broadleaf = re.search("oak|beech|birch|aspen|alder|maple|hornbeam", path, re.I)
+            broadleaf = is_broadleaf(path)
             return (slot == "TreeMeshes" and not broadleaf, path)
 
         for path in sorted(set(classified.get(slot, ())), key=priority):
@@ -152,6 +159,115 @@ def select_assets(meshes, textures, usable):
               and _pack_key(maps["base_color"]) != _pack_key(ground["base_color"])]
     secondary = min(others, key=lambda maps: not re.search("leaves|litter", maps["base_color"], re.I), default={})
     return {"slots": slots, "ground": ground, "ground_secondary": secondary, "missing": missing}
+
+
+def is_broadleaf(path):
+    return bool(re.search("deciduous|broadleaf|oak|beech|birch|aspen|alder|maple|hornbeam", path, re.I))
+
+
+def _sightlines(cameras):
+    """Taper the cleared foreground towards each subject. All distances in cm."""
+    boxes = []
+    for view in cameras:
+        if view["id"] not in ANCHORS:
+            continue
+        x, y, _ = view["position_cm"]
+        tx, ty, _ = view["look_at_cm"]
+        for i in range(7):
+            t = i / 8
+            half = 80 - 8 * i
+            boxes.append((x + t * (tx - x), y + t * (ty - y), half, half, 0))
+    return boxes
+
+
+def _rock_boxes(plan, hero, bounds):
+    silhouette = _load_sibling("ue5_rock_placement").silhouette_box
+    boxes = [silhouette(bounds[path], place)
+             for path, places in plan["seated"].get("BoulderMeshes", {}).items() for place in places]
+    if hero:
+        boxes.append(silhouette(bounds[hero["mesh"]], {
+            "at": hero["location_cm"], "scale": 1, "x": (1, 0, 0), "z": (0, 0, 1)}))
+    return boxes
+
+
+def _padded_box(box, reach, extent):
+    x, y, w, h, yaw = box
+    # The Difference input already has sampler half-extents. Bound the extra
+    # clearance on small rocks without ever shrinking the projected silhouette.
+    radius = min(w, h)
+    cap = 0.65 * radius + max(0, radius - 35)
+    pad = max(0, min(reach, cap) - extent)
+    return (x, y, w + pad, h + pad, yaw)
+
+
+def _cover_tiers(branches, bounds, height_limit):
+    """Use the existing cull tiers as size cohorts without adding samplers."""
+    if not branches:
+        return
+    grass = branches[0]["slot"] == "GrassMeshes"
+    entries = branches[0]["entries"]
+
+    def height(path):
+        low, high = bounds[path]
+        return high[2] - low[2]
+
+    groups = [[] for _ in branches]
+    for entry in entries:
+        cm = height(entry[0])
+        index = (int(cm > 40) + int(cm > 80)) if grass else 0
+        groups[min(index, len(groups) - 1)].append(entry)
+    groups = [group for group in groups if group]
+    for i, branch in enumerate(branches):
+        group = groups[i % len(groups)]
+        branch["slot_entries"] = entries  # retain the full palette for graph metadata
+        branch["entries"] = group
+        tallest = max(height(path) for path, _ in group)
+        hi = min(1.35, height_limit / max(1.0, tallest))
+        lo = min(0.95 if grass else 0.85, 0.85 * hi)
+        branch["scale"] = ((lo,) * 3, (hi,) * 3)
+
+        # Max pivot-to-corner reach under arbitrary yaw, after the largest scale.
+        def reach(path):
+            low, high = bounds[path]
+            return hi * math.hypot(max(abs(low[0]), abs(high[0])), max(abs(low[1]), abs(high[1])))
+
+        branch["reach_cm"] = max(reach(path) for path, _ in group)
+
+
+def _configure_scatter(plan, recipe, bounds, centre):
+    hero = recipe["placements"].get("rock_foliage")
+    rocks = _rock_boxes(plan, hero, bounds)
+    hero_height = 120
+    if hero:
+        low, high = bounds[hero["mesh"]]
+        hero_height = high[2] - low[2]
+    limit = min(75, max(50, 0.6 * hero_height))
+    masks = plan["exclusion_boxes"] = {"foreground": _sightlines(recipe["cameras"])}
+    # Leave a sheltered transition between the open centre and the 22 m treeline.
+    masks["interior"] = [(*centre, 950, 950, 0), (*centre, 950, 950, 45)]
+    wide = next(v for v in recipe["cameras"] if v["id"] == "wide_establishing")
+    x, y, _ = wide["position_cm"]
+    tx, ty, _ = wide["look_at_cm"]
+    yaw = math.degrees(math.atan2(ty - y, tx - x))
+    masks["wide"] = [(x + 0.10 * (tx - x), y + 0.10 * (ty - y), 600, 325, yaw)]
+    for slot in ("GrassMeshes", "FernMeshes", "PlantMeshes"):
+        branches = [b for b in plan["branches"] if b["slot"] == slot]
+        _cover_tiers(branches, bounds, limit)
+        for b in branches:
+            b["exclude"] = ["foreground"]
+            if rocks:
+                key = f"rocks_{slot}_{b['reach_cm']:.2f}"
+                if key not in masks:
+                    masks[key] = [_padded_box(box, b["reach_cm"], b["extent"]) for box in rocks]
+                b["exclude"].append(key)
+    for b in plan["branches"]:
+        if b["slot"] == "LeafMeshes":
+            b.update(sink=(0.65, 1.15), tilt_deg=0.0, upright=False)
+        elif b["slot"] == "TreeMeshes":
+            b["entries"] = [(p, w * (2 if is_broadleaf(p) else 1)) for p, w in b["entries"]]
+            b["exclude"] = ["wide"]
+        elif b["slot"] in ("ShrubMeshes", "ScrubMeshes", "DeadwoodMeshes"):
+            b.update(ignore_corridor=True, exclude=["interior"])
 
 
 def _reference_recipe(spec, request):
@@ -242,19 +358,22 @@ def _materials(ctx):
     mat = _load_sibling("ue5_landscape_material")
     mi = unreal.EditorAssetLibrary.load_asset(mat.biome_instance_path(ctx["slug"]))
     for layer in mat.LAYERS:
-        wiring = (mat.layer_wiring_updates(layer, palette["ground"], 0.0025, None)
+        wiring = (mat.layer_wiring_updates(layer, palette["ground"], 0.0035, None)
                   if layer == "Ground" and palette["ground"] else mat.layer_unwired_updates(layer))
         mat.apply_layer_wiring(unreal, mi, wiring)
     mat.apply_layer_wiring(unreal, mi, mat.ground_blend_updates(palette["ground"] and palette["ground_secondary"]))
     mel = unreal.MaterialEditingLibrary
-    for name, value in SOIL_TONE.items():
+    # 1.5 m repeat for the dense fallen-leaf scan, 2 m for other secondary surfaces.
+    secondary = palette["ground_secondary"].get("base_color", "")
+    tiling = 1 / 150 if "rmqljcp0" in secondary.lower() else 0.005
+    for name, value in {**SOIL_TONE, "GroundB_Tiling": tiling}.items():
         mel.set_material_instance_scalar_parameter_value(mi, name, value)
     mel.set_material_instance_static_switch_parameter_value(mi, mat.USE_TEXTURES_PARAM, bool(palette["ground"]))
     mel.update_material_instance(mi)
     return palette
 
 
-def _place_subjects(unreal, slug, slots, heights, placement, cameras):
+def _place_subjects(unreal, slug, slots, heights, placement, cameras, subjects=None):
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     placed = {}
     for view in cameras:
@@ -273,6 +392,8 @@ def _place_subjects(unreal, slug, slots, heights, placement, cameras):
         actor = actors.spawn_actor_from_object(mesh, unreal.Vector(x, y, z))
         actor.set_actor_label(f"{slug}_{name}")
         actor.set_folder_path(f"AI_Biome/{slug}")
+        if subjects is not None:
+            subjects[name] = actor
         placed[name] = {"mesh": path, "location_cm": [x, y, z]}
     return placed
 
@@ -299,7 +420,8 @@ def _scatter_scene(ctx):
     for view in recipe["cameras"]:
         view["position_cm"] = world(view["position_m"])
         view["look_at_cm"] = world(view["look_at_m"])
-    recipe["placements"] = _place_subjects(unreal, slug, slots, heights, placement, recipe["cameras"])
+    subjects = {}
+    recipe["placements"] = _place_subjects(unreal, slug, slots, heights, placement, recipe["cameras"], subjects)
     if not slots:
         return None
     if "TreeMeshes" in slots:
@@ -312,11 +434,26 @@ def _scatter_scene(ctx):
             keys.append((i, world((r * math.cos(angle), r * math.sin(angle), 0)), (0, 0, 0)))
         _load_sibling("ue5_flyover").spawn_camera_corridor_exclusion(unreal, slug, keys)
     groups = {key: _group_by_pack(paths) for key, paths in slots.items() if key != "TreeMeshes"}
+
+    def configure_tile(plan):
+        bounds = {}
+        for slot in ("GrassMeshes", "FernMeshes", "PlantMeshes", "BoulderMeshes", "LeafMeshes"):
+            for path in slots.get(slot, ()):
+                box = unreal.EditorAssetLibrary.load_asset(path).get_bounding_box()
+                bounds[path] = [(v.x, v.y, v.z) for v in (box.min, box.max)]
+        recipe["mesh_bounds_cm"] = bounds
+        _configure_scatter(plan, recipe, bounds, (cx, cy))
+        hero = recipe["placements"].get("rock_foliage")
+        if hero and plan["materials"].get(hero["mesh"]):
+            material = unreal.EditorAssetLibrary.load_asset(plan["materials"][hero["mesh"]])
+            if material:
+                subjects["rock_foliage"].get_editor_property("static_mesh_component").set_material(0, material)
+
     return wirer.wire_scatter(unreal, _load_sibling("ue5_pcg_scatter"),
                               _load_sibling("ue5_landscape_material"), groups,
                               slots.get("TreeMeshes", []), slug, 1.0, tree_proxy=False,
                               biome_id=recipe["spec"]["biome_id"],
-                              exclusions=camera_exclusions(recipe["cameras"]))
+                              exclusions=camera_exclusions(recipe["cameras"]), configure_tile=configure_tile)
 
 
 def _scatter(ctx, done, fail):
@@ -345,7 +482,7 @@ def _lighting(ctx):
 
     light = _load_sibling("ue5_lighting")
     slug = ctx["slug"]
-    plan = light.lighting_plan(ctx["recipe"]["spec"], preset=LIGHTING)
+    plan = {**light.lighting_plan(ctx["recipe"]["spec"], preset=LIGHTING), **MORNING}
     prefix = f"AI_Biome_{slug}"
     result = light.apply_scene_lighting(unreal, plan, tag=f"AIBiome:{slug}",
                                         folder=f"AI_Biome/{slug}", label_prefix=prefix)
@@ -353,7 +490,7 @@ def _lighting(ctx):
         if actor.get_actor_label() == f"{prefix}_PostProcess":
             settings = actor.get_editor_property("settings")
             settings.set_editor_property("override_bloom_intensity", True)
-            settings.set_editor_property("bloom_intensity", 0.15)
+            settings.set_editor_property("bloom_intensity", 0.10)
             actor.set_editor_property("settings", settings)
             break
     return result

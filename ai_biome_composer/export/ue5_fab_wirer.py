@@ -14,7 +14,7 @@ from __future__ import annotations
 import importlib.util
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 class WirerError(RuntimeError):
     """A problem with the target level, landscape, or scatter assets."""
@@ -273,7 +273,8 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
                  slots_override: dict[str, dict[str, Any]] | None = None, tree_proxy: bool = True,
                  slot_options: dict[str, dict[str, Any]] | None = None,
                  biome_id: str | None = None, groundcover: str | None = None,
-                 exclusions: list[tuple[float, float, float]] | None = None) -> dict[str, Any]:
+                 exclusions: list[tuple[float, float, float]] | None = None,
+                 configure_tile: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
     """Build and generate the PCG scatter. ``slots_override`` replaces the mesh arguments."""
     landscape, slug = find_landscape(unreal, slug_hint)
     tag = f"AIBiome:{slug}"
@@ -329,6 +330,9 @@ def wire_scatter(unreal: Any, scatter: Any, mat_mod: Any, slot_groups: dict[str,
     bounds = ((origin.x, origin.y, origin.z), (half.x, half.y, half.z))
     if not scatter.is_partitioned_extent(half.x, half.y):
         _seat_rocks(unreal, scatter, mat_mod, landscape, slug, plan)
+        if configure_tile is not None:
+            configure_tile(plan)
+            plan["signature"] = scatter.plan_signature(plan)
         graph, rebuilt = scatter.ensure_scatter_graph(unreal, plan)
         volume = scatter.ensure_volume(unreal, plan, graph, bounds)
         result = scatter.generate(unreal, volume)
