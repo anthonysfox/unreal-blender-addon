@@ -22,9 +22,12 @@ PRESET = "REFERENCE_CLEARING"
 LIGHTING = "crisp_morning"
 # Minimum and maximum distinct packages, in reporting order.
 LIMITS = {
-    "TreeMeshes": (2, 3), "BoulderMeshes": (2, 2), "FernMeshes": (1, 2),
+    "TreeMeshes": (2, 3), "BoulderMeshes": (2, 4), "FernMeshes": (1, 2),
     "GrassMeshes": (1, 2), "LitterMeshes": (1, 1), "LeafMeshes": (1, 1),
 }
+# Extra layers wired when the project has them: maximum distinct packs, never reported missing.
+OPTIONAL_SLOTS = {"DeadwoodMeshes": 8, "ShrubMeshes": 2}
+MAX_VARIANTS_PER_PACK = 6  # divides ue5_pcg_scatter.WEIGHT_UNIT (60) evenly
 VIEWS = (
     ("wide_establishing", (-65, -50, 18), (0, 0, 3), 24),
     ("clearing_canopy", (-24, -12, 2.2), (12, 8, 5), 35),
@@ -47,27 +50,52 @@ def _ground_sets(paths):
     for path in sorted(paths):
         if not re.search(r"forest|moss|soil|leaf.?litter|woodland|ground|dirt", path, re.I):
             continue
+        if re.search(r"/(3d|3d_plants|3d_assets|bakedtrees|props|foliage)/|/sm_", path, re.I):
+            continue
         prefix, _, suffix = path.rpartition("_")
         if prefix and suffix.lower() not in ("rough", "roughness"):
             groups.setdefault(prefix, []).append(path)
     wirer = _load_sibling("ue5_fab_wirer")
-    for prefix in sorted(groups, key=lambda p: ("forest" not in p.lower(), p)):
+    for prefix in sorted(
+        groups,
+        key=lambda p: (
+            "/surfaces/" not in p.lower(),
+            not re.search(r"floor|ground|soil|moss|litter", p, re.I),
+            "forest" not in p.lower(),
+            p,
+        ),
+    ):
         maps = wirer.classify_surface_textures(groups[prefix])
         if {"base_color", "normal", "orm"} <= maps.keys():
             yield {key: maps[key] for key in ("base_color", "normal", "orm")}
 
+def _pack_key(path):
+    match = re.match(r"(/Game/Fab/Megascans/[^/]+/[^/]+)/", path, re.I)
+    return match.group(1) if match else path
+
+
+def _group_by_pack(paths):
+    grouped = {}
+    for path in paths:
+        grouped.setdefault(_pack_key(path), []).append(path)
+    return list(grouped.values())
 
 def select_assets(meshes, textures, usable):
     """Resolve sorted candidates lazily, checking only as many packages as needed."""
     def local(paths):
         return sorted({p for p in paths if p.startswith("/Game/") and ".." not in p})
 
-    paths = local(meshes)
+    # Megaplant packages are PVE parts (detached branches, fronds), not placeable plants.
+    paths = [p for p in local(meshes)
+             if not p.lower().startswith("/game/megaplant_library/") and "/instances/" not in p.lower()]
     classified = _load_sibling("ue5_studio_controller").auto_classify_project_assets(paths)
     # The Studio classifier favours known scan packs. Also accept plain project names.
     extra = {
         "LeafMeshes": r"leaf_?litter|fallen_?leaves|leaf_?cluster",
         "LitterMeshes": r"debris|ground_?litter|twigs",
+        # Before grass and trees: scan packs are named e.g. Grassland_..._Tree_Branch_...
+        "DeadwoodMeshes": r"deadwood|stump|branch|fallen_?log",
+        "ShrubMeshes": r"shrub|bush|bramble|spindle|locust|hazel|understory",
         "FernMeshes": r"fern", "GrassMeshes": r"grass",
         "BoulderMeshes": r"boulder|rock|granite",
         "TreeMeshes": r"tree|oak|maple|beech|aspen|alder",
@@ -76,28 +104,34 @@ def select_assets(meshes, textures, usable):
     known = {p for group in classified.values() for p in group}
     for path in paths:
         stem = path.rsplit("/", 1)[-1]
-        if path in known or helper.search(stem) or "/instances/" in path.lower():
+        if path in known or helper.search(stem):
             continue
-        for slot, pattern in extra.items():
-            if re.search(pattern, stem, re.I):
-                classified[slot].append(path)
+        for target in (stem, path):
+            matched = next((slot for slot, pattern in extra.items() if re.search(pattern, target, re.I)), None)
+            if matched:
+                classified.setdefault(matched, []).append(path)
                 break
 
     slots, missing = {}, []
-    for slot, (minimum, cap) in LIMITS.items():
-        selected = []
+    limits = {**LIMITS, **{slot: (0, cap) for slot, cap in OPTIONAL_SLOTS.items()}}
+    for slot, (minimum, cap) in limits.items():
+        by_pack = {}
         def priority(path):
             broadleaf = re.search("oak|beech|birch|aspen|alder|maple|hornbeam", path, re.I)
             return (slot == "TreeMeshes" and not broadleaf, path)
 
-        for path in sorted(set(classified[slot]), key=priority):
+        for path in sorted(set(classified.get(slot, ())), key=priority):
+            key = _pack_key(path)
+            if key not in by_pack and len(by_pack) >= cap:
+                continue
+            if len(by_pack.get(key, ())) >= MAX_VARIANTS_PER_PACK:
+                continue
             if usable(slot, path):
-                selected.append(path)
-                if len(selected) == cap:
-                    break
+                by_pack.setdefault(key, []).append(path)
+        selected = [path for group in by_pack.values() for path in group]
         if selected:
             slots[slot] = selected
-        if len(selected) < minimum:
+        if len(by_pack) < minimum:
             missing.append(slot)
     ground = next((maps for maps in _ground_sets(local(textures))
                    if all(usable("Ground", path) for path in maps.values())), {})
@@ -144,6 +178,10 @@ def _project_palette():
             return 300 <= height <= 3400
         if slot == "BoulderMeshes":
             return 50 <= width <= 500 and height >= 25
+        if slot == "DeadwoodMeshes":
+            return 25 <= width <= 350 and 4 <= height <= 200
+        if slot == "ShrubMeshes":
+            return 35 <= width <= 360 and 45 <= height <= 320
         return 0 < height <= 200 and 0 < width <= 350
 
     return select_assets(by_type["StaticMesh"], by_type["Texture2D"], usable)
@@ -256,7 +294,7 @@ def _scatter_scene(ctx):
             r = radius * i / 160
             keys.append((i, world((r * math.cos(angle), r * math.sin(angle), 0)), (0, 0, 0)))
         _load_sibling("ue5_flyover").spawn_camera_corridor_exclusion(unreal, slug, keys)
-    groups = {key: [paths] for key, paths in slots.items() if key != "TreeMeshes"}
+    groups = {key: _group_by_pack(paths) for key, paths in slots.items() if key != "TreeMeshes"}
     return wirer.wire_scatter(unreal, _load_sibling("ue5_pcg_scatter"),
                               _load_sibling("ue5_landscape_material"), groups,
                               slots.get("TreeMeshes", []), slug, 1.0, tree_proxy=False,

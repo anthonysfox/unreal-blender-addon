@@ -127,7 +127,7 @@ SLOT_RULES.update({
     "ScrubMeshes": _small(0.035, (0.80, 1.0), 80.0, (0.35, 0.95), (-12.0, -4.0), (15000, 22000), 1709, upright=True, cast_shadow=True,
                           gap_layers=((0.005, 600.0, 0.7, 1.6),)),
     "DeadwoodMeshes": _small(0.014, (0.84, 1.0), 130.0, (0.7, 1.35), (12.0, 26.0), (12000, 18000), 1811, lay=True, cast_shadow=True, collision=True),
-    "LitterMeshes": _small(0.016, (0.90, 1.0), 150.0, (0.7, 1.2), (-10.0, -5.0), (12000, 18000), 1907),
+    "LitterMeshes": _small(0.25, (0.82, 1.0), 35.0, (1.1, 2.2), (-0.4, 0.2), (7000, 11000), 1907),
     "PebbleMeshes": _small(0.9, (0.74, 1.0), 9.0, (0.10, 0.34), (-4.0, -1.0), (6000, 9000), 4201, self_prune=False, tilt_deg=25.0,
                            avoid_water=False, tiers=((0.6, 4500, 7500), (0.4, 10000, 15000)), gap_layers=((0.006, 320.0, 0.7, 1.6),)),
     "LeafMeshes": _small(0.45, (0.80, 1.0), 45.0, (0.40, 0.75), (0.0, 1.0), (6000, 9000), 4603, self_prune=False, tilt_deg=1.0),
@@ -157,6 +157,20 @@ _SLOT_TO_BUCKET = {
     "LeafMeshes": "ground_debris",
     "PebbleMeshes": "ground_debris",
 }
+
+
+# Ground-layer tuning applied over the biome matrix, so beds overlap instead of dotting bare soil.
+BIOME_RULE_OVERRIDES: dict[str, dict[str, dict[str, Any]]] = {
+    "temperate_deciduous_forest": {
+        "GrassMeshes": {"density": 7.0, "scale": (1.15, 1.75), "gap_layers": ((0.0015, 110.0, 0.6, 1.1),)},
+        # Ferns self-prune at extent * bounds_multiplier (0.5 from the matrix): about 22 cm before scaling.
+        "FernMeshes": {"density": 1.4, "extent": 44.0, "scale": (0.85, 1.55), "gap_layers": ((0.003, 200.0, 0.6, 1.1),)},
+        "ShrubMeshes": {"density": 0.07, "extent": 110.0, "scale": (0.75, 1.35), "gap_layers": ((0.009, 450.0, 0.8, 1.6),)},
+        "DeadwoodMeshes": {"density": 0.035, "extent": 90.0},
+    },
+}
+# Megascans branches and stumps are authored the way they rest, unlike upright PVE branches.
+SCANNED_DEADWOOD_RULE = {"lay": False, "upright": False, "tilt_deg": 4.0, "sink": (-2.0, 0.0)}
 
 
 def _load_biome_rules() -> Any | None:
@@ -212,7 +226,8 @@ def biome_slot_rules(biome_id: str | None, base_rules: dict[str, dict[str, Any]]
 
         slope_rng = mat_layer.get("slope_range_deg")
         if isinstance(slope_rng, (list, tuple)) and len(slope_rng) >= 2 and slot != "CliffMeshes":
-            rule["normal_z"] = br.slope_deg_to_normal_z_range(slope_rng)
+            lo_nz, hi_nz = br.slope_deg_to_normal_z_range(slope_rng)
+            rule["normal_z"] = (lo_nz, 1.0) if slot == "BoulderMeshes" else (lo_nz, hi_nz)
 
         if "water_clearance_cm" in mat_layer and slot not in ("ReedMeshes", "BoulderMeshes", "PebbleMeshes"):
             wc = max(0.0, float(mat_layer["water_clearance_cm"]))
@@ -234,6 +249,9 @@ def biome_slot_rules(biome_id: str | None, base_rules: dict[str, dict[str, Any]]
             rule["talus_boost"] = "talus" in cluster_note or "cliff" in cluster_note
         if slot in ("ReedMeshes", "FernMeshes"):
             rule["flow_boost"] = "drain" in cluster_note or "stream" in cluster_note or "canopy" in cluster_note
+    for slot, override in BIOME_RULE_OVERRIDES.get(biome_id, {}).items():
+        if slot in out:
+            out[slot].update(override)
     return out
 
 
@@ -364,6 +382,8 @@ def scatter_plan(slug: str, slots: dict[str, dict[str, Any]], *, water_z_cm: flo
         if slot == "PlantMeshes" and depth is not None:
             rule.update(sink=(depth, depth), upright=False, tilt_deg=0.0,
                         gap_layers=((0.012, 135.0, 0.7, 1.4),))
+        if slot == "DeadwoodMeshes" and all(m.startswith("/Game/Fab/Megascans/") for m, _ in entries):
+            rule.update(SCANNED_DEADWOOD_RULE)
         if is_micro_slot(slot):
             rule["affect_distance_field"] = False
             cull = rule.get("cull_distance") or (0, 0)

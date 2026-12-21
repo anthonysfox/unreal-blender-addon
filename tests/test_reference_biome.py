@@ -62,6 +62,59 @@ class ReferenceBiomeTests(unittest.TestCase):
         mixed = reference.select_assets([], textures[:2] + ["/Game/Forest/T_Other_ORM"], usable)
         self.assertIn("Ground", mixed["missing"])
 
+    def test_ground_prefers_surfaces_over_prop_textures(self):
+        def maps(prefix):
+            return [f"{prefix}_{suffix}" for suffix in ("B", "N", "ORM")]
+        prop = maps("/Game/Fab/Megascans/3D/Forest_Boulder_a/T_Forest_Ground")
+        surface = maps("/Game/Fab/Megascans/Surfaces/Soil_b/T_Soil")
+        ground = next(reference._ground_sets(prop + surface))
+        self.assertTrue(all("/Surfaces/" in path for path in ground.values()))
+        self.assertEqual(list(reference._ground_sets(prop)), [])
+
+    def test_packs_group_by_folder_and_match_on_full_path(self):
+        root = "/Game/Fab/Megascans/Plants/"
+        ferns = [f"{root}Silvery_Fern_a/Medium/SM_a_Var{v}" for v in "ABCDEFGH"]
+        other = [f"{root}Wood_Fern_b/Medium/SM_b_VarA"]
+        self.assertEqual(reference._pack_key(ferns[0]), root + "Silvery_Fern_a")
+        self.assertEqual(reference._group_by_pack(ferns[:2] + other), [ferns[:2], other])
+        chosen = reference.select_assets(ferns + other, [], lambda *_: True)["slots"]["FernMeshes"]
+        self.assertEqual(chosen, ferns[:reference.MAX_VARIANTS_PER_PACK] + other)
+
+    def test_megaplant_parts_never_enter_the_palette(self):
+        parts = ["/Game/Megaplant_Library/Plant_Bracken_Fern/Instances/Branch_Bracken_Fern_01",
+                 "/Game/Megaplant_Library/Shrub_Greasewood/SM_Greasewood_Bush",
+                 "/Game/Elsewhere/Instances/Fern_Frond"]
+        usable = Mock(return_value=True)
+        palette = reference.select_assets(parts, [], usable)
+        self.assertEqual(palette["slots"], {})
+        usable.assert_not_called()
+
+    def test_optional_deadwood_and_shrubs(self):
+        root = "/Game/Fab/Megascans/"
+        branch = root + "3D/Grassland_English_Tree_Branch_Wood_Medium_02_v/Medium/v_tier_2/StaticMeshes/v_tier_2"
+        stump = root + "3D/Forest_American_Tree_Stump_Wood_Medium_01_w/Medium/w_tier_2"
+        locust = root + "Plants/Black_Locust_w/Medium/SM_w_VarA"
+        spindle = root + "Plants/European_Spindle_w/Medium/SM_s_VarA"
+        palette = reference.select_assets([branch, stump, locust, spindle], [], lambda *_: True)
+        self.assertEqual(palette["slots"], {"DeadwoodMeshes": sorted([branch, stump]),
+                                            "ShrubMeshes": [locust, spindle]})
+        self.assertEqual(palette["missing"], [*reference.LIMITS, "Ground"])
+        self.assertEqual(reference.select_assets([], [], lambda *_: True)["missing"], palette["missing"])
+
+    def test_deciduous_scatter_seating(self):
+        rules = scatter.biome_slot_rules("temperate_deciduous_forest")
+        self.assertEqual(rules["BoulderMeshes"]["normal_z"][1], 1.0)
+        self.assertLessEqual(max(map(abs, rules["LitterMeshes"]["sink"])), 1.0)
+        mesh = "/Game/Fab/Megascans/3D/Branch_a/SM_a"
+        def deadwood(path):
+            plan = scatter.scatter_plan("t", {"DeadwoodMeshes": {"entries": [(path, 60)]}}, water_z_cm=None,
+                                        path_mask=None, projection=None, z_range_cm=(0, 100),
+                                        biome_id="temperate_deciduous_forest")
+            return plan["branches"][0]
+        scanned = deadwood(mesh)
+        self.assertEqual((scanned["sink"], scanned["lay"]), ((-2.0, 0.0), False))
+        self.assertTrue(deadwood("/Game/PVE/Branch_Dead_01")["lay"])
+
     def test_registry_missing_and_unloadable_assets(self):
         ue = Mock()
         ue.StaticMesh = type("StaticMesh", (), {})
