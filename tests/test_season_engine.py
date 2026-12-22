@@ -107,7 +107,10 @@ class TestSeasonEngine(unittest.TestCase):
         importer = controller._load_sibling("ue5_import.py", "aibiome_test_import")
         self.addCleanup(sys.modules.pop, "aibiome_test_import", None)
         loaded = importer.load_optional_module(Path(importer.__file__).parent, importer.SEASON_MODULE_FILE)
+        self.assertEqual(loaded.__package__, "ai_biome_composer.export")
         self.assertIs(loaded.match_biome_id, biome_rules.match_biome_id)
+        self.assertEqual(loaded.match_biome_id("Icelandic black sand volcanic basalt highlands"),
+                         "volcanic_highlands")
 
     def test_matrix_has_all_10_biomes_with_4_seasons(self):
         biome_ids = biome_rules.list_biome_ids()

@@ -1,26 +1,24 @@
-# AI Biome Composer — Woodland stream handoff
+# AI Biome Composer — Phase 4F stabilisation
 
-**Resume on `phase4e-woodland-stream`. `reference_clearing_21` is verified in Unreal with one validation warning.** The last promoted baseline is still Phase 4D's `reference_clearing_14`, commit `e0eb488` on `phase4d-cinematic-walkable`.
+**Current baseline is `reference_clearing_22`** on `phase4e-woodland-stream` at Phase 4E commit `3d72f95`. Read [AGENTS.md](../AGENTS.md) first. Preserve the promoted level, locked masters and all promoted JSON files. Use fresh slugs and output directories for experiments.
 
-Read [AGENTS.md](../AGENTS.md) first. Prefer targeted lookups and short failure summaries. Preserve the uncommitted stream changes, including [water_spec.py](../ai_biome_composer/core/water_spec.py) and [test_water_hydrology.py](../tests/test_water_hydrology.py). Module paths below are relative to `ai_biome_composer/`.
+## Phase 4E evidence and Phase 4F decisions
 
-## Where Phase 4E stands
+Under CodexBuilding's `Saved/AIBiome/validation/`, `baselines/reference_clearing_22.json` matches `20261222T023326_750918Z/report.json` byte for byte. The same run's `summary.md` records **38/38 PASS** against the previous `_14` baseline. The earlier `_21` warning is superseded.
+
+- UE 5.9 Win64, `walkable_cinematic`, seed 50501, 250 m single tile, 1009 × 1009 heightmap. Foreground Game View measured 92.24 FPS wide, 98.85 FPS at rock foliage and 80.23 FPS at the stream bank.
+- 302,279 instances checked, zero underwater planting errors, floating edges, uphill steps or shader errors. Maximum excavation was 3.0818 m against the 3.5 m limit.
+- **MRQ complete.** All six views were reviewed at preview scale from both `20261222T023326_750918Z/mrq/` (1920 × 1080) and `20261222T023326_750918Z_4k/mrq/` (3840 × 2160). The foreground water meets the banks and boulders convincingly in `stream_bank` and `forest_edge`. The distant bank looks abrupt. Check that sightline when extending the creek. Stills cannot establish motion continuity or foliage popping. Preserve both batches.
+- Lake rock wetness is deferred. The tagged plane also represents lava and ice. A world-height band alone can wet unrelated rocks at the same elevation. Keep plane height for placement and the stream shoreline mask for wetness. Require liquid type and spatial shoreline coverage before enabling a lake band.
+- **Phase 4G handoff.** The isolated creek ends at the tile boundary and the route is specific to seed 50501. Keep this isolated comparison profile. In a separate full-environment profile restore the 8 km surroundings, extend the creek downhill and check seams, elevation, carve preservation, water integrity and the 45 FPS target. No surroundings changes in 4F.
 
 **Do not use `reference_clearing_15` to `_18` as evidence.** An audit of `_18` found the landscape flat at 576 cm, five of six cameras underground, no usable water surface and the distant hills restored. The likely cause of the flattening is the Water plugin's brush, added when `WaterBodyRiver` was spawned. Do not save `_18`.
-
-Validation run `20261221T191907_149706Z` against `_14` is WARN. The only warning is `stream_excavation_m`, 3.08 m against the 3.0 m limit. Wide view 94.7 FPS, `rock_foliage` 101.1 FPS, `stream_bank` 82.9 FPS. No underwater planting in 302,279 instances, and no regression in densities or clearance. `stream_bank` and `wide_establishing` were reviewed: olive water, creek visible, runs off the tile at both ends.
-
-Changed since `_21`, offline only: the water surface now stops at the tile border, and the reference stream's `max_cut_m` is 3.5.
-
-1. Install, rebuild, validate against `_14`. On PASS, review and promote the new level.
-2. Render the MRQ stills, including `stream_bank`. They have not been rendered for Phase 4E.
-3. Before committing, decide whether to keep the `ue5_fab_wirer.py` change that adds a wet band to rocks in lake biomes.
 
 ### Stream implementation
 
 - `core/water_spec.py` defines `REFERENCE_WOODLAND_STREAM`: seed 50501, 4.2 m wide, 0.68 m deep, 0.85 m wet band, `max_cut_m` 3.5.
 - The pack is generated once. `run_reference_biome` sends `pack_options` to `ue5_native_pack.py`, which carves the channel, exports the stream metadata and height samples, and omits surroundings. A requested stream missing from the pack fails the build.
-- `export/ue5_water.py` computes one never-rising water line, in whichever direction needs less digging, and widens the banks where the cut is deep. The same heights drive the carve, the water mesh and validation. The reference route was chosen on the seed 50501 terrain for the least digging. Offline, the water sits 0.25 m below natural ground on average near the clearing (0.61 m at worst), with 2.3 to 3.6 m banks; the deepest cut anywhere on the tile is 1.65 m.
+- `export/ue5_water.py` computes one never-rising water line, in whichever direction needs less digging, and widens the banks where the cut is deep. The same heights drive the carve, the water mesh and validation. The reference route was chosen on the seed 50501 terrain for the least digging.
 - The water is one ribbon static mesh with Single Layer Water. `WaterBodyRiver`, `WaterZone` and the Water plugin are not used.
 - Stream builds use `M_AIBiome_Ground_Phase4E` v1 and `M_AIBiome_GroundedRock_Phase4E` v1. The Phase 4D graphs and the locked v5 and v6 masters are unchanged. Early 4E builds overwrote the two Phase 4D material assets in CodexBuilding, so both are now v3 with the v2 graph. A `water=False` build restores them; do that before comparing against `_14`.
 
@@ -74,7 +72,7 @@ import unreal
 from pathlib import Path
 from ai_biome_composer.export.ue5_reference_validation import run_reference_validation
 root = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())) / "AIBiome" / "validation"
-run = run_reference_validation(profile="walkable_cinematic", baseline=root / "baselines" / "reference_clearing_14.json")
+run = run_reference_validation(profile="walkable_cinematic", baseline=root / "baselines" / "reference_clearing_22.json")
 print(run)
 ```
 
@@ -84,8 +82,9 @@ Enable Movie Render Queue and Sequencer Scripting. The runner creates or updates
 
 ```python
 from ai_biome_composer.export.ue5_cinematic_render import render_reference_stills
-render_reference_stills(run_id=run.name)
-render_reference_stills(run_id=run.name + "_4k", resolution="4k")
+run_id = run.name  # Use a fresh completed run. Both _22 output folders are occupied.
+render_reference_stills(run_id=run_id)
+render_reference_stills(run_id=run_id + "_4k", resolution="4k")
 ```
 
 ### Build a fresh level only when needed
@@ -112,11 +111,11 @@ Run from the repository root in PowerShell when requested. The default Windows P
 ```powershell
 $python = "C:/Program Files/Blender Foundation/Blender 5.3/5.3/python/bin/python.exe"
 & $python -m compileall -q ai_biome_composer tools build_unreal_plugin.py
-& $python -m unittest tests/test_water_hydrology.py tests/test_reference_biome.py tests/test_spatial_ecology.py tests/test_reference_material_ecology.py tests/test_reference_validation.py tests/test_cinematic_render.py -v
+& $python -m unittest tests/test_addon.py tests/test_season_engine.py tests/test_water_hydrology.py tests/test_reference_biome.py tests/test_spatial_ecology.py tests/test_reference_material_ecology.py tests/test_reference_validation.py tests/test_cinematic_render.py -v
 & $python -m unittest discover -s tests
 ```
 
-Phase 4D `compileall` passed. Full discovery ran 327 tests with 323 passes, three failures and one skip. Two failures in `test_addon.py` concern the 12-versus-13 preset count and the Studio preset list excluding `REFERENCE_CLEARING`. The third in `test_season_engine.py` compares the identity of `match_biome_id` across imports. These results predate the stream changes.
+Phase 4F targeted verification passed 175/175 tests in 329.992 s (`test_addon.py`, `test_season_engine.py`, `test_water_hydrology.py`). Full discovery ran 348 tests in 381.664 s with 347 passes and one skip. Blender integration requires `bpy`. All three historical regressions passed. The 13 built-ins include the dedicated reference preset. Studio exposes 12 general presets. The test bootstrap reuses the biome rules module loaded by the validator so the season importer can check function identity across the full suite.
 
 To install the current working tree, close CodexBuilding first. This replaces the project's plugin copy.
 

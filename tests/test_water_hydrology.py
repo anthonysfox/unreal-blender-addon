@@ -274,6 +274,32 @@ class RiparianEcologyTests(unittest.TestCase):
 
 
 class WetShorelineShaderAndSpawnTests(unittest.TestCase):
+    def test_placement_plane_does_not_wet_every_rock_at_that_elevation(self):
+        wirer = importlib.import_module(pkg.__name__ + ".export.ue5_fab_wirer")
+        for label, expected in ((None, None), ("Tile_Stream", None), ("Tile_Water", 0.0),
+                                ("Tile_Water", 125.0)):
+            with self.subTest(label=label, level=expected):
+                ue, scatter, placement, rocks = Mock(), Mock(), Mock(), Mock()
+                ue.Paths.convert_relative_path_to_full.return_value = "Saved"
+                actor = Mock()
+                actor.get_actor_label.return_value = label
+                actor.get_actor_location.return_value.z = expected if expected is not None else 321.0
+                scatter.find_tagged.return_value = [actor] if label else []
+                placement.RULES = {"BoulderMeshes": {}}
+                placement.bake.return_value = ([], {"rock": {"tall": 100}})
+                plan = {"water_z_cm": wirer._water_z(ue, scatter, "Tile"), "branches": [
+                    {"slot": "BoulderMeshes", "entries": [("rock", 1)]},
+                    {"slot": "PebbleMeshes", "entries": [("stone", 1)]},
+                ]}
+                with patch.object(wirer, "_load_sibling", side_effect=[placement, rocks]), \
+                        patch.object(wirer, "_mesh_size", return_value=(10, 20)):
+                    wirer._seat_rocks(ue, scatter, Mock(), Mock(), "Tile", plan)
+                self.assertEqual(placement.bake.call_args.args[3], expected)
+                calls = rocks.ground_rocks.call_args_list
+                self.assertEqual([call.args[4] for call in calls], [{"rock": 100}, {"stone": 4}])
+                for call in calls:
+                    self.assertIsNone(call.kwargs.get("water_z_cm"))
+
     def test_phase4d_wet_shoreline_wiring_keeps_locked_masters_intact(self):
         # Locked masters remain untouched
         self.assertEqual((ground_mod.GROUND_MATERIAL_NAME, ground_mod.GROUND_BUILD_VERSION), ("M_AIBiome_Ground", "5"))

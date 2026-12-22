@@ -61,7 +61,9 @@ botanical_textures = _load_module("ai_biome_composer.core.botanical_textures", C
 tree_skeleton = _load_module("ai_biome_composer.core.tree_skeleton", CORE_DIR / "tree_skeleton.py")
 camera_scoring = _load_module("ai_biome_composer.core.camera_scoring", CORE_DIR / "camera_scoring.py")
 erosion_solver = _load_module("ai_biome_composer.core.erosion_solver", CORE_DIR / "erosion_solver.py")
-biome_rules = _load_module("ai_biome_composer.core.biome_rules", CORE_DIR / "biome_rules.py")
+# spec_validator already imported this module. Reloading it leaves core.biome_rules
+# pointing at a different module from the one used by relative imports.
+biome_rules = importlib.import_module("ai_biome_composer.core.biome_rules")
 
 export_shell = type(sys)("ai_biome_composer.export")
 export_shell.__path__ = [str(PKG_DIR / "export")]
@@ -131,7 +133,8 @@ class TestManifestAndSyntax(unittest.TestCase):
 
 class TestSchemaAndPresets(unittest.TestCase):
     def test_builtin_presets_roundtrip(self):
-        self.assertEqual(len(schema.BUILTIN_PRESETS), 12)
+        self.assertEqual(len(schema.BUILTIN_PRESETS), 13)
+        self.assertIn("REFERENCE_CLEARING", schema.BUILTIN_PRESETS)
         matched_biomes = set()
         for preset_id in schema.BUILTIN_PRESETS:
             spec = schema.get_builtin_preset(preset_id)
@@ -3566,7 +3569,8 @@ class TestUE5StudioUI(unittest.TestCase):
             self.assertTrue(callable(getattr(ue5_studio_ui.StudioUI, method)))
 
     def test_options_and_sliders_match_the_backend(self):
-        self.assertEqual(set(ue5_studio_ui.PRESETS), set(schema.BUILTIN_PRESETS))
+        # The deterministic reference build has its own palette and pack options.
+        self.assertCountEqual(ue5_studio_ui.PRESETS, set(schema.BUILTIN_PRESETS) - {"REFERENCE_CLEARING"})
         state = ue5_studio.default_studio_state()
         self.assertIn(state["preset"], ue5_studio_ui.PRESETS)
         self.assertIn(str(state["resolution"]), ue5_studio_ui.RESOLUTIONS)

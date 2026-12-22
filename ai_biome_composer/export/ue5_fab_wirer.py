@@ -226,6 +226,8 @@ def _seat_rocks(unreal: Any, scatter: Any, mat_mod: Any, landscape: Any, slug: s
     for branch in plan["branches"]:
         for path, _ in branch["entries"] if branch["slot"] in ("DebrisMeshes", "LitterMeshes") else ():
             tall[path] = _mesh_size(unreal, path)[1]
+    # The placement plane also covers lava and ice. Elevation alone cannot
+    # localize wet rocks to a lake shore. Streams use their own shoreline mask.
     plan["materials"] = rock_mat.ground_rocks(unreal, mat_mod, slug, heights, tall, ground, saved / "AIBiome" / "work",
                                               dust=0.08 if planted else 0.3, match=0.2 if planted else 0.6)
     small = [b for b in plan["branches"] if b["slot"] == "PebbleMeshes"]

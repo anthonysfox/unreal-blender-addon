@@ -1,6 +1,6 @@
 # Project Status — AI Biome Composer
 
-Source-verified snapshot of implemented features, opt-in Windows setup, known bugs, technical debt, and pre-existing test suite drift (as of HEAD `856db3d`).
+For the current UE 5.9 reference and verification workflow see [HANDOFF.md](HANDOFF.md).
 
 ---
 
@@ -30,15 +30,11 @@ Source-verified snapshot of implemented features, opt-in Windows setup, known bu
 
 ---
 
-## 3. Known Pre-Existing Test Suite Failures & Drift
+## 3. Phase 4F verification status
 
-Running `python3 -m unittest discover -s tests` (240 tests) currently has **5 pre-existing failures/errors** unrelated to recent PCG/pipeline work:
-
-1. `tests/test_addon.py::TestResearchMatrixAndFabBOM::test_biome_rules_matrix_units_and_matching` — Still reads the deleted duplicate `docs/research/biome_rules_matrix.json` instead of the single source of truth `ai_biome_composer/core/biome_rules_matrix.json`.
-2. `tests/test_addon.py::TestUE5StudioUI::test_flyover_buttons_follow_the_flight` — Test double `_FakeSession.make_flyover()` does not accept the newer `lens_preset` keyword argument.
-3. `tests/test_addon.py::TestUE5StudioUI::test_find_missing_then_remove_one_then_add_and_scatter` — Test double `_FakeSession` is missing `get_pending_build_state`.
-4. `tests/test_addon.py::TestUE5WirerAndScatter::test_ue5_lighting_plan_and_cli_flags` — Asserts `sun_pitch_deg == -20.0`, whereas `ue5_lighting.py` now defaults to `-26.0`.
-5. `tests/test_unreal_mcp_bridge.py::TestUnrealMcpBridge::test_handshake_calls_and_editor_restart` — Binds a local HTTP test server on `127.0.0.1:0`; fails with `PermissionError` inside restricted sandboxes that disallow local socket binds, passes when loopback sockets are permitted.
+- CodexBuilding's promoted `reference_clearing_22` passed 38/38 gates against `_14` in `20261222T023326_750918Z`. The isolated woodland stream uses a carved channel, downhill ribbon mesh, Single Layer Water and riparian exclusions. The creek stops at the tile edge. All six Phase 4E MRQ views are present at 1080p and 4K.
+- Phase 4F verified 13 built-ins, 12 Studio choices, canonical season imports and rock placement. All 175 targeted tests passed. Full discovery recorded 347 passes, one Blender integration skip (`bpy` unavailable) and zero failures or errors.
+- Lake rock wetness remains disabled pending a spatial mask and liquid-type check. Phase 4G should validate surroundings separately from the isolated reference.
 
 ---
 
