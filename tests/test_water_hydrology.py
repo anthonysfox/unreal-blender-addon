@@ -511,5 +511,56 @@ class ValidationAndStreamBankCameraTests(unittest.TestCase):
         self.assertEqual(plans["stream_bank"]["aperture"], cine_mod.WATER_APERTURES["stream_bank"])
 
 
+class ExteriorCreekExtensionTests(unittest.TestCase):
+    """Phase 4G.3: exterior creek continuation preserves inner tile and carves surroundings."""
+
+    def test_extend_creek_path_preserves_inner_and_never_rises_downstream(self):
+        spec = REFERENCE_WOODLAND_STREAM
+        inner = water_mod.generate_creek_path(spec, 250.0, num_samples=41)
+        # Synthetic monotonically falling inner water profile
+        inner_wz = [round(2.5 - 0.025 * i, 4) for i in range(len(inner["points_m"]))]
+        ext = water_mod.extend_creek_path(
+            inner, spec, inner_wz,
+            lambda x, y: 3.2 - 0.002 * x,
+            upstream_m=150.0, downstream_m=200.0, step_m=10.0,
+        )
+        creek = ext["creek_path"]
+        wz = ext["water_z_samples_m"]
+        n_up = ext["upstream_count"]
+        n_dn = ext["downstream_count"]
+        self.assertGreater(n_up, 0)
+        self.assertGreater(n_dn, 0)
+        self.assertIsNone(creek["tile_half_m"])
+        self.assertTrue(creek["extended"])
+        # Inner points and water heights are preserved verbatim
+        self.assertEqual(creek["points_m"][n_up:len(creek["points_m"]) - n_dn], inner["points_m"])
+        self.assertEqual(wz[n_up:len(wz) - n_dn], inner_wz)
+        # Never rises downstream across the entire extended profile
+        for a, b in zip(wz, wz[1:]):
+            self.assertLessEqual(b, a + 1e-4)
+        # Ribbon builds cleanly without clipping to +-125 m
+        mesh = water_mod.ribbon_mesh_data(creek, spec, [z * 100.0 for z in wz])
+        max_abs_cm = max(max(abs(v[0]), abs(v[1])) for v in mesh["vertices"])
+        self.assertGreater(max_abs_cm, 20000.0)
+
+    def test_stream_extension_gates(self):
+        rep = _base_report()
+        rep["scene_integrity"] = {
+            "terrain_error_cm": 0.1, "cameras_below_ground": [], "surroundings": [], "water_requested": True,
+            "stream": {"mesh_present": True, "checked": 100, "dry_bed": 0, "floating_edges": 0,
+                       "uphill_steps": 0, "max_cut_m": 3.08, "cut_exceeded": False},
+            "stream_extension": {"checked": 50, "dry_bed": 0, "floating_edges": 0, "uphill_steps": 0},
+        }
+        gates = {g["metric"]: g["status"] for g in reports_mod.evaluate_gates(rep)}
+        self.assertEqual(gates["stream_ext_dry_bed"], "PASS")
+        self.assertEqual(gates["stream_ext_floating_edges"], "PASS")
+        self.assertEqual(gates["stream_ext_uphill_steps"], "PASS")
+        rep["scene_integrity"]["stream_extension"]["dry_bed"] = 3
+        rep["scene_integrity"]["stream_extension"]["floating_edges"] = 2
+        gates = {g["metric"]: g["status"] for g in reports_mod.evaluate_gates(rep)}
+        self.assertEqual(gates["stream_ext_dry_bed"], "FAIL")
+        self.assertEqual(gates["stream_ext_floating_edges"], "FAIL")
+
+
 if __name__ == "__main__":
     unittest.main()

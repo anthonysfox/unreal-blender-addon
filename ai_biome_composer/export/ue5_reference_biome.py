@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import importlib
-import json
 import math
 from pathlib import Path
 import re
 
+from . import ue5_environment as env
 from ..core.ecology_rules import REFERENCE_SURFACE
 from ..core.presets import REFERENCE_SEED, get_builtin_preset
 from ..core.spatial_ecology import plan_ecology
@@ -275,6 +275,9 @@ def _cover_tiers(branches, bounds, height_limit):
 
 
 def _configure_scatter(plan, recipe, bounds, centre):
+    # The generic wirer adds a ragged border whenever it finds a hills actor.
+    # Reference terrain must keep the same planting area with or without hills.
+    plan["border"] = []
     hero = recipe["placements"].get("rock_foliage")
     rocks = _rock_boxes(plan, hero, bounds)
     hero_height = 120
@@ -290,7 +293,8 @@ def _configure_scatter(plan, recipe, bounds, centre):
     wide = next(v for v in recipe["cameras"] if v["id"] == "wide_establishing")
     masks["wide"] = [_forward_box(wide, start, start + 500, width)
                      for start, width in ((300, 250), (800, 375), (1300, 500))]
-    _load_sibling("ue5_pcg_scatter").tune_reference_groundcover(plan["branches"])
+    _load_sibling("ue5_pcg_scatter").tune_reference_groundcover(
+        plan["branches"], rich=recipe.get("ground_detail") == "rich")
     for slot in ("GrassMeshes", "FernMeshes", "PlantMeshes"):
         branches = [b for b in plan["branches"] if b["slot"] == slot]
         _cover_tiers(branches, bounds, limit)
@@ -390,7 +394,9 @@ def _configure_ecology(plan, recipe, bounds, centre, half, heights):
 
 
 def _reference_recipe(spec, request, *, water=None):
-    recipe = {"spec": spec, "resolution": request["resolution"], "tier": request["tier"],
+    recipe = {"environment_mode": env.environment_mode(request.get("pack_options", {})),
+              "ground_detail": request.get("state", {}).get("ground_detail", "reference"),
+              "spec": spec, "resolution": request["resolution"], "tier": request["tier"],
               "world_size": request["world_size"], "history": [], "preset": PRESET,
               "seed": REFERENCE_SEED, "lighting_preset": LIGHTING,
               "surface_ecology": dict(REFERENCE_SURFACE), "validation_profile": "walkable_cinematic",
@@ -399,7 +405,11 @@ def _reference_recipe(spec, request, *, water=None):
     if water:
         # World Z is pack metres x 100. These are the heights the channel was carved for.
         samples = [round(z * 100.0, 2) for z in water.get("water_z_samples_m") or ()]
-        recipe["water"] = dict(water, water_z_samples_cm=samples) if samples else water
+        wdict = dict(water, water_z_samples_cm=samples) if samples else dict(water)
+        ext_samples = [round(z * 100.0, 2) for z in water.get("extended_water_z_samples_m") or ()]
+        if ext_samples:
+            wdict["extended_water_z_samples_cm"] = ext_samples
+        recipe["water"] = wdict
     return recipe
 
 
@@ -453,10 +463,15 @@ def _import_tile(ctx):
     spec = layout["biome_spec"]
     if spec["terrain"]["size"] != 250 or spec["terrain"]["seed"] != REFERENCE_SEED:
         raise ValueError("Unexpected reference terrain size or seed.")
-    # Only the freshly generated reference pack is used. Avoid importing distant hills.
-    if layout.get("surroundings"):
-        layout["surroundings"] = None
-        (pack / "layout.json").write_text(json.dumps(layout, indent=2), encoding="utf-8")
+    mode = env.environment_mode(ctx.get("request", {}).get("pack_options", {}))
+    if env.environment_mode(layout) != mode:
+        raise ValueError(f"Reference pack environment does not match requested {mode}")
+    if mode == env.FULL:
+        if ((layout.get("surroundings") or {}).get("file") != "surroundings.bin"
+                or not (pack / "surroundings.bin").is_file()):
+            raise ValueError("full_environment requires surroundings.bin and its layout metadata")
+    elif layout.get("surroundings"):
+        raise ValueError("isolated_reference pack contains unexpected surroundings")
     water_spec = ctx.get("water_spec")
     wanted = water_spec is not None and WaterSpec.from_dict(water_spec).is_active
     if wanted and not layout.get("stream"):
@@ -472,6 +487,12 @@ def _import_tile(ctx):
     report = importer.run(pack, slug=slug, water=False, markers=False, camera=False,
                           pilot=False, lighting=False, surface_ecology=REFERENCE_SURFACE,
                           stream_materials=bool(stream_meta))
+    if mode == env.FULL:
+        if report.get("surroundings") != f"AI_Biome_{slug}_Surroundings":
+            raise RuntimeError("full_environment surroundings failed to import")
+        if not report.get("landscape", {}).get("location_ok"):
+            raise RuntimeError("Landscape origin does not match the surroundings")
+        session._keep_hills(str(pack), slug)
     session.slug = ctx["slug"] = slug
     ctx["recipe"] = _reference_recipe(spec, ctx["request"], water=stream_meta)
     ctx["recipe"]["water_requested"] = wanted
@@ -500,16 +521,38 @@ def _materials(ctx):
     # Keep both leaf samples close to physical scale (60 and 75 cm).
     secondary = palette["ground_secondary"].get("base_color", "")
     tiling, macro = (1 / 60, 0.8) if "rmqljcp0" in secondary.lower() else (0.005, 0.23)
-    for name, value in {**SOIL_TONE, "GroundB_Tiling": tiling, "GroundB_MacroScale": macro}.items():
+    soil = {**SOIL_TONE, "GroundB_Tiling": tiling, "GroundB_MacroScale": macro}
+    cover_color = (0.036, 0.061, 0.032)
+    if ctx["recipe"].get("ground_detail") == "rich":
+        # Keep scanned soil/leaf micro-contrast intact (0.60 washed it out before the
+        # ecology luminance recolour) while deepening the meadow-base cover tint.
+        scatter = _load_sibling("ue5_pcg_scatter")
+        soil["CoverAmount"] = 0.42
+        cover_color = (0.032, 0.058, 0.022)
+        ctx["recipe"]["cover_visibility"] = {
+            "lod_scales": dict(scatter.RICH_COVER_LODS),
+            "wpo_disable_cm": dict(scatter.RICH_COVER_WPO_DISABLE_CM),
+            "opacity_mask_clip": dict(scatter.RICH_COVER_CLIP_VALUES),
+            "cover_amount": soil["CoverAmount"],
+            "cover_color": list(cover_color),
+        }
+    for name, value in soil.items():
         mel.set_material_instance_scalar_parameter_value(mi, name, value)
     water = ctx["recipe"].get("water")
     if water and water.get("spec"):
         wparams = _load_sibling("ue5_water").water_material_params(water["spec"], water.get("creek_path"))
         for name, value in wparams["ground_scalars"].items():
             mel.set_material_instance_scalar_parameter_value(mi, name, value)
-    mel.set_material_instance_vector_parameter_value(mi, "CoverColor", unreal.LinearColor(0.036, 0.061, 0.032, 1.0))
+    mel.set_material_instance_vector_parameter_value(mi, "CoverColor", unreal.LinearColor(*cover_color, 1.0))
     mel.set_material_instance_static_switch_parameter_value(mi, mat.USE_TEXTURES_PARAM, bool(palette["ground"]))
     mel.update_material_instance(mi)
+    if env.environment_mode(ctx["recipe"]) == env.FULL:
+        hills = _load_sibling("ue5_surroundings")
+        slug = ctx["slug"]
+        backdrop = unreal.EditorAssetLibrary.load_asset(f"{hills.CONTENT_ROOT}/{slug}/MI_{slug}_Surroundings")
+        if not backdrop:
+            raise RuntimeError("Missing full_environment surroundings material")
+        hills.match_ground(unreal, mat, backdrop, mi)
     return palette
 
 
@@ -578,9 +621,11 @@ def _scatter_scene(ctx):
         _check_terrain(wmod, recipe, heights, (cx, cy))
         samples = water["water_z_samples_cm"]
         water["mean_water_z_cm"] = round(sum(samples) / len(samples), 2)
+        spawn_path = water.get("extended_creek_path") or water["creek_path"]
+        spawn_samples = water.get("extended_water_z_samples_cm") or samples
         water["spawn"] = wmod.spawn_stream(
             unreal, Path(__file__).resolve().parent, slug, WaterSpec.from_dict(water["spec"]),
-            water["creek_path"], samples, centre_cm=(cx, cy))
+            spawn_path, spawn_samples, centre_cm=(cx, cy))
         if water.get("cut_exceeded"):
             unreal.log_warning(f"[AI Biome] Stream excavation reaches {water['max_cut_m']} m, over the spec limit.")
     if not slots:
@@ -630,19 +675,80 @@ def _scatter_scene(ctx):
                               exclusions=camera_exclusions(recipe["cameras"]), configure_tile=configure_tile)
 
 
-def _apply_cover_lods(unreal, slug, slots):
-    """UE 5.9 copies descriptor LOD scale only to HISM. Also handle plain PCG ISMs."""
+def _cover_components(unreal, slug, slots):
+    """Only instances on this reference PCG volume, never distant trees or other tiles."""
     scatter = _load_sibling("ue5_pcg_scatter")
-    scales = {path.split(".")[0]: scale for key, scale in scatter.REFERENCE_LOD_SCALES.items()
+    lookup = {path.split(".")[0]: key for key in scatter.REFERENCE_LOD_SCALES
               for path in slots.get(key, ())}
     for volume in scatter.find_tagged(unreal, f"AIBiome:{slug}", unreal.PCGVolume):
         if volume.get_actor_label() != scatter.volume_label(slug):
             continue
         for component in volume.get_components_by_class(unreal.InstancedStaticMeshComponent):
             mesh = component.get_editor_property("static_mesh")
-            scale = scales.get(mesh.get_path_name().split(".")[0]) if mesh else None
-            if scale and not math.isclose(component.get_lod_distance_scale(), scale, abs_tol=1e-5):
-                component.set_lod_distance_scale(scale)
+            slot = lookup.get(mesh.get_path_name().split(".")[0]) if mesh else None
+            if slot:
+                yield slot, mesh, component
+
+
+def _ensure_cover_material_override(unreal, slug, parent_mi, clip_value, cache):
+    """Create or reuse a per-level child MI with a lower OpacityMaskClipValue, leaving /Game/Fab untouched."""
+    parent_path = parent_mi.get_path_name()
+    key = (parent_path, round(float(clip_value), 4))
+    if key in cache:
+        return cache[key]
+    folder = f"/Game/AIBiome/{slug}/Materials"
+    safe_name = re.sub(r"[^A-Za-z0-9_]", "_", parent_mi.get_name())
+    asset_name = f"MI_{slug}_{safe_name}_Cover"
+    asset_path = f"{folder}/{asset_name}"
+    eal = unreal.EditorAssetLibrary
+    if eal.does_asset_exist(asset_path):
+        mi = eal.load_asset(asset_path)
+    else:
+        if not eal.does_directory_exist(folder):
+            eal.make_directory(folder)
+        mi = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+            asset_name, folder, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew()
+        )
+    if mi is None:
+        return None
+    mi.set_editor_property("parent", parent_mi)
+    bpo = mi.get_editor_property("base_property_overrides")
+    bpo.set_editor_property("override_opacity_mask_clip_value", True)
+    bpo.set_editor_property("opacity_mask_clip_value", float(clip_value))
+    mi.set_editor_property("base_property_overrides", bpo)
+    unreal.MaterialEditingLibrary.update_material_instance(mi)
+    if hasattr(eal, "save_loaded_asset"):
+        eal.save_loaded_asset(mi, only_if_is_dirty=False)
+    cache[key] = mi
+    return mi
+
+
+def _apply_cover_lods(unreal, slug, slots, visibility=None):
+    """UE 5.9 copies descriptor LOD scale only to HISM. Also handle plain PCG ISMs and cover clip overrides."""
+    scales = _load_sibling("ue5_pcg_scatter").REFERENCE_LOD_SCALES
+    overrides = (visibility or {}).get("lod_scales", {})
+    wpo_cfg = (visibility or {}).get("wpo_disable_cm")
+    clip_cfg = (visibility or {}).get("opacity_mask_clip", {})
+    mi_cache = {}
+    for slot, _, component in _cover_components(unreal, slug, slots):
+        scale = overrides.get(slot, scales[slot])
+        if not math.isclose(component.get_lod_distance_scale(), scale, abs_tol=1e-5):
+            component.set_lod_distance_scale(scale)
+        if slot in overrides:
+            if not component.get_editor_property("evaluate_world_position_offset"):
+                component.set_evaluate_world_position_offset(True)
+            distance = wpo_cfg.get(slot, 0) if isinstance(wpo_cfg, dict) else (0 if wpo_cfg is None else int(wpo_cfg))
+            if component.get_editor_property("world_position_offset_disable_distance") != distance:
+                component.set_world_position_offset_disable_distance(distance)
+        if slot in clip_cfg:
+            clip_value = float(clip_cfg[slot])
+            for idx in range(int(component.get_num_materials())):
+                parent_mi = component.get_material(idx)
+                if parent_mi is None:
+                    continue
+                child_mi = _ensure_cover_material_override(unreal, slug, parent_mi, clip_value, mi_cache)
+                if child_mi is not None:
+                    component.set_material(idx, child_mi)
 
 
 def _scatter(ctx, done, fail):
@@ -659,9 +765,23 @@ def _scatter(ctx, done, fail):
         else:
             if count:
                 try:
-                    _apply_cover_lods(unreal, ctx["slug"], ctx["recipe"]["assets"]["slots"])
+                    _apply_cover_lods(unreal, ctx["slug"], ctx["recipe"]["assets"]["slots"],
+                                      ctx["recipe"].get("cover_visibility"))
                 except Exception as exc:
                     fail(f"Reference groundcover LOD setup failed: {exc}")
+                    return
+            if env.environment_mode(ctx["recipe"]) == env.FULL:
+                # Only distant trees. Studio's near scatter would add independent rocks and plants.
+                try:
+                    hills = _load_sibling("ue5_surroundings")
+                    spots = hills.read_pack(ctx["session"]._hills_file(ctx["slug"]))["trees"]
+                    paths = ctx["recipe"]["assets"]["slots"].get("TreeMeshes", [])
+                    planted = hills.plant_trees(unreal, ctx["slug"], spots, paths)
+                    if not planted:
+                        raise RuntimeError("No distant trees planted")
+                    ctx["recipe"]["surroundings"] = {"trees": planted}
+                except Exception as exc:
+                    fail(f"full_environment woodland failed: {exc}")
                     return
             ctx["scatter_count"] = count
             done({"count": count})
@@ -693,8 +813,14 @@ def _lighting(ctx):
     return result
 
 
-def run_reference_biome(session=None, *, on_done=None, on_stage=None, water=True):
-    """Start P1 asynchronously on a fresh level. Retain the runner for supersession guards."""
+def run_reference_biome(session=None, *, on_done=None, on_stage=None, water=True,
+                        environment_mode=env.ISOLATED, ground_detail=None):
+    """Start a fresh level. Use ground_detail="reference" for a full-environment parity control."""
+    mode = env.environment_mode({"environment_mode": environment_mode})
+    if ground_detail is None:
+        ground_detail = "rich" if mode == env.FULL else "reference"
+    if ground_detail not in ("reference", "rich") or (mode == env.ISOLATED and ground_detail != "reference"):
+        raise ValueError("Use ground_detail='reference', or 'rich' with full_environment")
     if session is None:
         session = _load_sibling("ue5_studio_controller").StudioSession()
     runner = getattr(session, "_reference_pipeline", None)
@@ -707,13 +833,14 @@ def run_reference_biome(session=None, *, on_done=None, on_stage=None, water=True
         ctx["water_spec"] = water_spec
         return _import_tile(ctx)
 
-    pack_options = {"surroundings": False}
+    pack_options = {"environment_mode": mode, "surroundings": mode == env.FULL}
     if water_spec is not None and water_spec.is_active:
         pack_options.update(water_spec=water_spec.to_dict(),
                             avoid_points_m=[list(p) for p in reference_avoid_points()])
 
     return runner.run(
-        session, pack_options=pack_options, preset=PRESET, seed=REFERENCE_SEED, resolution=1009, world_size="Single Tile",
+        session, pack_options=pack_options, state={"ground_detail": ground_detail},
+        preset=PRESET, seed=REFERENCE_SEED, resolution=1009, world_size="Single Tile",
         season=get_builtin_preset(PRESET).season, lighting_preset=LIGHTING, new_level=True,
         stage_overrides={"import_landscape": _import_with_water, "materials_and_season": _materials,
                          "pcg_scatter": _scatter, "lighting": _lighting},

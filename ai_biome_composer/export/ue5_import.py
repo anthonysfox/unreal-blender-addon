@@ -164,6 +164,10 @@ def build_import_plan(layout: dict[str, Any], pack_dir: Path, slug: str | None =
     hills = pack_dir / str((layout.get("surroundings") or {}).get("file") or "surroundings.bin")
     if layout.get("surroundings") and hills.is_file():
         plan["surroundings"] = str(hills)
+    if layout.get("environment_mode") == "full_environment":
+        if not plan["surroundings"]:
+            raise PackError("full_environment requires a surroundings pack")
+        plan["require_surroundings"] = True
 
     water = layout.get("water") or {}
     level_cm = water.get("level_z_cm", land.get("water_level_z_cm"))
@@ -508,6 +512,9 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
         hills_mi = hills_mod.ensure_instance(unreal, mat_mod, plan["slug"], instance, plan["biome_spec"], hills)
         hills_mesh = hills_mod.build_mesh(unreal, hills, plan["slug"], hills_mi)
 
+    if plan.get("require_surroundings") and hills_mesh is None:
+        raise PackError("full_environment could not build the surroundings mesh. Check material and surroundings modules.")
+
     with unreal.ScopedEditorTransaction(f"Import AI Biome {plan['biome_name']}"):
         if replace:
             report["removed_previous"] = _remove_previous(unreal, plan["tag"], keep_lights=True)
@@ -549,7 +556,11 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
             report["material"]["shoreline_wetness"] = updates["scalars"]["ShorelineWetness"]
 
         if hills_mesh is not None:
-            report["surroundings"] = hills_mod.spawn(unreal, hills_mesh, plan).get_actor_label()
+            actor = hills_mod.spawn(unreal, hills_mesh, plan)
+            if plan.get("require_surroundings") and (
+                    not actor or actor.static_mesh_component.get_editor_property("static_mesh") != hills_mesh):
+                raise PackError("full_environment surroundings mesh was not attached")
+            report["surroundings"] = actor.get_actor_label()
         if water and plan["water"]:
             _spawn_water(unreal, plan, water_material)
             report["water_z_cm"] = round(plan["water"]["location_cm"][2], 2)

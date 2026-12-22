@@ -193,6 +193,139 @@ def generate_creek_path(
     }
 
 
+def extend_creek_path(
+    creek_path: dict[str, Any],
+    spec: WaterSpec | dict[str, Any],
+    water_z_samples_m: Sequence[float],
+    height_fn: Any,
+    *,
+    upstream_m: float = 220.0,
+    downstream_m: float = 280.0,
+    step_m: float = 5.0,
+) -> dict[str, Any]:
+    """Extend a downstream-ordered inner creek path smoothly into the surrounding terrain.
+
+    Preserves every inner point, width, shoulder, and water height verbatim. Exterior
+    extensions are C1-continuous at both ends and maintain a never-rising downstream water line.
+    """
+    ws = WaterSpec.from_dict(spec) if not isinstance(spec, WaterSpec) else spec
+    in_pts = [(float(p[0]), float(p[1])) for p in creek_path["points_m"]]
+    in_tans = [(float(t[0]), float(t[1])) for t in creek_path["tangents"]]
+    in_hws = [float(v) for v in creek_path["half_widths_m"]]
+    in_sh = [float(v) for v in (creek_path.get("shoulders_m") or [ws.bank_shoulder_m] * len(in_pts))]
+    in_wz = [float(z) for z in water_z_samples_m]
+    if len(in_pts) < 2 or len(in_wz) != len(in_pts):
+        raise ValueError("extend_creek_path requires matching inner creek points and water heights.")
+
+    def _march(origin: tuple[float, float], direction: tuple[float, float],
+               reach_m: float, phase: float) -> list[tuple[float, float]]:
+        dx, dy = direction
+        mag = max(1e-9, math.hypot(dx, dy))
+        tx, ty = dx / mag, dy / mag
+        nx, ny = -ty, tx
+        steps = max(1, int(round(reach_m / max(1.0, step_m))))
+        pts: list[tuple[float, float]] = []
+        for k in range(1, steps + 1):
+            s = reach_m * (k / steps)
+            ramp = _smoothstep(0.0, 75.0, s)
+            lat = ramp * (14.0 * math.sin(s / 55.0 + phase) + 8.0 * math.sin(s / 115.0 + phase * 1.7))
+            pts.append((round(origin[0] + tx * s + nx * lat, 4),
+                        round(origin[1] + ty * s + ny * lat, 4)))
+        return pts
+
+    # Upstream marches backward from index 0, then reverses so the combined path stays downstream-ordered.
+    up_raw = _march(in_pts[0], (-in_tans[0][0], -in_tans[0][1]), upstream_m, ws.seed * 0.13 + 0.7)
+    dn_raw = _march(in_pts[-1], in_tans[-1], downstream_m, ws.seed * 0.19 + 2.1)
+
+    def _bank_lowest(p: tuple[float, float], prev: tuple[float, float], hw: float) -> float:
+        dx, dy = p[0] - prev[0], p[1] - prev[1]
+        mag = max(1e-9, math.hypot(dx, dy))
+        nx, ny = -dy / mag, dx / mag
+        reach = hw + ws.bank_shoulder_m
+        return min(
+            float(height_fn(p[0], p[1])),
+            float(height_fn(p[0] + nx * reach, p[1] + ny * reach)),
+            float(height_fn(p[0] - nx * reach, p[1] - ny * reach)),
+        )
+
+    up_wz_rev: list[float] = []
+    prev_z = in_wz[0]
+    prev_p = in_pts[0]
+    for p in up_raw:
+        ds = math.hypot(p[0] - prev_p[0], p[1] - prev_p[1])
+        lowest_z = _bank_lowest(p, prev_p, in_hws[0])
+        target = lowest_z - ws.water_surface_offset_m
+        # Going upstream, water height stays >= prev_z with a gentle grade cap.
+        z = max(prev_z + 0.003 * ds, min(prev_z + 0.022 * ds, target))
+        up_wz_rev.append(round(z, 4))
+        prev_z, prev_p = z, p
+
+    dn_wz: list[float] = []
+    prev_z = in_wz[-1]
+    prev_p = in_pts[-1]
+    for p in dn_raw:
+        ds = math.hypot(p[0] - prev_p[0], p[1] - prev_p[1])
+        lowest_z = _bank_lowest(p, prev_p, in_hws[-1])
+        target = lowest_z - ws.water_surface_offset_m
+        # Going downstream, water height never rises above prev_z.
+        z = min(prev_z - 0.003 * ds, max(prev_z - 0.025 * ds, target))
+        dn_wz.append(round(z, 4))
+        prev_z, prev_p = z, p
+
+    up_pts = up_raw[::-1]
+    up_wz = up_wz_rev[::-1]
+    all_pts = up_pts + [(round(p[0], 4), round(p[1], 4)) for p in in_pts] + dn_raw
+    all_wz = up_wz + [round(z, 4) for z in in_wz] + dn_wz
+
+    up_hws = [in_hws[0]] * len(up_pts)
+    dn_hws = [in_hws[-1]] * len(dn_raw)
+    all_hws = up_hws + in_hws + dn_hws
+
+    up_sh = [round(min(14.0, max(ws.bank_shoulder_m, (float(height_fn(p[0], p[1])) - z) / ws.bank_slope)), 4)
+             for p, z in zip(up_pts, up_wz)]
+    dn_sh = [round(min(14.0, max(ws.bank_shoulder_m, (float(height_fn(p[0], p[1])) - z) / ws.bank_slope)), 4)
+             for p, z in zip(dn_raw, dn_wz)]
+    all_sh = up_sh + [round(v, 4) for v in in_sh] + dn_sh
+
+    n = len(all_pts)
+    tangents: list[tuple[float, float]] = []
+    normals: list[tuple[float, float]] = []
+    arc_lengths: list[float] = [0.0]
+    for i in range(n):
+        if i > 0:
+            arc_lengths.append(round(arc_lengths[-1] + math.hypot(
+                all_pts[i][0] - all_pts[i - 1][0], all_pts[i][1] - all_pts[i - 1][1]), 4))
+        p0 = all_pts[max(0, i - 1)]
+        p1 = all_pts[min(n - 1, i + 1)]
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        mag = max(1e-9, math.hypot(dx, dy))
+        tx, ty = dx / mag, dy / mag
+        tangents.append((round(tx, 5), round(ty, 5)))
+        normals.append((round(-ty, 5), round(tx, 5)))
+
+    extended_path = {
+        "active": True,
+        "extended": True,
+        "kind": ws.kind,
+        "points_m": all_pts,
+        "tangents": tangents,
+        "normals": normals,
+        "half_widths_m": all_hws,
+        "shoulders_m": all_sh,
+        "arc_lengths_m": arc_lengths,
+        "tile_half_m": None,
+        "upstream_count": len(up_pts),
+        "downstream_count": len(dn_raw),
+        "spec": ws.to_dict(),
+    }
+    return {
+        "creek_path": extended_path,
+        "water_z_samples_m": all_wz,
+        "upstream_count": len(up_pts),
+        "downstream_count": len(dn_raw),
+    }
+
+
 def point_to_creek_distance(
     x_m: float,
     y_m: float,
@@ -814,18 +947,21 @@ def terrain_error_cm(samples_m: Sequence[Sequence[float]], height_fn: Any,
 
 def evaluate_stream_geometry(creek_path: dict[str, Any], spec: Any, water_z_cm: Sequence[float], height_fn: Any, *,
                              centre_cm: tuple[float, float] = (0.0, 0.0), half_tile_m: float = 124.0,
+                             min_abs_m: float = 0.0, clamp_to_tile: bool = True,
                              tolerance_cm: float = 5.0) -> dict[str, int]:
     """Check the built terrain holds the water: bed below it, mesh edges buried, never flowing uphill."""
     ws = WaterSpec.from_dict(spec) if not isinstance(spec, WaterSpec) else spec
     checked = dry = floating = 0
     for (px, py), (nx, ny), half, z in zip(creek_path["points_m"], creek_path["normals"],
                                            _ribbon_half_widths(creek_path, ws), water_z_cm):
-        if max(abs(px), abs(py)) > half_tile_m:
+        edge_dist = max(abs(px), abs(py))
+        if edge_dist > half_tile_m or edge_dist < min_abs_m:
             continue
 
         def ground(lat: float) -> float:
             x, y = px + nx * lat, py + ny * lat
-            x, y = (max(-half_tile_m, min(half_tile_m, v)) for v in (x, y))
+            if clamp_to_tile:
+                x, y = (max(-half_tile_m, min(half_tile_m, v)) for v in (x, y))
             return float(height_fn(centre_cm[0] + 100.0 * x, centre_cm[1] + 100.0 * y))
 
         checked += 1

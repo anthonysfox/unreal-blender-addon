@@ -2,6 +2,8 @@
 
 import importlib
 import json
+import tempfile
+from copy import deepcopy
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -279,6 +281,52 @@ class ReferenceBiomeTests(unittest.TestCase):
         tree.set_lod_distance_scale.assert_not_called()
         other.get_components_by_class.assert_not_called()
 
+    def test_rich_visibility_targets_only_cover_and_keeps_planting(self):
+        slots = {key: {"entries": [(key, 60)]} for key in
+                 ("GrassMeshes", "FernMeshes", "LeafMeshes", "LitterMeshes", "TreeMeshes")}
+        plan = scatter.scatter_plan("tile", slots, water_z_cm=None, path_mask=None, projection=None,
+                                    z_range_cm=(0, 500), biome_id="temperate_deciduous_forest")
+        before = deepcopy(plan["branches"])
+        scatter.tune_reference_groundcover(plan["branches"], rich=True)
+        for old, b in zip(before, plan["branches"], strict=True):
+            slot = b["slot"]
+            self.assertEqual(b["seed"], old["seed"])
+            if slot in ("GrassMeshes", "FernMeshes"):
+                self.assertEqual(b["instance_lod_distance_scale"], scatter.RICH_COVER_LODS[slot])
+                self.assertEqual(b["wpo_disable_distance"], scatter.RICH_COVER_WPO_DISABLE_CM[slot])
+                self.assertGreaterEqual(b["cull_distance"][1], 20000)
+            else:
+                self.assertEqual(b["wpo_disable_distance"], old["wpo_disable_distance"])
+        ue, grass, leaf, parent_mi, child_mi, bpo = Mock(), Mock(), Mock(), Mock(), Mock(), Mock()
+        ue.EditorAssetLibrary.does_asset_exist.return_value = False
+        ue.EditorAssetLibrary.does_directory_exist.return_value = True
+        ue.AssetToolsHelpers.get_asset_tools.return_value.create_asset.return_value = child_mi
+        parent_mi.get_path_name.return_value = "/Game/Fab/MI_Grass.MI_Grass"
+        parent_mi.get_name.return_value = "MI_Grass"
+        child_mi.get_editor_property.return_value = bpo
+        grass.get_editor_property.side_effect = {"world_position_offset_disable_distance": 0,
+                                                "evaluate_world_position_offset": False}.get
+        grass.get_lod_distance_scale.return_value = 2.8
+        grass.get_num_materials.return_value = 1
+        grass.get_material.return_value = parent_mi
+        leaf.get_lod_distance_scale.return_value = 1.4
+        with patch.object(reference, "_cover_components", return_value=[
+                ("GrassMeshes", None, grass), ("LeafMeshes", None, leaf)]):
+            reference._apply_cover_lods(ue, "tile", {}, {
+                "lod_scales": scatter.RICH_COVER_LODS,
+                "wpo_disable_cm": scatter.RICH_COVER_WPO_DISABLE_CM,
+                "opacity_mask_clip": scatter.RICH_COVER_CLIP_VALUES,
+            })
+        grass.set_lod_distance_scale.assert_called_once_with(1.65)
+        grass.set_evaluate_world_position_offset.assert_called_once_with(True)
+        grass.set_world_position_offset_disable_distance.assert_called_once_with(3000)
+        bpo.set_editor_property.assert_any_call("override_opacity_mask_clip_value", True)
+        bpo.set_editor_property.assert_any_call("opacity_mask_clip_value", 0.14)
+        grass.set_material.assert_called_once_with(0, child_mi)
+        leaf.set_world_position_offset_disable_distance.assert_not_called()
+        leaf.set_lod_distance_scale.assert_not_called()
+        leaf.set_material.assert_not_called()
+
     def test_registry_missing_and_unloadable_assets(self):
         ue = Mock()
         ue.StaticMesh = type("StaticMesh", (), {})
@@ -317,7 +365,42 @@ class ReferenceBiomeTests(unittest.TestCase):
                 with self.subTest(available=available, water=water):
                     self._run_mock_build(available, water)
 
-    def _run_mock_build(self, available, water):
+    def test_required_environment_import(self):
+        importer = reference._load_sibling("ue5_import")
+        spec = reference.get_builtin_preset(reference.PRESET).to_dict()
+        layout = dict(biome_name=spec["biome_name"], biome_spec=spec, environment_mode="full_environment")
+        ctx = dict(request={"pack_options": {"environment_mode": "full_environment"}}, session=Mock())
+        ctx["session"].has_unsaved_level.return_value = False
+        ue = Mock()
+        ue.EditorAssetLibrary.does_directory_exist.return_value = False
+        ue.EditorAssetLibrary.does_asset_exist.return_value = False
+        with (tempfile.TemporaryDirectory() as root, patch.dict(sys.modules, unreal=ue),
+              patch.object(importer, "load_layout", return_value=layout),
+              patch.object(importer, "run", return_value={}) as run):
+            ctx["pack_dir"] = root
+            with self.assertRaisesRegex(ValueError, "surroundings.bin"):
+                reference._import_tile(ctx)
+            layout["surroundings"] = {"file": "surroundings.bin"}
+            with self.assertRaisesRegex(ValueError, "surroundings.bin"):
+                reference._import_tile(ctx)
+            run.assert_not_called()
+            (Path(root) / "surroundings.bin").touch()
+            with self.assertRaisesRegex(RuntimeError, "failed to import"):
+                reference._import_tile(ctx)
+        with self.assertRaises(ValueError):
+            reference.run_reference_biome(environment_mode="typo")
+
+    def test_full_reference_control(self):
+        session = SimpleNamespace(_reference_pipeline=Mock())
+        reference.run_reference_biome(session, environment_mode="full_environment", ground_detail="reference")
+        self.assertEqual(session._reference_pipeline.run.call_args.kwargs["state"]["ground_detail"], "reference")
+        with self.assertRaises(ValueError):
+            reference.run_reference_biome(session, ground_detail="rich")
+
+    def test_full_environment_build(self):
+        self._run_mock_build(True, True, full=True)
+
+    def _run_mock_build(self, available, water, full=False):
         ue = Mock()
         ue.EditorAssetLibrary.does_directory_exist.return_value = False
         ue.EditorAssetLibrary.does_asset_exist.return_value = False
@@ -327,6 +410,15 @@ class ReferenceBiomeTests(unittest.TestCase):
                                   generate_pack_async=Mock(side_effect=lambda **kw: kw["on_done"]("pack", "")))
         spec = reference.get_builtin_preset(reference.PRESET).to_dict()
         layout = {"biome_name": spec["biome_name"], "biome_spec": spec, "surroundings": None}
+        mode = "full_environment" if full else "isolated_reference"
+        hills = reference._load_sibling("ue5_surroundings")
+        imported_scene = {}
+        if full:
+            session._keep_hills = Mock()
+            session._hills_file = Mock()
+            layout.update(environment_mode=mode, surroundings={"file": "surroundings.bin"})
+            imported_scene.update(surroundings="AI_Biome_reference_clearing_Surroundings",
+                                  landscape={"location_ok": True})
         palette = reference.select_assets(["/Game/Fern"] if available else [], [], lambda *_: True)
         importer = reference._load_sibling("ue5_import")
         wirer = reference._load_sibling("ue5_fab_wirer")
@@ -343,7 +435,11 @@ class ReferenceBiomeTests(unittest.TestCase):
         results, stages = [], []
         with (patch.dict(sys.modules, unreal=ue),
               patch.object(importer, "load_layout", return_value=layout),
-              patch.object(importer, "run", return_value={}) as imported,
+              patch.object(importer, "run", return_value=imported_scene) as imported,
+              patch.object(Path, "is_file", return_value=True),
+              patch.object(hills, "match_ground"),
+              patch.object(hills, "read_pack", return_value={"trees": [(14000, 0, 0, 0, 1, 0)]}),
+              patch.object(hills, "plant_trees", return_value=1) as plant,
               patch.object(water_mod, "spawn_stream", return_value={"spawned": True}) as spawn,
               patch.object(reference, "_project_palette", return_value=palette),
               patch.object(wirer, "find_landscape", return_value=(Mock(), "reference_clearing")),
@@ -352,7 +448,8 @@ class ReferenceBiomeTests(unittest.TestCase):
               patch.object(reference, "_lighting", lambda ctx: {}),
               patch.object(pipe_mod, "watch_scatter_async") as watch):
             job = reference.run_reference_biome(session, water=water, on_done=results.append,
-                                                on_stage=lambda stage, ctx: stages.append(stage))
+                                                on_stage=lambda stage, ctx: stages.append(stage),
+                                                **({"environment_mode": mode} if full else {}))
             if available:
                 self.assertFalse(results)
                 self.assertFalse(wire.call_args.kwargs["tree_proxy"])
@@ -366,7 +463,17 @@ class ReferenceBiomeTests(unittest.TestCase):
         self.assertEqual(result["job_id"], job)
         self.assertEqual(stages, list(pipeline.PIPELINE_STAGES))
         options = session.generate_pack_async.call_args.kwargs["pack_options"]
-        self.assertEqual((options["surroundings"], "water_spec" in options), (False, water))
+        self.assertEqual((options["surroundings"], "water_spec" in options), (full, water))
+        self.assertEqual(options["environment_mode"], mode)
+        self.assertEqual(result["recipe"]["environment_mode"], mode)
+        self.assertEqual(result["recipe"]["ground_detail"], "rich" if full else "reference")
+        self.assertEqual(plant.call_count, int(full))
+        self.assertEqual("cover_visibility" in result["recipe"], full)
+        if full:
+            self.assertEqual(result["recipe"]["cover_visibility"]["lod_scales"], scatter.RICH_COVER_LODS)
+            self.assertEqual(result["recipe"]["cover_visibility"]["wpo_disable_cm"], scatter.RICH_COVER_WPO_DISABLE_CM)
+            self.assertEqual(result["recipe"]["cover_visibility"]["opacity_mask_clip"], scatter.RICH_COVER_CLIP_VALUES)
+            self.assertEqual(result["recipe"]["cover_visibility"]["cover_amount"], 0.42)
         self.assertEqual(imported.call_args.kwargs["stream_materials"], water)
         self.assertEqual(spawn.call_count, int(water))
         if water:
@@ -383,3 +490,86 @@ class ReferenceBiomeTests(unittest.TestCase):
         json.dumps(recipe)
         session._write_recipe.assert_called_once_with(session.slug, recipe)
         session.save_level.assert_called_once()
+
+
+class ReferencePackTests(unittest.TestCase):
+    def test_carved_grid_and_surroundings_round_trip(self):
+        import numpy as np
+
+        native = importlib.import_module(package.__name__ + ".export.ue5_native_pack")
+        core = importlib.import_module(package.__name__ + ".core.surroundings")
+        reader = reference._load_sibling("ue5_surroundings")
+        importer = reference._load_sibling("ue5_import")
+        spec = native.get_builtin_preset(reference.PRESET)
+        field = native.generate_biome_heightfield(spec, performance_tier="BALANCED")
+        # Exercise the real carve, resampling, mesh join and serialization. Skip regional erosion.
+        flat = np.zeros((33, 33))
+        region = (flat, flat, flat + 1, flat + 1)
+        with (tempfile.TemporaryDirectory() as root,
+              patch.object(native, "generate_biome_heightfield", side_effect=lambda spec, **k: deepcopy(field)),
+              patch.object(core, "_regional", return_value=region),
+              patch.object(core, "NEAR_GRID", 33),
+              patch.object(native, "build_surroundings", wraps=core.build_surroundings) as build):
+            def export(mode):
+                folder = Path(root) / mode
+                native.export_native_ue5_pack(spec, folder, resolution=1009, environment_mode=mode,
+                                            water_spec=reference.REFERENCE_WOODLAND_STREAM.to_dict(),
+                                            avoid_points_m=reference.reference_avoid_points())
+                return folder, importer.load_layout(folder)
+
+            first, isolated = export("isolated_reference")
+            build.assert_not_called()
+            self.assertIsNone(isolated["surroundings"])
+            second, full = export("full_environment")
+            build.assert_called_once()
+            grid = build.call_args.args[1]
+            self.assertEqual(grid.shape, (1009, 1009))
+            self.assertEqual(full["environment_mode"], "full_environment")
+            for key in ("landscape", "stream", "height_samples", "masks"):
+                self.assertEqual(isolated[key], full[key])
+            self.assertEqual(full["stream"]["max_cut_m"], 3.0818)
+            for png in first.glob("*.png"):
+                self.assertEqual(png.read_bytes(), (second / png.name).read_bytes(), png.name)
+            plan = importer.build_import_plan(full, second)
+            self.assertEqual(list(plan["landscape"]["location_cm"][:2]), [0, 0])
+            self.assertAlmostEqual(plan["landscape"]["scale_cm"][0], 25000 / 1008)
+            data = reader.read_pack(plan["surroundings"])
+            self.assertTrue(data["trees"])
+            self.assertTrue(all(max(abs(x), abs(y)) >= 13500 for x, y, *_ in data["trees"]))
+            pos = np.asarray(data["positions"]).reshape(data["rings"], -1, 3) / 100
+            edge = core._perimeter(125)
+            np.testing.assert_allclose(pos[1, :, :2], edge * [1, -1], atol=1e-5)
+            expected = core._sample(grid, 125, edge)
+            np.testing.assert_allclose(pos[1, :, 2], expected - 0.04, atol=1e-5)
+            inner = pos[0, :, :2] * [1, -1]
+            np.testing.assert_allclose(pos[0, :, 2], core._sample(grid, 125, inner) - 0.8, atol=2e-5)
+            # Ordinary native callers retain the default optional hills path, even on unsupported landforms.
+            build.side_effect = lambda *args: None
+            ordinary = native.get_builtin_preset(next(k for k in native.BUILTIN_PRESETS if k != reference.PRESET))
+            with self.assertRaisesRegex(ValueError, "requires surrounding terrain"):
+                native.export_native_ue5_pack(spec, root, resolution=505, environment_mode="full_environment")
+            native.export_native_ue5_pack(ordinary, root, resolution=505)
+            self.assertIs(build.call_args.args[0], ordinary)
+            self.assertNotIn("environment_mode", importer.load_layout(Path(root)))
+
+    def test_broad_slope_and_seed(self):
+        import numpy as np
+
+        core = importlib.import_module(package.__name__ + ".core.surroundings")
+        spec = reference.get_builtin_preset(reference.PRESET)
+        x, y = core._grid(125, 101)
+        plane = 4 + 0.06 * x - 0.03 * y
+        flat = np.zeros((33, 33))
+        with (patch.object(core, "_regional", return_value=(flat, flat, flat + 1, flat + 1)),
+              patch.object(core, "_tile_bumps", return_value=0),
+              patch.object(core, "NEAR_GRID", 33)):
+            a = core.build_surroundings(spec, plane, None)
+            b = core.build_surroundings(spec, plane, None)
+        np.testing.assert_array_equal(a["positions"], b["positions"])
+        np.testing.assert_array_equal(core.tree_spots(spec, a, None), core.tree_spots(spec, b, None))
+        # Use production perimeter resolution. Coarsening it changes the spectral slope filter.
+        edge, outer = a["positions"][1:3]
+        delta = outer[:, :2] - edge[:, :2]
+        # Remove the 4 cm tuck. The low-pass bend carries broad slopes, smoothing corners.
+        error = (outer[:, 2] - edge[:, 2] - 0.04 - delta @ [0.06, -0.03]) / np.linalg.norm(delta, axis=1)
+        self.assertLess(np.sqrt(np.mean(error ** 2)), 0.02)  # <2 cm/m RMS on this 6.7% grade

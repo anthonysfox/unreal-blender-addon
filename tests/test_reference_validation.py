@@ -28,6 +28,55 @@ def worst(rows):
 
 
 class Gates(unittest.TestCase):
+    def test_environment_gates_and_baseline_compatibility(self):
+        legacy = report()
+        self.assertEqual(r.env.environment_mode(legacy), "isolated_reference")
+        scene = dict(terrain_error_cm=0, cameras_below_ground=[], surroundings=[])
+        full = dict(legacy, environment_mode="full_environment", slug="level", scene_integrity=scene)
+        self.assertEqual(worst(r.evaluate_gates(full)), "FAIL")
+        scene["surroundings"] = ["AI_Biome_level_Surroundings"]
+        self.assertEqual(worst(r.evaluate_gates(full)), "FAIL")
+        scene.update(surroundings_mesh=True, distant_trees=50)
+        full["spatial"] = {"cover_5m": {"empty_cells": 298}}  # _24 with border thinning
+        self.assertEqual(worst(r.evaluate_gates(full)), "FAIL")
+        full["spatial"]["cover_5m"]["empty_cells"] = 1  # _23
+        self.assertEqual(worst(r.evaluate_gates(full)), "PASS")
+        self.assertEqual(worst(r.evaluate_gates(dict(legacy, scene_integrity=scene))), "FAIL")
+        with self.assertRaisesRegex(ValueError, "ground detail"):
+            r.compare_validation_runs(full, dict(full, ground_detail="rich"))
+        for a, b in ((legacy, full), (full, legacy)):
+            with self.assertRaisesRegex(ValueError, "environment"):
+                r.compare_validation_runs(a, b)
+        with tempfile.TemporaryDirectory() as root:
+            file = Path(root) / "run" / "report.json"
+            file.parent.mkdir()
+            r._write(file, dict(full, status="PASS"))
+            with self.assertRaisesRegex(ValueError, "full_environment"):
+                r.promote_baseline(file, "reference_clearing_22")
+            path = r.promote_baseline(file, "full_environment_test")
+            self.assertEqual(r.read(path)["environment_mode"], "full_environment")
+
+    def test_rich_aerial_budget_and_live_components(self):
+        scales = {"GrassMeshes": 1.65, "FernMeshes": 1.75}
+        wpos = {"GrassMeshes": 3000, "FernMeshes": 3500}
+        clips = {"GrassMeshes": 0.14, "FernMeshes": 0.18}
+        data = dict(report(), profile="walkable_cinematic",
+                    cover_visibility={"lod_scales": scales, "wpo_disable_cm": wpos, "opacity_mask_clip": clips},
+                    cover_components=[dict(slot=k, count=100, evaluate_wpo=True, wpo_disable_cm=wpos[k],
+                                           lod_scale=s, opacity_mask_clip=clips[k])
+                                      for k, s in scales.items()])
+        self.assertEqual(worst(r.evaluate_gates(data)), "FAIL")
+        for name in r.AERIAL_HEIGHTS:
+            data["performance"][name] = dict(ms=1000/45, fps=45)
+        self.assertEqual(worst(r.evaluate_gates(data)), "PASS")
+        for key, value in (("count", 80), ("evaluate_wpo", False), ("wpo_disable_cm", 0),
+                           ("lod_scale", 2.8), ("opacity_mask_clip", 0.3333)):
+            with patch.dict(data["cover_components"][0], {key: value}):
+                self.assertEqual(worst(r.evaluate_gates(data)), "FAIL")
+        for name in data["performance"]:
+            with patch.dict(data["performance"][name], ms=1000/44, fps=44):
+                self.assertEqual(worst(r.evaluate_gates(data)), "FAIL")
+
     def test_integrity(self):
         self.assertEqual(worst(r.evaluate_gates(report())), "PASS")
         for field in ("missing_asset_slots", "megaplant_selected", "megaplant_spawned"):
@@ -137,7 +186,8 @@ class Viewport(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as root, patch.dict(sys.modules, unreal=ue),
               patch.object(v, "_foreground", side_effect=[True, False])):
             ue.Paths.convert_relative_path_to_full.return_value = root
-            v.run_reference_validation(session)
+            results = []
+            v.run_reference_validation(session, on_done=results.append)
             tick = ue.register_slate_post_tick_callback.call_args.args[0]
             tick(.01)
             self.assertAlmostEqual(editor.set_level_viewport_fov.call_args.args[0], 73.739795, places=4)
@@ -147,6 +197,62 @@ class Viewport(unittest.TestCase):
             editor.editor_set_game_view.assert_called_with(False, "view")
             ue.unregister_slate_post_tick_callback.assert_called_once()
             self.assertIsNone(v._active)
+            self.assertEqual(results[0]["environment_mode"], "isolated_reference")
+
+    def test_aerial_camera_offsets_and_probe_restore(self):
+        wide = dict(v.reference.reference_cameras()[0], position_cm=[-6500, -5000, 1500],
+                    look_at_cm=[0, 0, 530])
+        views = v._aerial_views(wide)
+        self.assertEqual(views["aerial_60m"]["position_cm"], [-6500, -5000, 6300])
+        self.assertEqual(views["aerial_120m"]["position_cm"], [-6500, -5000, 12300])
+        self.assertEqual(wide["position_cm"][2], 1500)
+        comp, leaf, child_mi, parent_mi = Mock(), Mock(), Mock(), Mock()
+        comp.get_editor_property.return_value = 0
+        comp.get_lod_distance_scale.return_value = 2.8
+        comp.get_num_materials.return_value = 1
+        comp.get_material.return_value = child_mi
+        child_mi.get_editor_property.return_value = parent_mi
+        with patch.object(v.reference, "_cover_components", return_value=[
+                ("GrassMeshes", None, comp), ("LeafMeshes", None, leaf)]):
+            for key in ("wpo", "lod", "clip"):
+                with self.assertRaises(TimeoutError):
+                    with v._legacy_cover_setting(Mock(), "level", {}, key):
+                        raise TimeoutError()
+        self.assertEqual([c.args[0] for c in comp.set_world_position_offset_disable_distance.call_args_list],
+                         [3000, 0])
+        self.assertEqual([c.args[0] for c in comp.set_lod_distance_scale.call_args_list], [1.65, 2.8])
+        self.assertEqual([c.args for c in comp.set_material.call_args_list], [(0, parent_mi), (0, child_mi)])
+        self.assertFalse(leaf.mock_calls)
+
+    def test_rich_capture_and_probes_before_timing(self):
+        ue, editor, comp, mesh = Mock(), editor_mock(), Mock(), Mock()
+        wide = dict(v.reference.reference_cameras()[0], position_cm=[-6500, -5000, 1500],
+                    look_at_cm=[0, 0, 530])
+        views = {x["id"]: x for x in v.reference.reference_cameras()}
+        views["wide_establishing"] = wide
+        data = dict(slug="tile", cameras=views, aerial_views=v._aerial_views(wide),
+                    performance={}, probe_cover=True, cover_visibility={"lod_scales": {"GrassMeshes": 2.8}})
+        comp.get_lod_distance_scale.return_value = 2.8
+        comp.get_instance_count.return_value = 123
+        comp.get_cull_distances.return_value = (16700, 24200)
+        comp.get_editor_property.side_effect = {"world_position_offset_disable_distance": 0,
+                                              "evaluate_world_position_offset": True}.get
+        mesh.get_name.return_value = "Grass"
+
+        def settle(*args):
+            yield
+            return lambda: True
+
+        with (patch.object(v.reference, "_cover_components", return_value=[("GrassMeshes", mesh, comp)]),
+              patch.object(v, "_settle", settle), patch.object(v, "_inspect", return_value=iter(())),
+              patch.object(v, "_png_ready", return_value=True),
+              patch.object(v.time, "perf_counter", side_effect=range(40))):
+            list(v._passes(ue, editor, "view", Path("run"), {"assets": {"slots": {}}}, data))
+        shots = [Path(c.args[2]).stem for c in ue.AutomationLibrary.take_high_res_screenshot.call_args_list]
+        self.assertEqual(shots, [*views, "aerial_60m", "aerial_120m", "wide_legacy_wpo", "wide_legacy_lod"])
+        self.assertEqual(list(data["performance"]), [*r.TIMED, "aerial_60m", "aerial_120m"])
+        self.assertEqual(data["cover_components"][0]["count"], 123)
+        self.assertEqual(data["cover_components"][0]["cull_cm"], [16700, 24200])
 
     def test_separate_passes(self):
         ue, editor = Mock(), editor_mock()

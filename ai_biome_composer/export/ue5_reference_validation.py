@@ -1,6 +1,6 @@
-"""Read-only REFERENCE_CLEARING inspection. Start in a foreground realtime Lit perspective viewport."""
+"""REFERENCE_CLEARING inspection. Optional diagnostic overrides are restored before timing. Start in a foreground realtime Lit perspective viewport."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import math
 import os
@@ -9,6 +9,7 @@ import statistics
 import struct
 import time
 
+from . import ue5_environment as env
 from . import ue5_reference_biome as reference
 from . import ue5_validation_report as reports
 from ..core.spatial_ecology import SpatialSurvey
@@ -29,6 +30,17 @@ def _views(recipe):
             raise ValueError("Camera recipe differs from canonical " + view["id"])
         views[view["id"]] = dict(view, position_cm=old["position_cm"], look_at_cm=old["look_at_cm"])
     return views
+
+
+def _aerial_views(wide):
+    """Rise above the same XY, retaining the lens and target. Never add PCG camera exclusions."""
+    result = {}
+    for name, altitude in reports.AERIAL_HEIGHTS.items():
+        x, y, z = wide["position_cm"]
+        position = [x, y, z + 100 * (altitude - wide["position_m"][2])]
+        result[name] = dict(wide, id=name, position_cm=position,
+                            position_m=[*wide["position_m"][:2], altitude])
+    return result
 
 
 def _forbidden(path):
@@ -150,6 +162,10 @@ def _scene_integrity(ue, slug, landscape, views, recipe, centre):
         "surroundings": sorted(label for label in actors if label.endswith("_Surroundings")),
         "water_requested": bool(recipe.get("water_requested")),
     }
+    if env.environment_mode(recipe) == env.FULL:
+        actor = actors.get(f"AI_Biome_{slug}_Surroundings")
+        mesh = actor.static_mesh_component.get_editor_property("static_mesh") if isinstance(actor, ue.StaticMeshActor) else None
+        result["surroundings_mesh"] = bool(mesh and mesh.get_name() == f"SM_{slug}_Surroundings")
     water = recipe.get("water") or {}
     if result["water_requested"] and water.get("creek_path") and water.get("water_z_samples_cm"):
         actor = actors.get(wmod.stream_label(slug))
@@ -158,6 +174,20 @@ def _scene_integrity(ue, slug, landscape, views, recipe, centre):
         stream.update(mesh_present=bool(actor and actor.static_mesh_component.get_editor_property("static_mesh")),
                       max_cut_m=water.get("max_cut_m"), cut_exceeded=bool(water.get("cut_exceeded")))
         result["stream"] = stream
+        if water.get("extended_creek_path") and water.get("extended_water_z_samples_cm"):
+            try:
+                from . import ue5_surroundings as hills, ue5_rock_placement as placement
+                from .ue5_studio_controller import StudioSession
+
+                hills_file = StudioSession(slug)._hills_file(slug)
+                if hills_file.is_file():
+                    near_fn = hills.near_heights(placement, hills.read_pack(hills_file))
+                    result["stream_extension"] = wmod.evaluate_stream_geometry(
+                        water["extended_creek_path"], water["spec"], water["extended_water_z_samples_cm"],
+                        near_fn, centre_cm=centre, min_abs_m=126.0, half_tile_m=300.0,
+                        clamp_to_tile=False, tolerance_cm=15.0)
+            except Exception as exc:
+                result["stream_extension"] = {"checked": 0, "error": str(exc)}
     return result
 
 
@@ -179,6 +209,7 @@ def _inspect(ue, slug, assets, views, report, *, water=None, recipe=None):
     counts = {slot: dict(tile=0, local=0) for slot in slots}
     heights = {"GrassMeshes": [], "FernMeshes": []}
     plants, hero, rocks, spawned = [], [], [], set()
+    distant_trees = 0
     water_instances = []
     check_water = bool(water and water.get("creek_path") and water.get("water_z_samples_cm"))
     v = views["rock_foliage"]
@@ -214,6 +245,8 @@ def _inspect(ue, slug, assets, views, report, *, water=None, recipe=None):
                 t = component.get_instance_transform(i, True)
                 p = t.translation
                 if abs(p.x - cx) > 12500 or abs(p.y - cy) > 12500:
+                    if slot == "TreeMeshes" and isinstance(actor, ue.InstancedFoliageActor):
+                        distant_trees += 1
                     continue
                 counts[slot]["tile"] += 1
                 survey.add(slot, p.x, p.y)
@@ -233,6 +266,8 @@ def _inspect(ue, slug, assets, views, report, *, water=None, recipe=None):
             water["water_z_samples_cm"], centre_cm=(cx, cy))
     if recipe and (recipe.get("terrain_samples_m") or recipe.get("water_requested")):
         report["scene_integrity"] = _scene_integrity(ue, slug, landscape, views, recipe, (cx, cy))
+        if env.environment_mode(recipe) == env.FULL:
+            report["scene_integrity"]["distant_trees"] = distant_trees
     report.update(missing_asset_slots=missing, megaplant_selected=selected, megaplant_spawned=sorted(spawned),
                   shaders=_shaders(ue, landscape, rock_materials), slots={}, clearance={})
     for slot, scopes in counts.items():
@@ -281,23 +316,97 @@ def _settle(ue, editor, key, view):
     return stable
 
 
+def _capture(ue, editor, key, path, view):
+    stable = yield from _settle(ue, editor, key, view)
+    task = ue.AutomationLibrary.take_high_res_screenshot(1920, 1080, str(path))
+    while True:
+        yield
+        if not stable():
+            raise RuntimeError("Viewport changed during capture")
+        if task and task.is_task_done() and _png_ready(path):
+            return
+
+
+def _component_opacity_clip(component):
+    try:
+        mat = component.get_material(0)
+        if not mat:
+            return None
+        bpo = mat.get_editor_property("base_property_overrides")
+        if bpo and bpo.get_editor_property("override_opacity_mask_clip_value"):
+            return round(float(bpo.get_editor_property("opacity_mask_clip_value")), 4)
+    except Exception:
+        pass
+    return None
+
+
+def _cover_audit(ue, recipe, report):
+    rows = []
+    for slot, mesh, component in reference._cover_components(ue, report["slug"], recipe["assets"]["slots"]):
+        if slot not in ("GrassMeshes", "FernMeshes") or not component.get_instance_count():
+            continue
+        start, end = component.get_cull_distances()
+        row = dict(slot=slot, mesh=mesh.get_name(), count=component.get_instance_count(),
+                   lod_scale=component.get_lod_distance_scale(), cull_cm=[start, end],
+                   wpo_disable_cm=component.get_editor_property("world_position_offset_disable_distance"),
+                   evaluate_wpo=component.get_editor_property("evaluate_world_position_offset"))
+        clip = _component_opacity_clip(component)
+        if clip is not None:
+            row["opacity_mask_clip"] = clip
+        rows.append(row)
+    return rows
+
+
+@contextmanager
+def _legacy_cover_setting(ue, slug, slots, setting):
+    """Isolate one legacy setting without saving changes, including on timeout or cancellation."""
+    scatter = reference._load_sibling("ue5_pcg_scatter")
+    with ExitStack() as restore:
+        for slot, _, component in reference._cover_components(ue, slug, slots):
+            if slot not in scatter.RICH_COVER_LODS:
+                continue
+            if setting == "wpo":
+                setter = component.set_world_position_offset_disable_distance
+                restore.callback(setter, component.get_editor_property("world_position_offset_disable_distance"))
+                setter(scatter.SLOT_RULES[slot]["wpo_disable_distance"])
+            elif setting == "lod":
+                restore.callback(component.set_lod_distance_scale, component.get_lod_distance_scale())
+                component.set_lod_distance_scale(scatter.REFERENCE_LOD_SCALES[slot])
+            elif setting == "clip":
+                for idx in range(int(component.get_num_materials())):
+                    current = component.get_material(idx)
+                    if not current:
+                        continue
+                    try:
+                        parent = current.get_editor_property("parent")
+                    except Exception:
+                        parent = None
+                    if parent:
+                        restore.callback(component.set_material, idx, current)
+                        component.set_material(idx, parent)
+        yield
+
+
 def _passes(ue, editor, key, folder, recipe, report):
-    views = report["cameras"]
+    views = {**report["cameras"], **report.get("aerial_views", {})}
     with _game_view(editor, key):
         for name, view in views.items():
-            stable = yield from _settle(ue, editor, key, view)
-            path = folder / (name + ".png")
-            task = ue.AutomationLibrary.take_high_res_screenshot(1920, 1080, str(path))
-            while True:
-                yield
-                if not stable():
-                    raise RuntimeError("Viewport changed during capture")
-                if task and task.is_task_done() and _png_ready(path):
-                    break
+            yield from _capture(ue, editor, key, folder / (name + ".png"), view)
+        if report.get("probe_cover"):
+            probe_settings = ["wpo", "lod"]
+            if (report.get("cover_visibility") or {}).get("opacity_mask_clip"):
+                probe_settings.append("clip")
+            for setting in probe_settings:
+                with _legacy_cover_setting(ue, report["slug"], recipe["assets"]["slots"], setting):
+                    yield from _capture(ue, editor, key, folder / f"wide_legacy_{setting}.png",
+                                        views["wide_establishing"])
+        if "cover_visibility" in report:
+            report["cover_components"] = _cover_audit(ue, recipe, report)
         yield from _inspect(ue, report["slug"], recipe["assets"], views, report, water=recipe.get("water"), recipe=recipe)
         timed_views = list(reports.TIMED)
         if "stream_bank" in views and "stream_bank" not in timed_views:
             timed_views.append("stream_bank")
+        timed_views.extend(report.get("aerial_views", {}))
         for name in timed_views:
             stable = yield from _settle(ue, editor, key, views[name])
             start, frames = time.perf_counter(), 0
@@ -313,7 +422,8 @@ def _passes(ue, editor, key, folder, recipe, report):
                     break
 
 
-def run_reference_validation(session=None, *, baseline=None, profile=None, promote=None, on_done=None):
+def run_reference_validation(session=None, *, baseline=None, profile=None, promote=None, on_done=None,
+                             probe_cover=False):
     """Return the new folder immediately. baseline is a JSON path, promote a fresh name."""
     import unreal as ue
     global _active
@@ -330,9 +440,17 @@ def run_reference_validation(session=None, *, baseline=None, profile=None, promo
     recipe = session.read_recipe(slug) or {}
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
     selected = reports.profile_name({"profile": recipe.get("validation_profile", "realtime_strict")}, profile)
-    report = dict(run_id=run_id, slug=slug, cameras=_views(recipe), performance={}, profile=selected,
+    report = dict(environment_mode=env.environment_mode(recipe), ground_detail=recipe.get("ground_detail", "reference"),
+                  run_id=run_id, slug=slug, cameras=_views(recipe), performance={}, profile=selected,
                   timing_source="foreground Game View editor viewport cadence")
+    if recipe.get("cover_visibility"):
+        report.update(cover_visibility=recipe["cover_visibility"], probe_cover=probe_cover,
+                      aerial_views=_aerial_views(report["cameras"]["wide_establishing"]))
+    elif probe_cover:
+        raise ValueError("Cover diagnostics require a fresh 4G.2b rich build")
     locked = reports.read(baseline) if baseline else None
+    if locked is not None:
+        reports.check_environment(locked, report)
     saved = Path(ue.Paths.convert_relative_path_to_full(ue.Paths.project_saved_dir()))
     folder = saved / "AIBiome" / "validation" / run_id
     folder.mkdir(parents=True)

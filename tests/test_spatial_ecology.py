@@ -72,6 +72,47 @@ class Planning(unittest.TestCase):
             "other", {}, water_z_cm=None, path_mask=None, projection=None,
             z_range_cm=(0, 0), biome_id=BIOME))
 
+    def test_surroundings_do_not_remove_reference_cover(self):
+        slots = {name: {"entries": [(name, 60)]} for name in
+                 ("GrassMeshes", "FernMeshes", "LeafMeshes", "LitterMeshes", "TreeMeshes")}
+        bounds = {name: ((-20, -25, 0), (20, 25, 45)) for name in slots}
+        plans = []
+        for area in (None, (-12500, -12500, 12500, 12500)):
+            data = scatter.scatter_plan("tile", slots, water_z_cm=None, path_mask=None, area=area,
+                                        projection=None, z_range_cm=(0, 500), biome_id=BIOME)
+            self.assertEqual(len(data["border"]), 384 if area else 0)
+            recipe = {"seed": 50501, "spec": {"zones": [{"radius_m": 22}]}, "placements": {},
+                      "environment_mode": "full_environment" if area else "isolated_reference",
+                      "cameras": [dict(v, position_cm=[100*m for m in v["position_m"]],
+                                       look_at_cm=[100*m for m in v["look_at_m"]]) for v in ref.reference_cameras()]}
+            ref._configure_scatter(data, recipe, bounds, (0, 0))
+            ref._configure_ecology(data, recipe, bounds, (0, 0), 12500, None)
+            self.assertEqual(data["border"], [])
+            plans.append(scatter.plan_signature(data))
+        self.assertEqual(*plans)
+
+    def test_rich_cover_preserves_gaps_and_sampler_capacity(self):
+        slots = {name: {"entries": [(name, 60)]} for name in
+                 ("GrassMeshes", "FernMeshes", "LeafMeshes", "LitterMeshes", "TreeMeshes", "ShrubMeshes")}
+        raw = scatter.scatter_plan("tile", slots, water_z_cm=None, path_mask=None,
+                                   projection=None, z_range_cm=(0, 500), biome_id=BIOME)["branches"]
+        control, rich = copy.deepcopy(raw), copy.deepcopy(raw)
+        scatter.tune_reference_groundcover(control)
+        scatter.tune_reference_groundcover(rich, rich=True)
+        for a, b in zip(control, rich, strict=True):
+            if a["slot"] in ("TreeMeshes", "ShrubMeshes"):
+                self.assertEqual(a, b)
+                continue
+            self.assertGreater(b["density"], a["density"])
+            for key in ("extent", "seed", "gap_seed", "gap_layers", "normal_z", "scale", "sink"):
+                self.assertEqual(a.get(key), b.get(key))
+            cell = 2 * b["extent"] * (1 + b["looseness"]) / 100
+            self.assertLessEqual(cell ** 2 * b["density"], 1.000001)
+            start, end = b["cull_distance"]
+            far_start, far_end = b["far_cull_distance"]
+            self.assertLess(a["cull_distance"][1], end)
+            self.assertTrue(start < far_start < end < far_end <= 31000)
+
     def test_original_cohorts_and_rock_protection(self):
         slots = {name: {"entries": [(name, 60)]} for name in
                  ("TreeMeshes", "GrassMeshes", "FernMeshes", "DeadwoodMeshes", "LitterMeshes", "ShrubMeshes")}
@@ -319,6 +360,20 @@ class Wiring(unittest.TestCase):
     def test_unconfigured_slot_passes_through(self):
         self.assertEqual(self.eco.apply({"slot": "Other"}, "original", None, 1), "original")
         self.assertFalse(self.graph.nodes)
+
+    def test_rich_distance_groups_partition_the_same_filtered_stream(self):
+        graph, ue = self.graph, Mock()
+        br = {"slot": "GrassMeshes", "seed": 5501, "cull_distance": (14000, 20000),
+              "far_cull_distance": (16700, 24200)}
+        scatter._spawner(ue, graph, br, [("grass", 60)], {}, "filtered", 2)
+        split, = graph.find("PCGRandomChoiceSettings")
+        self.assertEqual(graph.inputs(split), ["filtered"])
+        self.assertEqual(graph.nodes[split][1]["ratio"], 0.4)
+        a, b = graph.find("PCGStaticMeshSpawnerSettings")
+        self.assertEqual(graph.edges[1:], [(split, a, "In", "Chosen"), (split, b, "In", "Discarded")])
+        desc = ue.PCGMeshSelectorWeightedEntry.return_value.get_editor_property.return_value
+        self.assertEqual([c.args[1] for c in desc.set_editor_property.call_args_list
+                          if c.args[0] == "instance_end_cull_distance"], [24200, 20000])
 
     def test_reference_graph_filters_both_draws_before_single_spawner(self):
         data = scatter.scatter_plan("tile", {"FernMeshes": {"entries": [("fern", 60)]}},

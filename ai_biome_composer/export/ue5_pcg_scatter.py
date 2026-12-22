@@ -184,7 +184,25 @@ SCANNED_DEADWOOD_RULE = {"lay": False, "upright": False, "tilt_deg": 4.0, "sink"
 REFERENCE_LOD_SCALES = {"GrassMeshes": 1.65, "FernMeshes": 1.75, "LeafMeshes": 1.4, "LitterMeshes": 1.4}
 
 
-def tune_reference_groundcover(branches: list[dict[str, Any]]) -> None:
+# Phase 4G.2b probes proved 2.8/3.0 LOD scales and wpo_disable_distance=0 gave no
+# visible gain in wide_establishing while costing ~9 FPS on stream_bank. Keep the
+# proven reference LOD/WPO budgets and fight sub-pixel thinning via opacity clip.
+RICH_COVER_LODS = {"GrassMeshes": 1.65, "FernMeshes": 1.75}
+RICH_COVER_WPO_DISABLE_CM = {slot: SLOT_RULES[slot]["wpo_disable_distance"] for slot in RICH_COVER_LODS}
+RICH_COVER_CLIP_VALUES = {"GrassMeshes": 0.14, "FernMeshes": 0.18}
+
+
+# Sampler demand and two overlapping cull intervals per existing size tier (cm).
+# Separate endpoints also work with opaque materials that lack a distance fade.
+_RICH_COVER = {
+    "GrassMeshes": (1.18, (1500, 3000), (4200, 7200)),
+    "FernMeshes": (1.15, (1800, 3500), (4800, 8000)),
+    "LeafMeshes": (1.25, (1000, 2200), (3200, 5500)),
+    "LitterMeshes": (1.30, (800, 1500), (2600, 4200)),
+}
+
+
+def tune_reference_groundcover(branches: list[dict[str, Any]], *, rich: bool = False) -> None:
     """Adjust only the reference tile, preserving tier shares and plant heights."""
     # Measured post-filter densities were 2.06 and 0.55 per m². Smaller
     # sampler cells keep the increased requests below one point per cell.
@@ -204,6 +222,22 @@ def tune_reference_groundcover(branches: list[dict[str, Any]]) -> None:
                 branch.update(density=round(branch["density"] * 1.2, 6),
                               scale=tuple(tuple(v * 1.45 for v in xyz) for xyz in branch["scale"]),
                               sink=(0.65, 1.15), tilt_deg=0.0, upright=False)
+        if rich and slot in RICH_COVER_LODS:
+            branch.update(
+                instance_lod_distance_scale=RICH_COVER_LODS[slot],
+                wpo_disable_distance=RICH_COVER_WPO_DISABLE_CM[slot],
+            )
+        if rich and slot in _RICH_COVER:
+            boost, near, far = _RICH_COVER[slot]
+            density = branch["density"] = round(branch["density"] * boost, 6)
+            # One sample per cell at most. Keep physical extents and exclusion
+            # widths intact, tightening only the sampling grid where necessary.
+            if density > 0:
+                limit = 50 / (branch["extent"] * density ** .5) - 1
+                branch["looseness"] = max(0.0, min(branch["looseness"], limit))
+            start, end = branch["cull_distance"]
+            branch["cull_distance"] = (start + near[0], end + near[1])
+            branch["far_cull_distance"] = (start + far[0], end + far[1])
 
 
 def _load_biome_rules() -> Any | None:
@@ -658,6 +692,7 @@ def _wire_branch_pipeline(
     *,
     unbounded: bool,
     spawn: bool = True,
+    canopy_avoid: tuple[Any, float] | None = None,
 ) -> Any:
     """Wire one scatter branch from surface sampling through pruning and spawner."""
     sampler, ss = g.node(
@@ -737,6 +772,39 @@ def _wire_branch_pipeline(
         g.edge(diff, points, "In")
         g.edge(points, keep, "In")
         current = keep
+    if canopy_avoid is not None:
+        tree_pts, radius_cm = canopy_avoid
+        dist_cls = getattr(unreal, "PCGDistanceSettings", None)
+        shape = getattr(unreal, "PCGDistanceShape", None)
+        noise_mode = getattr(unreal, "PCGAttributeNoiseMode", None)
+        if dist_cls is not None and shape is not None and noise_mode is not None:
+            # Radial Euclidean distance + seeded noise replaces box-shaped PCGDifference
+            # cutouts so grass feathers organically around tree trunks instead of squares.
+            dist_node, _ = g.node(
+                "PCGDistanceSettings", 3.25, row,
+                maximum_distance=float(radius_cm),
+                set_density=True,
+                output_to_attribute=False,
+                source_shape=shape.CENTER,
+                target_shape=shape.CENTER,
+            )
+            g.edge(current, dist_node, "Source")
+            g.edge(tree_pts, dist_node, "Target")
+            noisy, _ = g.node(
+                "PCGAttributeNoiseSettings", 3.5, row,
+                mode=noise_mode.ADD,
+                noise_min=-0.35,
+                noise_max=0.35,
+                seed=int(br["seed"]) + 4219,
+            )
+            g.edge(dist_node, noisy, "In")
+            keep_c, _ = g.node(
+                "PCGDensityFilterSettings", 3.75, row,
+                lower_bound=0.50,
+                upper_bound=1.0,
+            )
+            g.edge(noisy, keep_c, "In")
+            current = keep_c
     n2d, _ = g.node("PCGNormalToDensitySettings", 4, row, normal=unreal.Vector(0.0, 0.0, 1.0), offset=0.0,
                     strength=1.0, density_mode=_enum(unreal, "PCGNormalToDensityMode", "SET"))
     g.edge(current, n2d, "In")
@@ -955,6 +1023,7 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
 
     spawned = 0
     canopy_node = None
+    canopy_radius_cm = 0.0
     for row, br in enumerate(plan["branches"]):
         r = row * 2
         materials = {**plan["materials"], **br.get("looks", {})}
@@ -978,12 +1047,12 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
         # alternate draw excludes the wider local and framing masks.
         if ecology and br["slot"] == "TreeMeshes":
             extra_list.append(ecology.targets["local"])
-        if canopy_node is not None and br.get("canopy_suppress"):
-            extra_list.append(canopy_node)
+        canopy_avoid = (canopy_node, canopy_radius_cm) if (canopy_node is not None and br.get("canopy_suppress")) else None
         # Unbounded sampling repeats the entire landscape in each partition cell.
         bounds = graph.get_input_node() if plan.get("partitioned") else None
         pts_out = _wire_branch_pipeline(unreal, g, landscape, bounds, water_box, tuple(extra_list), br,
-                                        materials, r, unbounded=bounds is None, spawn=ecology is None)
+                                        materials, r, unbounded=bounds is None, spawn=ecology is None,
+                                        canopy_avoid=canopy_avoid)
         if ecology:
             if br["slot"] == "TreeMeshes":
                 pts_out = ecology.screen_trees(pts_out, masks["wide"], keep_out, r)
@@ -994,25 +1063,15 @@ def _build_graph(unreal: Any, graph: Any, plan: dict[str, Any]) -> int:
                     extra.append(keep_out)
                 return _wire_branch_pipeline(
                     unreal, g, landscape, bounds, water_box, (*extra_list, *guards, *extra),
-                    companion.candidate_branch(br, plan["ecology"]), materials, r + 1, unbounded=True, spawn=False)
+                    companion.candidate_branch(br, plan["ecology"]), materials, r + 1, unbounded=True, spawn=False,
+                    canopy_avoid=canopy_avoid)
 
             source = ecology.apply(br, pts_out, draw, r)
             _spawner(unreal, g, br, br["entries"], materials, source, r, column=ecology.column)
         if br["slot"] == "TreeMeshes" and pts_out is not None and canopy_node is None:
-            bm_cls = getattr(unreal, "PCGBoundsModifierSettings", None)
-            if bm_cls is not None:
-                try:
-                    cmod, cms = g.node("PCGBoundsModifierSettings", 7.5, r + 0.5)
-                    halo = float(br.get("canopy_halo", 1.8))
-                    cms.set_editor_property("bounds_min", unreal.Vector(halo, halo, 1.0))
-                    cms.set_editor_property("bounds_max", unreal.Vector(halo, halo, 1.0))
-                    cms.set_editor_property("mode", _enum(unreal, "PCGBoundsModifierMode", "SCALE"))
-                    g.edge(pts_out, cmod, "In")
-                    canopy_node = cmod
-                except Exception:
-                    canopy_node = pts_out
-            else:
-                canopy_node = pts_out
+            canopy_node = pts_out
+            halo = float(br.get("canopy_halo", 1.8))
+            canopy_radius_cm = max(240.0, float(br.get("extent", 155.0)) * halo * 1.7)
         spawned += 1
     return spawned
 
@@ -1052,11 +1111,24 @@ def _seated_branch(unreal: Any, g: _PCG, br: dict[str, Any], mesh: str, places: 
 
 def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, int]], materials: dict[str, Any],
              source: Any, row: float, column: int = 8) -> None:
+    if br.get("far_cull_distance"):
+        # Partition the final approved points once, after pruning and habitat
+        # selection. Neither half draws new points or bypasses water exclusion.
+        split, _ = g.node("PCGRandomChoiceSettings", column, row, fixed_mode=False,
+                          ratio=0.4, seed=br["seed"] + 31013)
+        g.edge(source, split, "In")
+        for pin, key, offset in (("Chosen", "far_cull_distance", 0.5), ("Discarded", "cull_distance", 0)):
+            _spawn_meshes(unreal, g, br, meshes, materials, split, row + offset, column + 1, br[key], pin)
+    else:
+        _spawn_meshes(unreal, g, br, meshes, materials, source, row, column, br.get("cull_distance", (0, 0)))
+
+
+def _spawn_meshes(unreal, g, br, meshes, materials, source, row, column, cull, pin=None):
     spawner, sps = g.node("PCGStaticMeshSpawnerSettings", column, row)
     selector = sps.get_editor_property("mesh_selector_parameters")
     slot_name = str(br.get("slot") or "")
     micro = is_micro_slot(slot_name)
-    cull_start, cull_end = br.get("cull_distance", (0, 0))
+    cull_start, cull_end = cull
     if micro and int(cull_end) <= 0:
         cull_start, cull_end = MICRO_DEFAULT_CULL_DISTANCE
     affect_df = False if micro else bool(br.get("affect_distance_field", True))
@@ -1105,7 +1177,7 @@ def _spawner(unreal: Any, g: _PCG, br: dict[str, Any], meshes: list[tuple[str, i
         entry.set_editor_property("weight", int(weight))
         entries.append(entry)
     selector.set_editor_property("mesh_entries", entries)
-    g.edge(source, spawner, "In")
+    g.edge(source, spawner, "In", pin)
 
 
 def ensure_scatter_graph(unreal: Any, plan: dict[str, Any], force: bool = False) -> tuple[Any, bool]:

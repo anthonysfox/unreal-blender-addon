@@ -395,6 +395,118 @@ def build_surroundings(spec: BiomeSpec, z_grid: np.ndarray, water_z: float | Non
     return {"positions": pos, "normals": normal, "masks": masks, "near": _near_grid(z, dist[:, 0], half, z_grid)}
 
 
+def sample_near_height_ue(near: np.ndarray, x_ue_m: float, y_ue_m: float) -> float:
+    """Bilinear height sample (metres) from ``near`` grid using Unreal XY coordinates."""
+    # near is top-left origin in Blender Y (+Y north -> row 0), so Blender y = -y_ue_m.
+    return float(_sample(near, FINE_HALF_M, np.array([[x_ue_m, -y_ue_m]], dtype=np.float64))[0])
+
+
+def carve_creek_into_surroundings(
+    data: dict[str, Any],
+    creek_path: dict[str, Any],
+    water_z_samples_m: list[float],
+    depth_m: float,
+    water_surface_offset_m: float,
+    half_tile_m: float,
+    z_grid: np.ndarray,
+) -> dict[str, Any]:
+    """Carve an extended creek channel into the surroundings rings, refresh normals/near grid, and clear woodland."""
+    pts = creek_path.get("points_m") or []
+    if len(pts) < 2 or len(water_z_samples_m) != len(pts):
+        return data
+    hws = creek_path["half_widths_m"]
+    shoulders = creek_path.get("shoulders_m") or [3.0] * len(pts)
+    column = max(0.15, float(depth_m) - float(water_surface_offset_m))
+    bed_z_samples = [float(wz) - column for wz in water_z_samples_m]
+
+    pos = data["positions"].copy()
+    x = pos[..., 0]
+    y_ue = -pos[..., 1]  # surroundings Y is Blender Y; creek_path is Unreal Y
+    z = pos[..., 2].copy()
+
+    # Only evaluate vertices within the bounding box of the extended creek + max shoulder.
+    xs_p = [float(p[0]) for p in pts]
+    ys_p = [float(p[1]) for p in pts]
+    pad = max(hws) + max(shoulders) + 12.0
+    roi = (x >= min(xs_p) - pad) & (x <= max(xs_p) + pad) & (y_ue >= min(ys_p) - pad) & (y_ue <= max(ys_p) + pad)
+    # Keep rings 0 & 1 tucked seamlessly to the inner tile edge.
+    roi[:2, :] = False
+    if not np.any(roi):
+        return data
+
+    rx = x[roi]
+    ry = y_ue[roi]
+    best_d2 = np.full(rx.shape, 1.0e12, dtype=np.float64)
+    best_hw = np.full(rx.shape, float(hws[0]), dtype=np.float64)
+    best_sh = np.full(rx.shape, float(shoulders[0]), dtype=np.float64)
+    best_bed = np.full(rx.shape, bed_z_samples[0], dtype=np.float64)
+    best_wz = np.full(rx.shape, float(water_z_samples_m[0]), dtype=np.float64)
+    best_u = np.zeros(rx.shape, dtype=np.float64)
+
+    n_seg = len(pts) - 1
+    for i in range(n_seg):
+        ax, ay = float(pts[i][0]), float(pts[i][1])
+        bx, by = float(pts[i + 1][0]), float(pts[i + 1][1])
+        dx, dy = bx - ax, by - ay
+        len_sq = dx * dx + dy * dy
+        if len_sq <= 1e-12:
+            t = np.zeros_like(rx)
+            px, py = ax, ay
+        else:
+            t = np.clip(((rx - ax) * dx + (ry - ay) * dy) / len_sq, 0.0, 1.0)
+            px = ax + t * dx
+            py = ay + t * dy
+        d2 = (rx - px) ** 2 + (ry - py) ** 2
+        closer = d2 < best_d2
+        if np.any(closer):
+            best_d2 = np.where(closer, d2, best_d2)
+            best_hw = np.where(closer, hws[i] + (hws[i + 1] - hws[i]) * t, best_hw)
+            best_sh = np.where(closer, shoulders[i] + (shoulders[i + 1] - shoulders[i]) * t, best_sh)
+            best_bed = np.where(closer, bed_z_samples[i] + (bed_z_samples[i + 1] - bed_z_samples[i]) * t, best_bed)
+            best_wz = np.where(closer, water_z_samples_m[i] + (water_z_samples_m[i + 1] - water_z_samples_m[i]) * t, best_wz)
+            best_u = np.where(closer, (i + t) / n_seg, best_u)
+
+    dist = np.sqrt(best_d2)
+    # Match the inner tile U-trough + smooth bank shoulder profile, tapering gently at far tips.
+    tip_taper = _smoothstep(0.0, 0.04, best_u) * _smoothstep(1.0, 0.96, best_u)
+    inner_t = np.clip(dist / np.maximum(best_hw, 0.2), 0.0, 1.0)
+    channel_z = best_bed + (best_wz - best_bed) * (inner_t ** 4) * 0.45
+    outer_t = np.clip((dist - best_hw) / np.maximum(best_sh, 0.2), 0.0, 1.0)
+    blend = outer_t * outer_t * (3.0 - 2.0 * outer_t)
+    z_roi = z[roi]
+    raw_target = np.where(dist <= best_hw, channel_z, channel_z * (1.0 - blend) + z_roi * blend)
+    carved_roi = np.minimum(z_roi, raw_target * tip_taper + z_roi * (1.0 - tip_taper))
+    # Subtle natural bank-lip containment on cross-slopes so outer ribbon edges stay buried.
+    bank_rise = _smoothstep(best_hw, best_hw + np.maximum(best_sh * 0.5, 1.0), dist) * (
+        1.0 - _smoothstep(best_hw + best_sh + 1.5, best_hw + best_sh + 7.5, dist)
+    )
+    bank_floor = best_wz + 0.30
+    contained = np.maximum(carved_roi, carved_roi + (bank_floor - carved_roi) * bank_rise * tip_taper)
+    carved_roi = np.where(dist <= best_hw, carved_roi, contained)
+    z[roi] = carved_roi
+    pos[..., 2] = z
+
+    normal = np.cross(np.gradient(pos, axis=0), np.roll(pos, -1, axis=1) - np.roll(pos, 1, axis=1))
+    normal /= np.maximum(np.linalg.norm(normal, axis=2, keepdims=True), 1e-9)
+    if normal[..., 2].mean() < 0:
+        normal = -normal
+    normal[:2] = normal[2]
+
+    masks = data["masks"].copy()
+    # Clear woodland mask in and beside the exterior creek channel so distant trees never stand in water.
+    clear_woods = dist < (best_hw + best_sh + 3.5)
+    woods_roi = masks[..., 2][roi]
+    masks[..., 2][roi] = np.where(clear_woods, 0.0, woods_roi)
+    # Mark the exterior channel in the stream drainage channel mask too.
+    streams_roi = masks[..., 0][roi]
+    masks[..., 0][roi] = np.where(dist < (best_hw + 1.5), np.maximum(streams_roi, 0.85), streams_roi)
+
+    dist_rings = np.concatenate([[-2.0], half_tile_m * (np.exp(np.linspace(0.0, 1.0, RINGS - 1) * math.log(1.0 + REACH_M / half_tile_m)) - 1.0),
+                                 np.geomspace(REACH_M, APRON_M, APRON_RINGS + 1)[1:]])
+    return {"positions": pos, "normals": normal, "masks": masks,
+            "near": _near_grid(z, dist_rings, half_tile_m, z_grid)}
+
+
 def _near_grid(z: np.ndarray, dist: np.ndarray, half: float, z_grid: np.ndarray) -> np.ndarray:
     """The finished land as a plain square grid (top-left origin), read back from the mesh itself."""
     x, y = _grid(FINE_HALF_M, NEAR_GRID)

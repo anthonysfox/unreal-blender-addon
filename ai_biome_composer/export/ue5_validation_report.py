@@ -6,7 +6,21 @@ import math
 from pathlib import Path
 import re
 
+if __package__:
+    from . import ue5_environment as env
+else:  # Standalone report CLI
+    import ue5_environment as env
+
+
+def check_environment(baseline, current):
+    if env.environment_mode(baseline) != env.environment_mode(current):
+        raise ValueError("Cannot compare different reference environment modes")
+    if baseline.get("ground_detail", "reference") != current.get("ground_detail", "reference"):
+        raise ValueError("Cannot compare different ground detail settings")
+
+
 TIMED = ("wide_establishing", "rock_foliage")
+AERIAL_HEIGHTS = {"aerial_60m": 60, "aerial_120m": 120}
 SHADERS = ("M_AIBiome_Ground", "M_AIBiome_GroundedRock")
 LEGACY_ROLES = dict(zip(SHADERS, ("ground", "rock")))
 REQUIRED_SLOTS = frozenset(("TreeMeshes", "BoulderMeshes", "FernMeshes", "GrassMeshes",
@@ -73,16 +87,43 @@ def evaluate_gates(report, profile=None):
         deep = sample.get("deep_pairs")
         gate("clearance." + group, deep, "zero deep pairs, nonempty sample",
              deep != 0 or not sample.get("rocks") or not sample.get("plants"))
-    for name in TIMED:
+    timed = list(TIMED)
+    if "stream_bank" in report.get("performance", {}) or (
+            "cover_visibility" in report and (report.get("scene_integrity") or {}).get("water_requested")):
+        timed.append("stream_bank")
+    if "cover_visibility" in report:
+        timed.extend(AERIAL_HEIGHTS)
+        fail_fps = max(45, fail_fps)
+    for name in timed:
         timing = report.get("performance", {}).get(name, {})
         fps, ms = timing.get("fps", 0), timing.get("ms", 0)
         gate(name, fps, f"valid reciprocal ms/FPS, fail <{fail_fps} FPS, warn <{warn_fps}",
              fps < fail_fps or not math.isclose(fps * ms, 1000, rel_tol=.001), fps < warn_fps)
-    if "stream_bank" in report.get("performance", {}):
-        timing = report["performance"]["stream_bank"]
-        fps, ms = timing.get("fps", 0), timing.get("ms", 0)
-        gate("stream_bank", fps, f"valid reciprocal ms/FPS, fail <{fail_fps} FPS, warn <{warn_fps}",
-             fps < fail_fps or not math.isclose(fps * ms, 1000, rel_tol=.001), fps < warn_fps)
+    if "cover_visibility" in report:
+        vis = report["cover_visibility"]
+        components = report.get("cover_components", [])
+        wpo_cfg = vis.get("wpo_disable_cm", 0)
+        clip_cfg = vis.get("opacity_mask_clip") or {}
+        for slot, scale in vis["lod_scales"].items():
+            actual = [c for c in components if c["slot"] == slot]
+            count = sum(c["count"] for c in actual)
+            expected_wpo = wpo_cfg.get(slot, 0) if isinstance(wpo_cfg, dict) else int(wpo_cfg)
+            expected_clip = clip_cfg.get(slot)
+            invalid = not actual or count != slots.get(slot, {}).get("tile", {}).get("count")
+            invalid |= any(
+                not c["evaluate_wpo"]
+                or c["wpo_disable_cm"] != expected_wpo
+                or not math.isclose(c["lod_scale"], scale, abs_tol=1e-5)
+                or (expected_clip is not None and (
+                    c.get("opacity_mask_clip") is None
+                    or not math.isclose(c["opacity_mask_clip"], expected_clip, abs_tol=1e-4)
+                ))
+                for c in actual
+            )
+            rule = f"all tile instances at LOD scale {scale}, WPO disable {expected_wpo} cm"
+            if expected_clip is not None:
+                rule += f", opacity clip {expected_clip}"
+            gate(slot + ".visibility", count, rule, invalid)
     water = report.get("water_integrity")
     if isinstance(water, dict) and water.get("water_active"):
         hard_fail = int(water.get("hard_fail_total", 0))
@@ -92,14 +133,25 @@ def evaluate_gates(report, profile=None):
              "0 underwater trees/shrubs/grass/ferns/deadwood; warn on stray litter",
              hard_fail > 0, minor_litter > 0)
     scene = report.get("scene_integrity")
+    if env.environment_mode(report) == env.FULL:
+        evidence = scene or {}
+        expected = f"AI_Biome_{report.get('slug')}_Surroundings"
+        gate("surroundings_required", evidence.get("surroundings"), "matching terrain mesh and distant woodland",
+             evidence.get("surroundings") != [expected] or not evidence.get("surroundings_mesh")
+             or not evidence.get("distant_trees"))
+        # 50 x 50 cells. Allow natural gaps and the creek, but catch a stripped perimeter.
+        empty = report.get("spatial", {}).get("cover_5m", {}).get("empty_cells")
+        gate("groundcover_empty_cells", empty, "at most 1% of 5 m cells without grass or ferns",
+             empty is None or not 0 <= empty <= 25)
     if isinstance(scene, dict):
         error = scene.get("terrain_error_cm")
         gate("terrain_matches_heightmap", error, "within 15 cm of the pack heightmap",
              error is None or error > 15)
         gate("cameras_above_ground", scene.get("cameras_below_ground"), "no camera below the landscape",
              scene.get("cameras_below_ground") != [])
-        gate("no_surroundings", scene.get("surroundings"), "single tile without distant hills",
-             scene.get("surroundings") != [])
+        if env.environment_mode(report) == env.ISOLATED:
+            gate("no_surroundings", scene.get("surroundings"), "single tile without distant hills",
+                 scene.get("surroundings") != [])
         if scene.get("water_requested"):
             stream = scene.get("stream") or {}
             gate("stream_present", stream.get("mesh_present", False), "water mesh in the level",
@@ -109,11 +161,20 @@ def evaluate_gates(report, profile=None):
                 gate("stream_" + key, stream.get(key), rule, stream.get(key) != 0 or not stream.get("checked"))
             gate("stream_excavation_m", stream.get("max_cut_m"), "warn over the WaterSpec max_cut_m",
                  False, bool(stream.get("cut_exceeded")))
+            ext = scene.get("stream_extension")
+            if isinstance(ext, dict):
+                gate("stream_ext_dry_bed", ext.get("dry_bed"), "exterior surroundings channel carved below water",
+                     ext.get("dry_bed") != 0 or not ext.get("checked"))
+                gate("stream_ext_floating_edges", ext.get("floating_edges"),
+                     "exterior ribbon edges buried in surroundings banks", ext.get("floating_edges") != 0)
+                gate("stream_ext_uphill_steps", ext.get("uphill_steps"), "extended water never rises downstream",
+                     ext.get("uphill_steps") != 0)
     return rows
 
 
 def compare_validation_runs(baseline, current, profile=None):
     """Return absolute gate issues and relative changes with strict tolerance boundaries."""
+    check_environment(baseline, current)
     profile = profile_name(current, profile)
     rows = [dict(row, baseline=None) for row in evaluate_gates(current, profile) if row["status"] != "PASS"]
 
@@ -173,6 +234,10 @@ def promote_baseline(report_path, name):
     if not re.fullmatch(r"[\w-]+", name):
         raise ValueError("Use a simple baseline name")
     report = read(report_path)
+    if env.environment_mode(report) == env.FULL and not name.startswith("full_environment_"):
+        raise ValueError("Full environment baseline names must start with full_environment_")
+    if env.environment_mode(report) == env.ISOLATED and name.startswith("full_environment_"):
+        raise ValueError("Reserved full_environment_ baseline name")
     if report.get("status") != "PASS" or any(g["status"] != "PASS" for g in evaluate_gates(report)):
         raise ValueError("Only passing reports can be promoted")
     path = Path(report_path).parent.parent / "baselines" / (name + ".json")
@@ -223,7 +288,8 @@ def publish(folder, report, baseline=None):
     diff = compare_validation_runs(baseline, report) if baseline else []
     status = max((g["status"] for g in gates + diff), key=ORDER.index)
     lines = [f"# {report['run_id']} — {status}", "",
-             f"Foreground Game View · editor viewport cadence · {profile_name(report)}", ""]
+             f"Foreground Game View · editor viewport cadence · {profile_name(report)} "
+             f"· {env.environment_mode(report)} · ground {report.get('ground_detail', 'reference')}", ""]
     if baseline:
         lines.append(f"Compared with {baseline.get('slug', '')} ({baseline['run_id']})")
     for name, t in report["performance"].items():

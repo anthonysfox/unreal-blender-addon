@@ -17,10 +17,17 @@ from ..core.ai_client import generate_biome_spec, revise_biome_spec
 from ..core.biome_rules import match_biome_id
 from ..core.presets import BUILTIN_PRESETS, get_builtin_preset
 from ..core.schema import BiomeSpec
-from ..core.surroundings import build_surroundings, encode_surroundings, tree_spots
+from ..core.surroundings import (
+    build_surroundings,
+    carve_creek_into_surroundings,
+    encode_surroundings,
+    sample_near_height_ue,
+    tree_spots,
+)
 from ..core.terrain_heightfield import generate_biome_heightfield
 from ..core.water_spec import WaterSpec
-from .ue5_water import carve_creek_into_heightfield, generate_creek_path
+from . import ue5_environment as env
+from .ue5_water import carve_creek_into_heightfield, extend_creek_path, generate_creek_path, point_to_creek_distance
 from .ue5_format import (
     UE5_DEFAULT_RESOLUTION,
     blender_camera_vectors_to_ue5_rotator,
@@ -158,8 +165,11 @@ def export_native_ue5_pack(
     water_spec: WaterSpec | dict[str, Any] | None = None,
     avoid_points_m: tuple[tuple[float, float, float], ...] | list[tuple[float, float, float]] = (),
     surroundings: bool = True,
+    environment_mode: str | None = None,
 ) -> dict[str, Any]:
     """Generate and write a complete UE5 Landscape & Mask pack directly in Python/NumPy without Blender."""
+    if environment_mode is not None:
+        surroundings = env.environment_mode({"environment_mode": environment_mode}) == env.FULL
     res = validate_ue5_resolution(resolution)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -214,9 +224,45 @@ def export_native_ue5_pack(
         masks_meta[stem] = {"file": mask_path.name, "bit_depth": 8, "source_present": True}
 
     hills = build_surroundings(spec, z_grid, water_z) if surroundings else None
+    if surroundings and environment_mode == env.FULL and hills is None:
+        raise ValueError("full_environment requires surrounding terrain")
+    if hills is not None and stream_meta is not None:
+        ext = extend_creek_path(
+            stream_meta["creek_path"],
+            ws,
+            stream_meta["water_z_samples_m"],
+            lambda x_ue, y_ue: sample_near_height_ue(hills["near"], x_ue, y_ue),
+        )
+        hills = carve_creek_into_surroundings(
+            hills,
+            ext["creek_path"],
+            ext["water_z_samples_m"],
+            ws.depth_m,
+            ws.water_surface_offset_m,
+            float(spec.terrain.size) * 0.5,
+            z_grid,
+        )
+        stream_meta["extended_creek_path"] = ext["creek_path"]
+        stream_meta["extended_water_z_samples_m"] = ext["water_z_samples_m"]
     if hills is not None:
+        trees = tree_spots(spec, hills, water_z)
+        if environment_mode == env.FULL:
+            # Square exclusion also protects corners and the creek mouths. Leave a canopy buffer.
+            trees = trees[np.max(np.abs(trees[:, :2]), axis=1) > spec.terrain.size / 2 + 10.0]
+            if stream_meta is not None and stream_meta.get("extended_creek_path") and len(trees):
+                ext_pts = stream_meta["extended_creek_path"]["points_m"]
+                ext_hws = stream_meta["extended_creek_path"]["half_widths_m"]
+                ext_sh = stream_meta["extended_creek_path"].get("shoulders_m") or [ws.bank_shoulder_m] * len(ext_pts)
+                keep = []
+                for row in trees:
+                    # trees[:, 1] is Blender Y; creek_path is Unreal Y (-Blender Y).
+                    d_m, seg_i, _ = point_to_creek_distance(float(row[0]), -float(row[1]), ext_pts)
+                    keep.append(d_m > ext_hws[seg_i] + ext_sh[seg_i] + 3.5)
+                trees = trees[np.asarray(keep, dtype=bool)]
+            if not len(trees):
+                raise ValueError("full_environment requires surrounding woodland")
         hills_path = out_dir / "surroundings.bin"
-        hills_path.write_bytes(encode_surroundings(hills, tree_spots(spec, hills, water_z)))
+        hills_path.write_bytes(encode_surroundings(hills, trees))
         files["surroundings"] = hills_path.name
 
     spec_dict = spec.to_dict()
@@ -246,6 +292,8 @@ def export_native_ue5_pack(
         "camera": _derive_camera(spec, hf),
         "biome_spec": spec_dict,
     }
+    if environment_mode is not None:
+        layout["environment_mode"] = environment_mode
     layout_path = out_dir / "layout.json"
     layout_path.write_text(json.dumps(layout, indent=2), encoding="utf-8")
     files["layout"] = layout_path.name
