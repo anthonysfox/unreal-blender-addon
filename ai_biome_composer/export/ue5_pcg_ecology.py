@@ -64,6 +64,13 @@ class EcologyGraph:
         self.g.edge(count, take, "Overrides")
         return take
 
+    def exclude_water_channel(self, points):
+        """Hard underwater exclusion: drop any point inside the wet stream channel."""
+        if "water_channel" not in self.targets:
+            return points
+        dist = self._distance(points, [self.targets["water_channel"]], 100)
+        return self._filter(dist, .05, True)
+
     def screen_trees(self, points, wide, cameras, row):
         """Check final pivots once, before the mature/young split and canopy tap."""
         self.column, self.row = 8, row
@@ -72,7 +79,7 @@ class EcologyGraph:
         points = self._filter(self._distance(points, [wide], 500), .90, True)
         if cameras is not None:
             points = self._filter(self._distance(points, [cameras], 100), .01, True)
-        return points
+        return self.exclude_water_channel(points)
 
     def _taper(self, distance, seed, jitter=.26, cutoff=.96):
         # Distance writes d / radius to $Density. Addition clamps to [0, 1].
@@ -172,21 +179,24 @@ class EcologyGraph:
         self.column = 13 if slot == "TreeMeshes" else 9
         self.row = row
         if slot == "TreeMeshes":
-            return self._edge_trees(original)
+            return self.exclude_water_channel(self._edge_trees(original))
         guild = self.config["guilds"].get(slot)
         if not guild:
-            return original
+            return self.exclude_water_channel(original)
         trees = [self.targets[k] for k in ("trees", "trunk") if k in self.targets]
         targets = [self.targets[k] for k in guild["targets"] if k != "trees" and k in self.targets]
+        if "water_bank" in self.targets and slot in ("FernMeshes", "DeadwoodMeshes"):
+            targets.append(self.targets["water_bank"])
         seed = self.seed + branch["seed"]
         if "trees" in guild["targets"] and trees:
             result = self._woodland(slot, original, draw, guild, trees, targets, seed)
+            result = self.exclude_water_channel(result)
             if slot == "DeadwoodMeshes":
                 self.targets["wood"] = self._node("PCGRandomChoiceSettings", result, fixed_mode=False,
                                                   ratio=self.config["wood_nurse_fraction"], seed=seed + 5)
             return self._grow_cover(result, branch, guild, seed)
         if not targets:
-            return original
+            return self.exclude_water_channel(original)
         guards = [self.targets["local"]]
         if slot == "GrassMeshes":
             guards.append(self.targets["centre"])
@@ -215,4 +225,4 @@ class EcologyGraph:
         spacing = self._distance(candidates, [original], guild["spacing_cm"], boxes=False)
         candidates = self._filter(spacing, .99, True)
         result = self._merge((protected, None), *self._exchange(available, candidates, guild["fraction"], seed))
-        return self._grow_cover(result, branch, guild, seed)
+        return self._grow_cover(self.exclude_water_channel(result), branch, guild, seed)

@@ -71,7 +71,7 @@ def graph(reference, stone=False):
 
 class Materials(unittest.TestCase):
     def test_surface_v2_uses_distant_turf_and_darker_humus(self):
-        self.assertEqual((ground.REFERENCE_GROUND_VERSION, rock.REFERENCE_ROCK_VERSION), ("2", "2"))
+        self.assertEqual((ground.REFERENCE_GROUND_VERSION, rock.REFERENCE_ROCK_VERSION), ("3", "3"))
         self.assertEqual([rules[k] for k in ("EcologyStrength", "HumusStrength", "DampPatchStrength")],
                          [0.95, 0.88, 0.78])
         revised, _ = graph(True)

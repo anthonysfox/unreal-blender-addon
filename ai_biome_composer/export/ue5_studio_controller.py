@@ -532,7 +532,7 @@ def find_numpy_python(candidates: list[str] | None = None) -> str | None:
 def build_native_pack_command(
     py_exe: str, repo_root: str, out_root: str, *, prompt: str = "", preset: str = "",
     resolution: int = 1009, tier: str = "BALANCED", spec_path: str = "", change: str = "",
-    seed: int | None = None, size_m: float | None = None,
+    seed: int | None = None, size_m: float | None = None, pack_options: dict[str, Any] | None = None,
 ) -> list[str]:
     """Command line for ue5_native_pack in a plain (non-Blender) Python. API keys travel by environment only."""
     cmd = [py_exe, "-c", NATIVE_PACK_BOOTSTRAP, str(repo_root).replace("\\", "/"), "--out", str(out_root),
@@ -541,6 +541,8 @@ def build_native_pack_command(
         cmd += ["--seed", str(int(seed))]
     if size_m is not None and float(size_m) > 0:
         cmd += ["--size", str(float(size_m))]
+    if pack_options:
+        cmd += ["--pack-options", json.dumps(pack_options)]
     if spec_path:
         return [*cmd, "--spec", str(spec_path), *(["--change", change.strip()] if change.strip() else [])]
     if prompt.strip():
@@ -2060,6 +2062,7 @@ class StudioSession:
         change: str = "",
         seed: int | None = None,
         on_done: Callable[[str, str], None] | None = None,
+        pack_options: dict[str, Any] | None = None,
     ) -> None:
         """Build a UE5 Landscape Pack in a background Python: the editor's own with NumPy, else Blender's."""
         pipeline = _load_sibling("ue5_build_pipeline.py", "aibiome_build_pipeline_studio")
@@ -2080,6 +2083,7 @@ class StudioSession:
             find_python_fn=find_numpy_python,
             build_cmd_fn=build_native_pack_command,
             env_fn=native_pack_environment,
+            pack_options=pack_options,
         )
 
     def _run_background(self, cmd: list[str], cwd: str, env: dict[str, str], pattern: str,

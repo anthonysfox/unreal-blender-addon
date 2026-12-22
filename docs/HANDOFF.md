@@ -1,79 +1,139 @@
-# AI Biome Composer — P2 Pass 1 handoff
+# AI Biome Composer — Woodland stream handoff
 
-**P2 Pass 1 passed offline checks and built successfully in CodexBuilding on UE 5.9.** Visual sign-off across all five views remains pending until local Fab assets fill six missing slots under `/Game/`. P2 is on `p2-reference-biome` from `main`. P0 and P1 were reviewed and verified in UE 5.9. Read AGENTS.md first.
-Use low-usage mode. Prefer one local check, short failure summaries and targeted
-source lookups. Avoid autonomous review loops and subagents.
+**Resume on `phase4e-woodland-stream`. `reference_clearing_21` is verified in Unreal with one validation warning.** The last promoted baseline is still Phase 4D's `reference_clearing_14`, commit `e0eb488` on `phase4d-cinematic-walkable`.
 
-## P2 Pass 1 scope and verification status
+Read [AGENTS.md](../AGENTS.md) first. Prefer targeted lookups and short failure summaries. Preserve the uncommitted stream changes, including [water_spec.py](../ai_biome_composer/core/water_spec.py) and [test_water_hydrology.py](../tests/test_water_hydrology.py). Module paths below are relative to `ai_biome_composer/`.
 
-- `REFERENCE_CLEARING` uses a 250 × 250 m single tile, 1009 × 1009 heightmap, 6 m height scale and 22 m central clearing. The schema and native CLI cap seeds at 99999, so both the preset and build use **50501**. The native worker may produce a surroundings file, but the reference import disables it in the generated layout.
-- Use `run_reference_biome` for the full reference build. It keeps the P1 contract and uses the existing PCG exclusion corridor for the clearing. Native `crisp_morning` lighting uses 55000 lux, 4800 K, 0.010 fog and 0.15 bloom. P3 validation and capture remain skipped.
-- Only registry packages under `/Game/` are eligible. Targets are 2–3 `TreeMeshes`, 2 `BoulderMeshes`, 1–2 each of `FernMeshes` and `GrassMeshes`, one each of `LitterMeshes` and `LeafMeshes`, and one `Ground` set with matching base color, normal and ORM maps. Selection depends on names, bounds and loadability. Underfilled slots appear in `missing_asset_slots`. Use available variants, omit absent meshes and keep procedural ground when maps are incomplete. No acquisition or baking.
-- **Verification passed offline and in UE 5.9.** `compileall`, `tests/test_reference_biome.py`, `tests/test_build_pipeline.py`, `tests/test_p0_reliability.py` and `tests/test_architecture.py` passed after `tests/test_reference_biome.py` moved `pipe_mod = reference._load_sibling("ue5_build_pipeline")` inside `_run_mock_build` so the test patches `watch_scatter_async` on the active module object.
-  - In `CodexBuilding`, `run_reference_biome` succeeded with seed `50501`, terrain size `250.0` m and `Single Tile`. The recipe retained all five terrain-sampled camera views. `TreeMeshes` resolved to `/Game/AIBiome/BakedTrees/SM_Conifer_Tree_01` and `/Game/AIBiome/BakedTrees/SM_Deciduous_Tree_01`. The build placed the `trunk_contact` anchor.
-  - The build reported six gaps in `missing_asset_slots` without failing. Full visual sign-off across all five views remains pending until local Fab assets under `/Game/` fill `BoulderMeshes`, `FernMeshes`, `GrassMeshes`, `LitterMeshes`, `LeafMeshes` and `Ground`.
+## Where Phase 4E stands
 
-### Windows UE 5.9 verification in CodexBuilding
+**Do not use `reference_clearing_15` to `_18` as evidence.** An audit of `_18` found the landscape flat at 576 cm, five of six cameras underground, no usable water surface and the distant hills restored. The likely cause of the flattening is the Water plugin's brush, added when `WaterBodyRiver` was spawned. Do not save `_18`.
 
-1. From the repository root in PowerShell, recheck the final code once when authorized.
+Validation run `20261221T191907_149706Z` against `_14` is WARN. The only warning is `stream_excavation_m`, 3.08 m against the 3.0 m limit. Wide view 94.7 FPS, `rock_foliage` 101.1 FPS, `stream_bank` 82.9 FPS. No underwater planting in 302,279 instances, and no regression in densities or clearance. `stream_bank` and `wide_establishing` were reviewed: olive water, creek visible, runs off the tile at both ends.
 
-```powershell
-$python = "$HOME/AppData/Local/Python/pythoncore-3.14-64/python.exe"
-& $python -m compileall -q ai_biome_composer tools build_unreal_plugin.py
-& $python -m unittest tests/test_reference_biome.py tests/test_build_pipeline.py tests/test_p0_reliability.py -v
+Changed since `_21`, offline only: the water surface now stops at the tile border, and the reference stream's `max_cut_m` is 3.5.
+
+1. Install, rebuild, validate against `_14`. On PASS, review and promote the new level.
+2. Render the MRQ stills, including `stream_bank`. They have not been rendered for Phase 4E.
+3. Before committing, decide whether to keep the `ue5_fab_wirer.py` change that adds a wet band to rocks in lake biomes.
+
+### Stream implementation
+
+- `core/water_spec.py` defines `REFERENCE_WOODLAND_STREAM`: seed 50501, 4.2 m wide, 0.68 m deep, 0.85 m wet band, `max_cut_m` 3.5.
+- The pack is generated once. `run_reference_biome` sends `pack_options` to `ue5_native_pack.py`, which carves the channel, exports the stream metadata and height samples, and omits surroundings. A requested stream missing from the pack fails the build.
+- `export/ue5_water.py` computes one never-rising water line, in whichever direction needs less digging, and widens the banks where the cut is deep. The same heights drive the carve, the water mesh and validation. The reference route was chosen on the seed 50501 terrain for the least digging. Offline, the water sits 0.25 m below natural ground on average near the clearing (0.61 m at worst), with 2.3 to 3.6 m banks; the deepest cut anywhere on the tile is 1.65 m.
+- The water is one ribbon static mesh with Single Layer Water. `WaterBodyRiver`, `WaterZone` and the Water plugin are not used.
+- Stream builds use `M_AIBiome_Ground_Phase4E` v1 and `M_AIBiome_GroundedRock_Phase4E` v1. The Phase 4D graphs and the locked v5 and v6 masters are unchanged. Early 4E builds overwrote the two Phase 4D material assets in CodexBuilding, so both are now v3 with the v2 graph. A `water=False` build restores them; do that before comparing against `_14`.
+
+## Verified Phase 4D baseline
+
+The promoted `walkable_cinematic` report for **`reference_clearing_14` passed 28/28 gates**. It used `REFERENCE_CLEARING`, seed 50501, a 250 m single tile, a 1009 × 1009 heightmap, a 22 m clearing radius and `crisp_morning` lighting. The earlier six missing asset slots were resolved. All eight mesh slots were active, with no missing slots, Megaplant leaks, shader errors or deep penetrations in the hero and sampled boulder checks.
+
+| Foreground editor view | FPS | Frame time |
+|---|---:|---:|
+| `wide_establishing` | 94.18 | 10.62 ms |
+| `rock_foliage` | 106.55 | 9.39 ms |
+
+These timings measure foreground Game View cadence. MRQ runs separately. The walkable target is **at least 45 FPS**. The profile warns from 30 to below 45 FPS and fails below 30 FPS. The legacy `realtime_strict` profile retains its tighter regression tolerances.
+
+- **Groundcover** — 307,565 instances, including 199,115 grass and 61,516 ferns. Median heights were 48.75 cm and 33.82 cm respectively. No shrubs occupied the central 10 m or the 5 m rock camera survey.
+- **Materials** — `M_AIBiome_Ground_Phase4D` v2 measured 934 pixel and 147 vertex instructions. `M_AIBiome_GroundedRock_Phase4D` v2 measured 864 and 153. The ground uses meadow and woodland color matching. The rock keeps the scanned normals and slope-masked contact seam.
+- **Cameras** — The five terrain-relative views use a 36 × 24 mm filmback and manual anchor focus. Lenses are 24 mm wide, 35 mm canopy, 40 mm edge and 50 mm for both close-ups. Phase 4E adds `stream_bank` at 38 mm and f/4.
+- **Rendering** — The isolated MRQ queue uses eight spatial samples, one temporal sample and 32 engine and render warmup frames each. LOD0, Nanite detail, shadows and Lumen overrides belong in MRQ. Keep the realtime PCG cull distances and instance LOD scales separate.
+
+The following paths are relative to CodexBuilding's `Saved/AIBiome/validation/`. The files live outside Git.
+
+| Evidence | Path |
+|---|---|
+| Locked comparison report | `baselines/reference_clearing_14.json` |
+| Original report and viewport captures | `20261221T162014_903570Z/` |
+| Five 4K MRQ stills | `20261221T162014_903570Z_4k/mrq/` |
+
+## CodexBuilding workflow
+
+Use **Window → Output Log → Python**. Run each line separately. In **Cmd** mode, prefix each line with `py `. Wait for each asynchronous operation to finish before starting the next.
+
+### Inspect the open level without rebuilding
+
+```python
+import unreal
+from ai_biome_composer.export.ue5_studio_controller import StudioSession
+slug = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world().get_name()
+recipe = StudioSession(slug).read_recipe(slug) or {}
+water = recipe.get("water") or {}
+spawn = water.get("spawn") or {}
+print(slug, recipe.get("seed"), [v["id"] for v in recipe.get("cameras", [])])
+print(spawn.get("spawned"), spawn.get("mode"), water.get("max_cut_m"), len(water.get("water_z_samples_cm", [])))
 ```
 
-2. After both checks pass, close CodexBuilding and install the Python plugin from the same PowerShell session.
+### Validate and compare
+
+Use an unpiloted realtime Lit perspective viewport. Keep Unreal in the foreground and avoid moving the camera during capture. The function returns a folder immediately. Wait for the completion log and `report.json`, then review `summary.md` and `diff.json` for absolute gates and baseline differences.
+
+```python
+import unreal
+from pathlib import Path
+from ai_biome_composer.export.ue5_reference_validation import run_reference_validation
+root = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())) / "AIBiome" / "validation"
+run = run_reference_validation(profile="walkable_cinematic", baseline=root / "baselines" / "reference_clearing_14.json")
+print(run)
+```
+
+### Render stills
+
+Enable Movie Render Queue and Sequencer Scripting. The runner creates or updates named CineCamera actors and generated one-frame sequences. Use the completed validation run's name for 1080p. The optional 4K batch uses a separate folder. Wait for the first queue to finish before starting the second. Existing nonempty output folders are protected.
+
+```python
+from ai_biome_composer.export.ue5_cinematic_render import render_reference_stills
+render_reference_stills(run_id=run.name)
+render_reference_stills(run_id=run.name + "_4k", resolution="4k")
+```
+
+### Build a fresh level only when needed
+
+Save pending work and wait for the Asset Registry scan. Phase 4E defaults to a stream. Pass `water=False` for a dry control. The committed Phase 4D entry point takes no `water` argument. Each build creates a new slug and generated assets. Wait for `save_recipe` before reading the result, then repeat the inspection with the new level open.
+
+```python
+from ai_biome_composer.export.ue5_reference_biome import run_reference_biome
+results = []
+job = run_reference_biome(water=True, on_done=results.append)
+```
+
+After completion, check the build status before running validation.
+
+```python
+result = results[-1]
+print(result["job_id"] == job, result["status"], result["missing_asset_slots"], result.get("failed_stage"), result.get("error"))
+```
+
+## Offline checks and installation
+
+Run from the repository root in PowerShell when requested. The default Windows Python lacked NumPy during Phase 4D. The installed Blender 5.3 Python includes it for the native terrain and packaging tests.
+
+```powershell
+$python = "C:/Program Files/Blender Foundation/Blender 5.3/5.3/python/bin/python.exe"
+& $python -m compileall -q ai_biome_composer tools build_unreal_plugin.py
+& $python -m unittest tests/test_water_hydrology.py tests/test_reference_biome.py tests/test_spatial_ecology.py tests/test_reference_material_ecology.py tests/test_reference_validation.py tests/test_cinematic_render.py -v
+& $python -m unittest discover -s tests
+```
+
+Phase 4D `compileall` passed. Full discovery ran 327 tests with 323 passes, three failures and one skip. Two failures in `test_addon.py` concern the 12-versus-13 preset count and the Studio preset list excluding `REFERENCE_CLEARING`. The third in `test_season_engine.py` compares the identity of `match_biome_id` across imports. These results predate the stream changes.
+
+To install the current working tree, close CodexBuilding first. This replaces the project's plugin copy.
 
 ```powershell
 & $python build_unreal_plugin.py --install "$HOME/OneDrive/Documents/Unreal Projects/CodexBuilding"
 ```
 
-3. Open CodexBuilding in UE 5.9 Win64. Save pending work and wait for the Asset Registry scan to finish. The next step creates a fresh level and generated assets under `/Game/AIBiome/`. In **Output Log → Python**, enter each line separately.
-
-```python
-from ai_biome_composer.export.ue5_reference_biome import run_reference_biome
-from ai_biome_composer.export.ue5_studio_controller import StudioSession
-p2_session, p2_results = StudioSession(), []
-p2_job = run_reference_biome(p2_session, on_done=p2_results.append, on_stage=lambda stage, ctx: print(stage))
-```
-
-4. Keep the level open and let Slate advance through `save_recipe`. After completion, inspect the result. If the build stops early, inspect `failed_stage` and `error` before continuing.
-
-```python
-p2 = p2_results[-1]
-print(p2["job_id"] == p2_job, p2["status"], p2["missing_asset_slots"], p2.get("failed_stage"), p2.get("error"))
-print(p2_session.slug, p2["validation"], p2["preview"])
-```
-
-5. For `succeeded`, reopen the generated level in `/Game/AIBiome/Levels/` using the printed slug. Read the persisted recipe and inspect its five views. Confirm seed 50501, size 250, Single Tile, local package paths and no split ground-detail volume. If all meshes are absent, expect no scatter volume. Record any gaps before judging visual quality.
-
-```python
-r = p2_session.read_recipe(p2_session.slug)
-print(r["seed"], r["spec"]["terrain"]["size"], r["world_size"], r["assets"], r["placements"])
-print([(v["id"], v["position_cm"], v["look_at_cm"], v["focal_length_mm"]) for v in r["cameras"]])
-```
-
-6. For manual framing, use a temporary CineCameraActor with 36 mm sensor width. Set its location to each `position_cm`, aim at `look_at_cm` with zero roll and apply the printed focal length. Pilot it to inspect the wide silhouette, canopy opening, forest edge, trunk contact and rock seating with layered foliage. The last two subjects should exist only when their respective slots resolved. Remove the temporary camera before saving. No automated captures, PVE library expansion, micro-detail pass, spatial ecology or MCP registration in this pass.
-
-## P1 summary (verified)
-
-- Added `ai_biome_composer/export/ue5_build_pipeline.py` with the 10-stage linear coordinator (`preflight -> resolve -> generate_pack -> import_landscape -> materials_and_season -> pcg_scatter -> lighting -> validate -> preview -> save_recipe`), explicit async continuation chaining (never blocking Game Thread), mid-run level-change and superseded-job guards, pluggable no-op `validate`/`preview` hooks for P3, and compact result dict (`job_id`, `status`, `validation`, `missing_asset_slots`, `preview`, `recipe`, plus optional `failed_stage`/`error` on failure without overwriting previously saved recipes).
-- Delegated `StudioSession.generate_pack_async`, `prepare_scatter`, `watch_scatter`, and `auto_discover_and_scatter` in `ue5_studio_controller.py`, plus `StudioUI._import_new` and `_plant_new` in `ue5_studio_ui.py`, to `ue5_build_pipeline.py` as thin wrappers while keeping UI widget state on `StudioUI` and preserving all P0 reliability fixes.
-- Added offline unit tests in `tests/test_build_pipeline.py` and updated `docs/REPO_MAP.md`.
-
-## Current setup
+## Editor setup and earlier verification
 
 - UE 5.9.0-61469031 on Win64, project `~/OneDrive/Documents/Unreal Projects/CodexBuilding`.
-- Unreal MCP starts at `http://127.0.0.1:8001/mcp`. Port 8000 belongs to Blender.
-  The repository bridge still defaults to 8000, so supply 8001 explicitly when using it directly.
+- Unreal MCP and `tools/unreal_mcp_bridge.py` use `http://127.0.0.1:8001/mcp`. Port 8000 belongs to Blender.
 - Project plugin installed in `Plugins/AIBiomeComposer`. The editor installed NumPy 2.5.5.
   PVE and experimental Nanite Foliage are enabled. Both assembly and voxel support returned true.
   Ultra Dynamic Sky is absent. Native lighting is available.
-- Preserve local work. Studio, critique, sky and PVE fixes were
-  synced to the installed plugin. An earlier targeted offline run passed 113 tests.
+- The P1 coordinator in `export/ue5_build_pipeline.py` runs asynchronously and guards against level changes and superseded jobs. Its reference build ends at `save_recipe`. Run validation and MRQ separately after it succeeds.
 
-## Recheck locally
+### Optional P0 diagnostics
 
 Run from the repository root with CodexBuilding open and idle. Use Python 3.10+.
 If the Windows Python alias fails, use `& "$HOME/AppData/Local/Python/pythoncore-3.14-64/python.exe"`
@@ -93,11 +153,9 @@ Exit codes are 0 for success, 1 for failed checks and 2 for setup or connection 
 The script reads only new matching records from the project log. Use `--project` for
 a different project directory and `--url` for a different loopback MCP endpoint.
 
-## P0 verification results
+### Historical P0 results
 
-The user authorized Unreal-generated P0 test assets in
-`/Game/AIBiome/` and its corresponding external actor and object folders only.
-Preserve unsaved work. Keep paid acquisition and external vision requests out of tests.
+The P0 checks used `/Game/AIBiome/` and its corresponding external actor and object folders. Preserve unsaved work. Keep paid acquisition and external vision requests out of tests.
 
 - Studio compiled and bound. Both PVE sample trees baked. A fresh Alpine Lake
   import saved its recipe and applied the season without manual recovery.

@@ -429,7 +429,7 @@ class TestFlightWeatherAndSurroundings(unittest.TestCase):
 
     def test_water_graph_v5_and_ui_v9_controls(self):
         water = load("ue5_water")
-        self.assertEqual(water.GRAPH_VERSION, "5")
+        self.assertEqual(water.GRAPH_VERSION, "6")
         self.assertGreater(water.DEFAULT_FLOW_SPEED_CM_S, 0.0)
         self.assertGreater(water.DEFAULT_FOAM_STRENGTH, 0.0)
         self.assertGreater(water.DEFAULT_FOAM_DEPTH_CM, 0.0)

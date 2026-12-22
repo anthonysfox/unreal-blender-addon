@@ -313,10 +313,11 @@ class ReferenceBiomeTests(unittest.TestCase):
 
     def test_pipeline_with_and_without_scatter(self):
         for available in (False, True):
-            with self.subTest(available=available):
-                self._run_mock_build(available)
+            for water in (False, True):
+                with self.subTest(available=available, water=water):
+                    self._run_mock_build(available, water)
 
-    def _run_mock_build(self, available):
+    def _run_mock_build(self, available, water):
         ue = Mock()
         ue.EditorAssetLibrary.does_directory_exist.return_value = False
         ue.EditorAssetLibrary.does_asset_exist.return_value = False
@@ -332,17 +333,25 @@ class ReferenceBiomeTests(unittest.TestCase):
         rocks = reference._load_sibling("ue5_rock_placement")
         pipe_mod = reference._load_sibling("ue5_build_pipeline")
         heights = rocks.HeightField((-12500, -12500), (25000, 25000), (2, 2), [100] * 4)
+        water_mod = reference._load_sibling("ue5_water")
+        if water:   # the mock landscape is flat at 100 cm
+            spec_w = reference.REFERENCE_WOODLAND_STREAM
+            creek = water_mod.generate_creek_path(spec_w, 250.0, num_samples=15)
+            layout["height_samples"] = [[0.0, 0.0, 1.0]]
+            layout["stream"] = {"spec": spec_w.to_dict(), "creek_path": creek,
+                                "water_z_samples_m": [0.8] * 15, "cut_exceeded": False}
         results, stages = [], []
         with (patch.dict(sys.modules, unreal=ue),
               patch.object(importer, "load_layout", return_value=layout),
-              patch.object(importer, "run", return_value={}),
+              patch.object(importer, "run", return_value={}) as imported,
+              patch.object(water_mod, "spawn_stream", return_value={"spawned": True}) as spawn,
               patch.object(reference, "_project_palette", return_value=palette),
               patch.object(wirer, "find_landscape", return_value=(Mock(), "reference_clearing")),
               patch.object(wirer, "wire_scatter", return_value={}) as wire,
               patch.object(rocks, "read_heights", return_value=heights),
               patch.object(reference, "_lighting", lambda ctx: {}),
               patch.object(pipe_mod, "watch_scatter_async") as watch):
-            job = reference.run_reference_biome(session, on_done=results.append,
+            job = reference.run_reference_biome(session, water=water, on_done=results.append,
                                                 on_stage=lambda stage, ctx: stages.append(stage))
             if available:
                 self.assertFalse(results)
@@ -356,6 +365,12 @@ class ReferenceBiomeTests(unittest.TestCase):
         self.assertEqual(result["status"], "succeeded", result.get("error"))
         self.assertEqual(result["job_id"], job)
         self.assertEqual(stages, list(pipeline.PIPELINE_STAGES))
+        options = session.generate_pack_async.call_args.kwargs["pack_options"]
+        self.assertEqual((options["surroundings"], "water_spec" in options), (False, water))
+        self.assertEqual(imported.call_args.kwargs["stream_materials"], water)
+        self.assertEqual(spawn.call_count, int(water))
+        if water:
+            self.assertEqual(spawn.call_args.args[5], [80.0] * 15)
         self.assertEqual(result["missing_asset_slots"], palette["missing"])
         self.assertTrue(result["preview"]["skipped"] and result["validation"]["skipped"])
         request = session.generate_pack_async.call_args.kwargs

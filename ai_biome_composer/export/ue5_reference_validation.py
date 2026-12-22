@@ -20,8 +20,10 @@ def _views(recipe):
     if recipe.get("preset") != reference.PRESET:
         raise ValueError("Expected a saved REFERENCE_CLEARING recipe")
     saved = {v["id"]: v for v in recipe["cameras"]}
+    water = recipe.get("water")
+    canonical = reference.reference_cameras(water=water if (water or "stream_bank" in saved) else None)
     views = {}
-    for view in reference.reference_cameras():
+    for view in canonical:
         old = saved[view["id"]]
         if any(old[k] != v for k, v in view.items()):
             raise ValueError("Camera recipe differs from canonical " + view["id"])
@@ -131,6 +133,34 @@ def _shaders(ue, landscape, rocks):
     return result
 
 
+def _scene_integrity(ue, slug, landscape, views, recipe, centre):
+    """Look at what was actually built, not only at the recipe."""
+    from .ue5_rock_placement import read_heights
+
+    wmod = reference._load_sibling("ue5_water")
+    heights = read_heights(ue, landscape)
+    samples = recipe.get("terrain_samples_m")
+    actors = {a.get_actor_label(): a
+              for a in ue.get_editor_subsystem(ue.EditorActorSubsystem).get_all_level_actors()}
+    result = {
+        "terrain_error_cm": round(wmod.terrain_error_cm(samples, heights, centre), 2) if samples else None,
+        "cameras_below_ground": sorted(
+            name for name, v in views.items()
+            if v["position_cm"][2] < heights(*v["position_cm"][:2]) + 20),
+        "surroundings": sorted(label for label in actors if label.endswith("_Surroundings")),
+        "water_requested": bool(recipe.get("water_requested")),
+    }
+    water = recipe.get("water") or {}
+    if result["water_requested"] and water.get("creek_path") and water.get("water_z_samples_cm"):
+        actor = actors.get(wmod.stream_label(slug))
+        stream = wmod.evaluate_stream_geometry(water["creek_path"], water["spec"], water["water_z_samples_cm"],
+                                               heights, centre_cm=centre)
+        stream.update(mesh_present=bool(actor and actor.static_mesh_component.get_editor_property("static_mesh")),
+                      max_cut_m=water.get("max_cut_m"), cut_exceeded=bool(water.get("cut_exceeded")))
+        result["stream"] = stream
+    return result
+
+
 def _rock(transform, box):
     centre = transform.transform_location((box.min + box.max) * .5)
     scale = transform.scale3d
@@ -138,7 +168,7 @@ def _rock(transform, box):
     return centre.x, centre.y, radius
 
 
-def _inspect(ue, slug, assets, views, report):
+def _inspect(ue, slug, assets, views, report, *, water=None, recipe=None):
     from .ue5_fab_wirer import find_landscape
 
     landscape, _ = find_landscape(ue, slug)
@@ -149,6 +179,8 @@ def _inspect(ue, slug, assets, views, report):
     counts = {slot: dict(tile=0, local=0) for slot in slots}
     heights = {"GrassMeshes": [], "FernMeshes": []}
     plants, hero, rocks, spawned = [], [], [], set()
+    water_instances = []
+    check_water = bool(water and water.get("creek_path") and water.get("water_z_samples_cm"))
     v = views["rock_foliage"]
     x, y = v["position_cm"][:2]
     cx, cy = (p - 100 * m for p, m in zip((x, y), v["position_m"]))
@@ -185,6 +217,8 @@ def _inspect(ue, slug, assets, views, report):
                     continue
                 counts[slot]["tile"] += 1
                 survey.add(slot, p.x, p.y)
+                if check_water:
+                    water_instances.append((slot, p.x, p.y, p.z))
                 counts[slot]["local"] += (p.x - x)**2 + (p.y - y)**2 <= 500**2
                 if slot in heights:
                     heights[slot].append(abs(t.scale3d.z) * (box.max.z - box.min.z))
@@ -192,6 +226,13 @@ def _inspect(ue, slug, assets, views, report):
                 elif slot == "BoulderMeshes":
                     rocks.append(_rock(t, box))
     report["spatial"] = yield from survey.measure()
+    if check_water:
+        wmod = reference._load_sibling("ue5_water")
+        report["water_integrity"] = wmod.evaluate_water_integrity(
+            water_instances, water["creek_path"], water["spec"],
+            water["water_z_samples_cm"], centre_cm=(cx, cy))
+    if recipe and (recipe.get("terrain_samples_m") or recipe.get("water_requested")):
+        report["scene_integrity"] = _scene_integrity(ue, slug, landscape, views, recipe, (cx, cy))
     report.update(missing_asset_slots=missing, megaplant_selected=selected, megaplant_spawned=sorted(spawned),
                   shaders=_shaders(ue, landscape, rock_materials), slots={}, clearance={})
     for slot, scopes in counts.items():
@@ -253,8 +294,11 @@ def _passes(ue, editor, key, folder, recipe, report):
                     raise RuntimeError("Viewport changed during capture")
                 if task and task.is_task_done() and _png_ready(path):
                     break
-        yield from _inspect(ue, report["slug"], recipe["assets"], views, report)
-        for name in reports.TIMED:
+        yield from _inspect(ue, report["slug"], recipe["assets"], views, report, water=recipe.get("water"), recipe=recipe)
+        timed_views = list(reports.TIMED)
+        if "stream_bank" in views and "stream_bank" not in timed_views:
+            timed_views.append("stream_bank")
+        for name in timed_views:
             stable = yield from _settle(ue, editor, key, views[name])
             start, frames = time.perf_counter(), 0
             while True:

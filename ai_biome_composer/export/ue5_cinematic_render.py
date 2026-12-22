@@ -9,6 +9,7 @@ from . import ue5_reference_validation as validation
 
 APERTURES = {"wide_establishing": 8.0, "clearing_canopy": 8.0, "forest_edge": 5.6,
              "trunk_contact": 3.5, "rock_foliage": 4.0}
+WATER_APERTURES = {"stream_bank": 4.0}
 RESOLUTIONS = {"1080p": (1920, 1080), "4k": (3840, 2160)}
 SAMPLES = dict(spatial_sample_count=8, temporal_sample_count=1, engine_warm_up_count=32,
                render_warm_up_count=32, render_warm_up_frames=True, use_camera_cut_for_warm_up=False)
@@ -48,7 +49,8 @@ def camera_plans(recipe):
         distance = math.dist(view["position_cm"], view["look_at_cm"])
         if not math.isfinite(distance) or distance <= 0:
             raise ValueError(f"Invalid focus anchor for {name}")
-        plans[name] = dict(view, focus_cm=distance, aperture=APERTURES[name], sensor_height_mm=24.0)
+        aperture = APERTURES.get(name, WATER_APERTURES.get(name, 4.0))
+        plans[name] = dict(view, focus_cm=distance, aperture=aperture, sensor_height_mm=24.0)
     return plans
 
 

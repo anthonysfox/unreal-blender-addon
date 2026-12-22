@@ -53,7 +53,10 @@ ACTIVE_INSTANCE_NAME = "MI_AIBiome_Landscape_Active"
 GROUND_MATERIAL_NAME = "M_AIBiome_Ground"   # what biomes made in the Studio tab use; the one above stays as it is
 GROUND_BUILD_VERSION = "5"   # Independent scale for the second surface's larger sample.
 REFERENCE_GROUND_NAME = "M_AIBiome_Ground_Phase4D"
-REFERENCE_GROUND_VERSION = "2"
+REFERENCE_GROUND_VERSION = "3"   # 3: same graph as 2, rebuilds assets overwritten by early 4E builds
+# Wet-shoreline variant, under its own name so Phase 4D levels keep their material.
+STREAM_GROUND_NAME = "M_AIBiome_Ground_Phase4E"
+STREAM_GROUND_VERSION = "1"
 MEADOW_TURF = (0.92, 1.08, 0.53)
 WOODLAND_MOSS = (0.47, 0.69, 0.32)
 ECOLOGY_MASKS = {"clearing": "Mask_Clearing", "curvature": "Mask_Curvature"}
@@ -894,7 +897,7 @@ def _surface_response(g, uv, moisture, flow, ragged, distance):
     return leaves, tint, blend, g.mul(g.mul(wet, strength, 16), 0.18, 17)
 
 
-def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any], ecology=None) -> int:
+def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any], ecology=None, stream=False) -> int:
     """The material of generated landscapes: the same layers, masks and parameters as the master, better shaded."""
     g = _Graph(unreal, material, defaults)
     world = g.node("MaterialExpressionWorldPosition", 0)
@@ -930,6 +933,9 @@ def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any], ecology=
         leaves, tint, blend, soften = _surface_response(g, uv, m_moist, m_flow, ragged, f["off"])
         amount = g.sat(g.add(amount, leaves, 14), 15)
     share = g.sat(g.add(g.mul(g.sub(ragged, g.sub(1.0, amount, 4), 5), 4.0, 6), 0.5, 7), 8)
+    if stream:
+        # Suppress dry fallen-leaf secondary layer (GroundB) inside the wet creek bed so it doesn't tile underwater.
+        share = g.mul(share, g.sub(1.0, g.mul(m_shore, 0.85, 8), 8), 9)
     for key in ("bc", "n", "r", "ao"):
         soil[key] = g.switch(g.lerp(soil[key], second[key], share, 12), soil[key], 12, name=GROUND_BLEND_SWITCH)
     soil["bc"] = covered(g, f, g.mul(soil["bc"], variation, 12), 13)
@@ -943,8 +949,16 @@ def _build_ground(unreal: Any, material: Any, defaults: dict[str, Any], ecology=
     rock_mix = g.sat(g.add(slope_t, g.mul(m_talus, g.param("TalusBlendStrength"), 9), 10), 10)
     for key in ("bc", "n", "r", "ao", "h"):
         v = g.lerp(layers["Ground"][key], layers["Cliff"][key], rock_mix, 14)
-        mix[key] = g.lerp(g.lerp(v, layers["Path"][key], m_path, 15), layers["Shoreline"][key], m_shore, 16)
-    wet = g.mul(m_shore, g.param("ShorelineWetness"), 12)
+        base_mix = g.lerp(v, layers["Path"][key], m_path, 15)
+        # Beside a stream the Shoreline layer is unwired: keep the textured forest floor and let
+        # Mask_Shoreline darken and polish it instead of painting a flat sand tint.
+        mix[key] = base_mix if stream else g.lerp(base_mix, layers["Shoreline"][key], m_shore, 16)
+    if stream:
+        # Organic ragged wet-shoreline transition driven by Mask_Shoreline (water_proximity) + existing ragged noise.
+        wet_edge = g.sat(g.add(m_shore, g.mul(g.sub(ragged, 0.5, 11), g.mul(m_shore, 0.45, 11), 12), 12), 12)
+        wet = g.mul(wet_edge, g.param("ShorelineWetness"), 13)
+    else:
+        wet = g.mul(m_shore, g.param("ShorelineWetness"), 12)
     damp_mask = g.sat(g.add(m_moist, g.mul(m_flow, g.param("FlowWetnessStrength"), 11), 12), 12)
     damp = g.mul(g.lerp(1.0, g.param("WetDarkenFactor"), wet, 13), g.lerp(1.0, g.param("MoistureDarken"), damp_mask, 13), 14)
     rough = g.max(g.mul(mix["r"], g.lerp(1.0, g.param("MoistureRoughnessMult"), damp_mask, 13), 17), g.param("DryRoughnessMin"), 18)
@@ -966,18 +980,20 @@ def ensure_ground_material(unreal: Any, defaults: dict[str, Any] | None = None, 
     return _ensure_ground(unreal, defaults, force, GROUND_MATERIAL_NAME, GROUND_BUILD_VERSION, None)[0]
 
 
-def ensure_reference_ground(unreal, defaults, ecology, force=False):
-    return _ensure_ground(unreal, defaults, force, REFERENCE_GROUND_NAME, REFERENCE_GROUND_VERSION, ecology)
+def ensure_reference_ground(unreal, defaults, ecology, force=False, stream=False):
+    name, version = ((STREAM_GROUND_NAME, STREAM_GROUND_VERSION) if stream
+                     else (REFERENCE_GROUND_NAME, REFERENCE_GROUND_VERSION))
+    return _ensure_ground(unreal, defaults, force, name, version, ecology, stream)
 
 
-def _ensure_ground(unreal, defaults, force, name, version, ecology):
+def _ensure_ground(unreal, defaults, force, name, version, ecology, stream=False):
     eal, mel = unreal.EditorAssetLibrary, unreal.MaterialEditingLibrary
     mat, created = _get_or_create(unreal, name, unreal.Material, unreal.MaterialFactoryNew())
     if not created and not force and eal.get_metadata_tag(mat, VERSION_TAG) == version:
         return mat, False
     mel.delete_all_material_expressions(mat)
     configure_tessellation(unreal, mat)
-    count = _build_ground(unreal, mat, defaults or ensure_default_textures(unreal), ecology)
+    count = _build_ground(unreal, mat, defaults or ensure_default_textures(unreal), ecology, stream)
     errors = list(mel.recompile_material(mat) or []) if ecology else compile_errors(unreal, mat)
     LAST_COMPILE_ERRORS[:] = errors
     if ecology and (errors or mel.get_material_error_expressions(mat)):

@@ -450,7 +450,8 @@ def _spawn_markers(unreal: Any, plan: dict[str, Any]) -> int:
 def run(pack_dir: Path | str | None = None, *, material: str | None = None, replace: bool = True,
         water: bool = True, camera: bool = True, markers: bool = True, pilot: bool = True,
         lighting: bool = True, rebuild_material: bool = False, slug: str | None = None,
-        clear_slugs: list[str] | None = None, surface_ecology: dict[str, float] | None = None) -> dict[str, Any]:
+        clear_slugs: list[str] | None = None, surface_ecology: dict[str, float] | None = None,
+        stream_materials: bool = False) -> dict[str, Any]:
     """Import a pack. ``clear_slugs`` also removes other biomes from the open level."""
     import unreal
 
@@ -477,7 +478,8 @@ def run(pack_dir: Path | str | None = None, *, material: str | None = None, repl
             missing = mask_params.keys() - plan["masks"].keys()
             if missing:
                 raise PackError(f"Missing reference terrain masks: {sorted(missing)}")
-            master, rebuilt = mat_mod.ensure_reference_ground(unreal, defaults, surface_ecology, rebuild_material)
+            master, rebuilt = mat_mod.ensure_reference_ground(
+                unreal, defaults, surface_ecology, rebuild_material, stream=stream_materials)
             instance = mat_mod.ensure_biome_instance(unreal, master, plan["slug"], reference=True)
         else:
             master, rebuilt = mat_mod.build_master_material(unreal, defaults, force=rebuild_material)

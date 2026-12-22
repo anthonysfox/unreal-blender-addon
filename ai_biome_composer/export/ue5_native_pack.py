@@ -19,6 +19,8 @@ from ..core.presets import BUILTIN_PRESETS, get_builtin_preset
 from ..core.schema import BiomeSpec
 from ..core.surroundings import build_surroundings, encode_surroundings, tree_spots
 from ..core.terrain_heightfield import generate_biome_heightfield
+from ..core.water_spec import WaterSpec
+from .ue5_water import carve_creek_into_heightfield, generate_creek_path
 from .ue5_format import (
     UE5_DEFAULT_RESOLUTION,
     blender_camera_vectors_to_ue5_rotator,
@@ -153,6 +155,9 @@ def export_native_ue5_pack(
     *,
     resolution: int = UE5_DEFAULT_RESOLUTION,
     performance_tier: str = "BALANCED",
+    water_spec: WaterSpec | dict[str, Any] | None = None,
+    avoid_points_m: tuple[tuple[float, float, float], ...] | list[tuple[float, float, float]] = (),
+    surroundings: bool = True,
 ) -> dict[str, Any]:
     """Generate and write a complete UE5 Landscape & Mask pack directly in Python/NumPy without Blender."""
     res = validate_ue5_resolution(resolution)
@@ -160,6 +165,22 @@ def export_native_ue5_pack(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     hf = generate_biome_heightfield(spec, performance_tier=performance_tier)
+    stream_meta: dict[str, Any] | None = None
+    ws = WaterSpec.from_dict(water_spec) if water_spec is not None else WaterSpec(kind="none")
+    if ws.is_active:
+        creek_path = generate_creek_path(ws, float(spec.terrain.size), avoid_points_m=avoid_points_m)
+        carved = carve_creek_into_heightfield(hf["xs"], hf["ys"], hf["z"], ws, creek_path, ys_is_blender=True)
+        hf["z"] = carved["z"]
+        hf["masks"]["water_proximity"] = carved["water_proximity"]
+        hf["masks"]["shoreline"] = np.maximum(hf["masks"]["shoreline"], carved["water_proximity"])
+        stream_meta = {
+            "spec": ws.to_dict(),
+            "creek_path": carved["creek_path"],   # oriented downstream, with bank widths
+            "max_cut_m": carved["max_cut_m"],
+            "cut_exceeded": carved["cut_exceeded"],
+            "water_z_samples_m": carved["water_z_samples_m"],
+            "mean_water_z_m": carved["mean_water_z_m"],
+        }
     gx, gy = np.meshgrid(hf["xs"], hf["ys"])
     fields = {"z": hf["z"], **hf["masks"]}
     lattice = build_source_lattice(gx.ravel(), gy.ravel(), {k: v.ravel() for k, v in fields.items()})
@@ -179,7 +200,10 @@ def export_native_ue5_pack(
     cell_x = (x_max - x_min) / (res - 1)
     cell_y = (y_max - y_min) / (res - 1)
     masks_meta: dict[str, Any] = {}
-    for stem in ("path", "shoreline", "clearing", "slope", "moisture", "flow", "talus", "wear", "curvature"):
+    mask_stems = ["path", "shoreline", "clearing", "slope", "moisture", "flow", "talus", "wear", "curvature"]
+    if "water_proximity" in grids:
+        mask_stems.append("water_proximity")
+    for stem in mask_stems:
         if stem == "slope":
             mask = np.clip(slope_degrees_from_heightfield(z_grid, cell_x, cell_y) / SLOPE_MASK_MAX_DEG, 0.0, 1.0)
         else:
@@ -189,7 +213,7 @@ def export_native_ue5_pack(
         files[f"mask_{stem}"] = mask_path.name
         masks_meta[stem] = {"file": mask_path.name, "bit_depth": 8, "source_present": True}
 
-    hills = build_surroundings(spec, z_grid, water_z)
+    hills = build_surroundings(spec, z_grid, water_z) if surroundings else None
     if hills is not None:
         hills_path = out_dir / "surroundings.bin"
         hills_path.write_bytes(encode_surroundings(hills, tree_spots(spec, hills, water_z)))
@@ -214,6 +238,8 @@ def export_native_ue5_pack(
             "level_z_m": float(water_z),
             "level_z_cm": float(water_z) * 100.0,
         },
+        "stream": stream_meta,
+        "height_samples": _height_samples(z_grid, x_min, x_max, y_min, y_max),
         "surroundings": None if hills is None else {"file": "surroundings.bin"},
         "splines": _build_splines_payload(spec, hf),
         "hero_clearing": _build_clearing_payload(spec, hf),
@@ -232,6 +258,16 @@ def export_native_ue5_pack(
     return {"output_dir": str(out_dir), "files": files, "landscape": settings, "layout_path": str(layout_path)}
 
 
+def _height_samples(z_grid: Any, x_min: float, x_max: float, y_min: float, y_max: float,
+                    count: int = 9) -> list[list[float]]:
+    """``[x_m, y_m (Unreal, +Y south), z_m]`` at evenly spread heightmap vertices, to check the built terrain."""
+    res = z_grid.shape[0]
+    xs, rows = np.linspace(x_min, x_max, res), np.linspace(y_max, y_min, res)
+    picks = [int(round(i)) for i in np.linspace(0, res - 1, count)]
+    return [[round(float(xs[c]), 4), round(float(-rows[r]), 4), round(float(z_grid[r, c]), 4)]
+            for r in picks for c in picks]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate a UE5 Landscape & Mask pack without Blender.")
     src = parser.add_mutually_exclusive_group(required=True)
@@ -245,6 +281,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, help="Use this terrain seed instead of the spec's own")
     parser.add_argument("--change", help="With --spec: ask the AI to change the biome this way first")
     parser.add_argument("--size", type=float, help="Override terrain size in meters (e.g. 1000 for 1 km)")
+    parser.add_argument("--pack-options", default="", help="JSON: water_spec, avoid_points_m, surroundings")
     args = parser.parse_args(argv)
     if args.change and not args.spec:
         parser.error("--change needs --spec")
@@ -274,7 +311,8 @@ def main(argv: list[str] | None = None) -> int:
                     break
 
     pack_dir = Path(args.out) / slugify_biome_name(spec.biome_name)
-    summary = export_native_ue5_pack(spec, pack_dir, resolution=args.res, performance_tier=args.tier)
+    options = json.loads(args.pack_options) if args.pack_options else {}
+    summary = export_native_ue5_pack(spec, pack_dir, resolution=args.res, performance_tier=args.tier, **options)
     print(f"Exported native UE5 pack -> {summary['output_dir']}")
     return 0
 

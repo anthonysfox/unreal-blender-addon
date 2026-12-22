@@ -78,6 +78,37 @@ def evaluate_gates(report, profile=None):
         fps, ms = timing.get("fps", 0), timing.get("ms", 0)
         gate(name, fps, f"valid reciprocal ms/FPS, fail <{fail_fps} FPS, warn <{warn_fps}",
              fps < fail_fps or not math.isclose(fps * ms, 1000, rel_tol=.001), fps < warn_fps)
+    if "stream_bank" in report.get("performance", {}):
+        timing = report["performance"]["stream_bank"]
+        fps, ms = timing.get("fps", 0), timing.get("ms", 0)
+        gate("stream_bank", fps, f"valid reciprocal ms/FPS, fail <{fail_fps} FPS, warn <{warn_fps}",
+             fps < fail_fps or not math.isclose(fps * ms, 1000, rel_tol=.001), fps < warn_fps)
+    water = report.get("water_integrity")
+    if isinstance(water, dict) and water.get("water_active"):
+        hard_fail = int(water.get("hard_fail_total", 0))
+        minor_litter = int(water.get("minor_litter_total", 0))
+        gate("water_integrity",
+             f"hard={hard_fail}, litter={minor_litter}",
+             "0 underwater trees/shrubs/grass/ferns/deadwood; warn on stray litter",
+             hard_fail > 0, minor_litter > 0)
+    scene = report.get("scene_integrity")
+    if isinstance(scene, dict):
+        error = scene.get("terrain_error_cm")
+        gate("terrain_matches_heightmap", error, "within 15 cm of the pack heightmap",
+             error is None or error > 15)
+        gate("cameras_above_ground", scene.get("cameras_below_ground"), "no camera below the landscape",
+             scene.get("cameras_below_ground") != [])
+        gate("no_surroundings", scene.get("surroundings"), "single tile without distant hills",
+             scene.get("surroundings") != [])
+        if scene.get("water_requested"):
+            stream = scene.get("stream") or {}
+            gate("stream_present", stream.get("mesh_present", False), "water mesh in the level",
+                 not stream.get("mesh_present"))
+            for key, rule in (("dry_bed", "bed below the water"), ("floating_edges", "mesh edges buried in banks"),
+                              ("uphill_steps", "water never rises downstream")):
+                gate("stream_" + key, stream.get(key), rule, stream.get(key) != 0 or not stream.get("checked"))
+            gate("stream_excavation_m", stream.get("max_cut_m"), "warn over the WaterSpec max_cut_m",
+                 False, bool(stream.get("cut_exceeded")))
     return rows
 
 
@@ -197,13 +228,18 @@ def publish(folder, report, baseline=None):
         lines.append(f"Compared with {baseline.get('slug', '')} ({baseline['run_id']})")
     for name, t in report["performance"].items():
         change = ""
-        if baseline:
+        if baseline and name in baseline["performance"]:  # A dry baseline has no stream_bank view.
             old = baseline["performance"][name]
             change = f" (Δ {t['ms']-old['ms']:+.3f} ms / {t['fps']-old['fps']:+.3f} FPS)"
         lines.append(f"- {name} {t['ms']:.2f} ms / {t['fps']:.2f} FPS{change}")
     for name, s in report["shaders"].items():
         lines.append(f"- {s.get('name', name)} v{s.get('version')} · {s.get('errors')} errors · "
                      f"pixel / vertex instructions {s.get('pixel')} / {s.get('vertex')}")
+    water = report.get("water_integrity")
+    if isinstance(water, dict) and water.get("water_active"):
+        lines.append(f"- water_integrity · checked {water.get('checked_instances', 0):,} instances · "
+                     f"underwater hard={water.get('hard_fail_total', 0)} · "
+                     f"litter={water.get('minor_litter_total', 0)}")
     lines += ["", "| Slot | Tile count | Local count | Median height cm |", "|---|---:|---:|---:|"]
     for name, s in report["slots"].items():
         lines.append(f"| {name} | {s['tile']['count']} | {s['local']['count']} | {s.get('median_height_cm', '—')} |")

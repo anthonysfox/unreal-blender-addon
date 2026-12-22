@@ -11,6 +11,7 @@ import re
 from ..core.ecology_rules import REFERENCE_SURFACE
 from ..core.presets import REFERENCE_SEED, get_builtin_preset
 from ..core.spatial_ecology import plan_ecology
+from ..core.water_spec import REFERENCE_WOODLAND_STREAM, WaterSpec
 
 
 def _load_sibling(name):
@@ -43,6 +44,7 @@ ANCHORS = {"trunk_contact": "TreeMeshes", "rock_foliage": "BoulderMeshes"}
 # Half-width of the no-tree, no-shrub box around each camera. The point's own extent (0.7-1.55 m) adds to it.
 CAMERA_CLEARANCE_CM = 450.0
 # Damp humus: the soil scan alone reads as orange clay.
+TERRAIN_TOLERANCE_CM = 15.0
 SOIL_TONE = {"SoilValue": 0.58, "SoilDesaturation": 0.46, "MacroBlendStrength": 0.26,
              "GroundB_Amount": 0.50, "MoistureDarken": 0.68, "CoverAmount": 0.36}
 HERO_SINK_CM = 12.0
@@ -51,10 +53,28 @@ MORNING = {"sun_temperature_k": 5400.0, "sun_color": (1.0, 1.0, 1.0),
            "fog_tint": (0.31, 0.34, 0.30)}
 
 
-def reference_cameras():
-    return [{"id": name, "position_m": list(pos), "look_at_m": list(target),
-             "focal_length_mm": lens, "sensor_width_mm": 36, "roll_deg": 0}
-            for name, pos, target, lens in VIEWS]
+def reference_avoid_points():
+    """Tile-centred XY metres + clearance radius around hero rock, trunk contact, and wide camera."""
+    return ((-12.0, 14.0, 6.0), (23.0, 7.0, 6.0), (-65.0, -50.0, 8.0))
+
+
+def reference_cameras(water=None):
+    views = [{"id": name, "position_m": list(pos), "look_at_m": list(target),
+              "focal_length_mm": lens, "sensor_width_mm": 36, "roll_deg": 0}
+             for name, pos, target, lens in VIEWS]
+    if water:
+        wmod = _load_sibling("ue5_water")
+        if isinstance(water, WaterSpec):
+            ws = water
+            creek = wmod.generate_creek_path(ws, 250.0, avoid_points_m=reference_avoid_points()) if ws.is_active else {}
+        else:
+            ws = WaterSpec.from_dict(water.get("spec") if isinstance(water, dict) else None)
+            creek = water.get("creek_path") if isinstance(water, dict) else {}
+            if ws.is_active and not creek:
+                creek = wmod.generate_creek_path(ws, 250.0, avoid_points_m=reference_avoid_points())
+        if ws.is_active:
+            views.append(wmod.stream_bank_camera(creek, ws))
+    return views
 
 
 def camera_exclusions(cameras):
@@ -294,6 +314,25 @@ def _configure_scatter(plan, recipe, bounds, centre):
             b.update(ignore_corridor=True, exclude=["interior"])
             if b["slot"] == "ShrubMeshes":
                 b["exclude"].extend(["shrub_local", "wide", "foreground"])
+    water = recipe.get("water")
+    if water and water.get("creek_path"):
+        wmod = _load_sibling("ue5_water")
+        wboxes = wmod.creek_pcg_boxes(water["creek_path"], water["spec"], centre)
+        if wboxes["water_channel"]:
+            masks["water_channel"] = wboxes["water_channel"]
+            for b in plan["branches"]:
+                if b["slot"] in wmod.TERRESTRIAL_WATER_EXCLUDE_SLOTS:
+                    b.setdefault("exclude", [])
+                    if "water_channel" not in b["exclude"]:
+                        b["exclude"].append("water_channel")
+        # Open a gap through the trees so the wide view reads the creek.
+        view = wmod.creek_view_boxes(water["creek_path"], wide["position_cm"], wide["look_at_cm"],
+                                     wide["focal_length_mm"], centre)
+        if view:
+            masks["water_view"] = view
+            for b in plan["branches"]:
+                if b["slot"] in ("TreeMeshes", "ShrubMeshes", "ScrubMeshes"):
+                    b.setdefault("exclude", []).append("water_view")
 
 
 def _configure_ecology(plan, recipe, bounds, centre, half, heights):
@@ -312,6 +351,12 @@ def _configure_ecology(plan, recipe, bounds, centre, half, heights):
     trunk = recipe["placements"].get("trunk_contact")
     if trunk:
         ecology["boxes"]["trunk"] = [(*trunk["location_cm"][:2], 35, 35, 0)]
+    water = recipe.get("water")
+    if water and water.get("creek_path"):
+        wmod = _load_sibling("ue5_water")
+        wboxes = wmod.creek_pcg_boxes(water["creek_path"], water["spec"], centre)
+        ecology["boxes"]["water_channel"] = wboxes["water_channel"]
+        ecology["boxes"]["water_bank"] = wboxes["water_bank"]
     plan["ecology"] = ecology
     recipe["spatial_ecology"] = {"version": ecology["version"], "profile": ecology["profile"]}
     masks = plan["exclusion_boxes"]
@@ -333,18 +378,29 @@ def _configure_ecology(plan, recipe, bounds, centre, half, heights):
             branch["candidate_exclude"] = ["wide", "foreground"]
         elif slot in ("LeafMeshes", "LitterMeshes") and rocks:
             branch["candidate_exclude"] = ["foreground"]
+        if water and water.get("creek_path") and "water_channel" in masks:
+            wmod = _load_sibling("ue5_water")
+            if slot in wmod.TERRESTRIAL_WATER_EXCLUDE_SLOTS:
+                branch.setdefault("candidate_exclude", [])
+                if "water_channel" not in branch["candidate_exclude"]:
+                    branch["candidate_exclude"].append("water_channel")
     # Woody debris provides shelter points for both sizes of litter.
     priority = {"TreeMeshes": 0, "DeadwoodMeshes": 1}
     plan["branches"].sort(key=lambda b: priority.get(b["slot"], 2))
 
 
-def _reference_recipe(spec, request):
-    return {"spec": spec, "resolution": request["resolution"], "tier": request["tier"],
-            "world_size": request["world_size"], "history": [], "preset": PRESET,
-            "seed": REFERENCE_SEED, "lighting_preset": LIGHTING,
-            "surface_ecology": dict(REFERENCE_SURFACE), "validation_profile": "walkable_cinematic",
-            "camera_space": "UE tile-centred XY metres, Z metres above terrain at each XY",
-            "cameras": reference_cameras()}
+def _reference_recipe(spec, request, *, water=None):
+    recipe = {"spec": spec, "resolution": request["resolution"], "tier": request["tier"],
+              "world_size": request["world_size"], "history": [], "preset": PRESET,
+              "seed": REFERENCE_SEED, "lighting_preset": LIGHTING,
+              "surface_ecology": dict(REFERENCE_SURFACE), "validation_profile": "walkable_cinematic",
+              "camera_space": "UE tile-centred XY metres, Z metres above terrain at each XY",
+              "cameras": reference_cameras(water=water)}
+    if water:
+        # World Z is pack metres x 100. These are the heights the channel was carved for.
+        samples = [round(z * 100.0, 2) for z in water.get("water_z_samples_m") or ()]
+        recipe["water"] = dict(water, water_z_samples_cm=samples) if samples else water
+    return recipe
 
 
 # ---- Unreal side ----
@@ -401,6 +457,10 @@ def _import_tile(ctx):
     if layout.get("surroundings"):
         layout["surroundings"] = None
         (pack / "layout.json").write_text(json.dumps(layout, indent=2), encoding="utf-8")
+    water_spec = ctx.get("water_spec")
+    wanted = water_spec is not None and WaterSpec.from_dict(water_spec).is_active
+    if wanted and not layout.get("stream"):
+        raise RuntimeError("A stream was requested but the terrain pack has none. Pass water=False for a dry build.")
     eal = unreal.EditorAssetLibrary
     slug = studio.unique_slug(importer.slugify(layout["biome_name"]), lambda s:
                               eal.does_directory_exist(f"{studio.CONTENT_ROOT}/{s}") or
@@ -408,10 +468,14 @@ def _import_tile(ctx):
     if session.has_unsaved_level():
         raise RuntimeError("Save the open level before importing the reference tile.")
     session._create_level(slug)
+    stream_meta = layout.get("stream")
     report = importer.run(pack, slug=slug, water=False, markers=False, camera=False,
-                          pilot=False, lighting=False, surface_ecology=REFERENCE_SURFACE)
+                          pilot=False, lighting=False, surface_ecology=REFERENCE_SURFACE,
+                          stream_materials=bool(stream_meta))
     session.slug = ctx["slug"] = slug
-    ctx["recipe"] = _reference_recipe(spec, ctx["request"])
+    ctx["recipe"] = _reference_recipe(spec, ctx["request"], water=stream_meta)
+    ctx["recipe"]["water_requested"] = wanted
+    ctx["recipe"]["terrain_samples_m"] = layout.get("height_samples") or []
     ctx["recipe_dirty"] = True
     ctx["import_result"] = {"slug": slug, "report": report}
     return ctx["import_result"]
@@ -438,6 +502,11 @@ def _materials(ctx):
     tiling, macro = (1 / 60, 0.8) if "rmqljcp0" in secondary.lower() else (0.005, 0.23)
     for name, value in {**SOIL_TONE, "GroundB_Tiling": tiling, "GroundB_MacroScale": macro}.items():
         mel.set_material_instance_scalar_parameter_value(mi, name, value)
+    water = ctx["recipe"].get("water")
+    if water and water.get("spec"):
+        wparams = _load_sibling("ue5_water").water_material_params(water["spec"], water.get("creek_path"))
+        for name, value in wparams["ground_scalars"].items():
+            mel.set_material_instance_scalar_parameter_value(mi, name, value)
     mel.set_material_instance_vector_parameter_value(mi, "CoverColor", unreal.LinearColor(0.036, 0.061, 0.032, 1.0))
     mel.set_material_instance_static_switch_parameter_value(mi, mat.USE_TEXTURES_PARAM, bool(palette["ground"]))
     mel.update_material_instance(mi)
@@ -470,6 +539,15 @@ def _place_subjects(unreal, slug, slots, heights, placement, cameras, subjects=N
     return placed
 
 
+def _check_terrain(wmod, recipe, heights, centre):
+    samples = recipe.get("terrain_samples_m")
+    if not samples:
+        raise RuntimeError("The terrain pack has no height samples to check the landscape against.")
+    error = wmod.terrain_error_cm(samples, heights, centre)
+    if error > TERRAIN_TOLERANCE_CM:
+        raise RuntimeError(f"The landscape differs from the pack heightmap by up to {error:.0f} cm.")
+
+
 def _scatter_scene(ctx):
     import unreal
 
@@ -494,6 +572,17 @@ def _scatter_scene(ctx):
         view["look_at_cm"] = world(view["look_at_m"])
     subjects = {}
     recipe["placements"] = _place_subjects(unreal, slug, slots, heights, placement, recipe["cameras"], subjects)
+    water = recipe.get("water")
+    if water and water.get("creek_path"):
+        wmod = _load_sibling("ue5_water")
+        _check_terrain(wmod, recipe, heights, (cx, cy))
+        samples = water["water_z_samples_cm"]
+        water["mean_water_z_cm"] = round(sum(samples) / len(samples), 2)
+        water["spawn"] = wmod.spawn_stream(
+            unreal, Path(__file__).resolve().parent, slug, WaterSpec.from_dict(water["spec"]),
+            water["creek_path"], samples, centre_cm=(cx, cy))
+        if water.get("cut_exceeded"):
+            unreal.log_warning(f"[AI Biome] Stream excavation reaches {water['max_cut_m']} m, over the spec limit.")
     if not slots:
         return None
     if "TreeMeshes" in slots:
@@ -514,6 +603,18 @@ def _scatter_scene(ctx):
                 box = unreal.EditorAssetLibrary.load_asset(path).get_bounding_box()
                 bounds[path] = [(v.x, v.y, v.z) for v in (box.min, box.max)]
         recipe["mesh_bounds_cm"] = bounds
+        if water and water.get("creek_path"):
+            # Streams use 2D water_channel PCG exclusion boxes, never a global flat water_z_cm plane
+            # (which would wipe out terrestrial scatter across the entire lower half of a rolling tile).
+            plan["water_z_cm"] = None
+            wmod = _load_sibling("ue5_water")
+            cam_avoid = [(*v["position_cm"][:2], 350.0) for v in recipe["cameras"]]
+            riparian = wmod.plan_riparian_boulders(
+                water["creek_path"], water["spec"], slots.get("BoulderMeshes", ()),
+                heights, recipe["seed"], centre_cm=(cx, cy), avoid_cm=cam_avoid)
+            seated_b = plan["seated"].setdefault("BoulderMeshes", {})
+            for mesh_path, places in riparian.items():
+                seated_b.setdefault(mesh_path, []).extend(places)
         _configure_scatter(plan, recipe, bounds, (cx, cy))
         _configure_ecology(plan, recipe, bounds, (cx, cy), half_x, heights)
         hero = recipe["placements"].get("rock_foliage")
@@ -592,16 +693,28 @@ def _lighting(ctx):
     return result
 
 
-def run_reference_biome(session=None, *, on_done=None, on_stage=None):
+def run_reference_biome(session=None, *, on_done=None, on_stage=None, water=True):
     """Start P1 asynchronously on a fresh level. Retain the runner for supersession guards."""
     if session is None:
         session = _load_sibling("ue5_studio_controller").StudioSession()
     runner = getattr(session, "_reference_pipeline", None)
     if runner is None:
         runner = session._reference_pipeline = _load_sibling("ue5_build_pipeline").BuildPipeline()
+    water_spec = (REFERENCE_WOODLAND_STREAM if water is True
+                  else (WaterSpec.from_dict(water) if water else None))
+
+    def _import_with_water(ctx):
+        ctx["water_spec"] = water_spec
+        return _import_tile(ctx)
+
+    pack_options = {"surroundings": False}
+    if water_spec is not None and water_spec.is_active:
+        pack_options.update(water_spec=water_spec.to_dict(),
+                            avoid_points_m=[list(p) for p in reference_avoid_points()])
+
     return runner.run(
-        session, preset=PRESET, seed=REFERENCE_SEED, resolution=1009, world_size="Single Tile",
+        session, pack_options=pack_options, preset=PRESET, seed=REFERENCE_SEED, resolution=1009, world_size="Single Tile",
         season=get_builtin_preset(PRESET).season, lighting_preset=LIGHTING, new_level=True,
-        stage_overrides={"import_landscape": _import_tile, "materials_and_season": _materials,
+        stage_overrides={"import_landscape": _import_with_water, "materials_and_season": _materials,
                          "pcg_scatter": _scatter, "lighting": _lighting},
         on_done=on_done, on_stage=on_stage)

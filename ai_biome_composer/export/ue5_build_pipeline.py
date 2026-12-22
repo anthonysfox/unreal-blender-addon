@@ -195,6 +195,7 @@ class BuildPipeline:
         sky: dict[str, float] | None = None,
         density_scale: float = 1.0,
         state: dict[str, Any] | None = None,
+        pack_options: dict[str, Any] | None = None,
         job_id: str | None = None,
         validate_hook: Callable[..., Any] | None = None,
         preview_hook: Callable[..., Any] | None = None,
@@ -230,6 +231,7 @@ class BuildPipeline:
                 "sky": dict(sky) if isinstance(sky, dict) else None,
                 "density_scale": float(density_scale),
                 "state": dict(state) if isinstance(state, dict) else {},
+                "pack_options": dict(pack_options or {}),
             },
             "pack_dir": str(pack_dir or ""),
             "slug": None,
@@ -472,7 +474,9 @@ class BuildPipeline:
             ctx["pack_dir"] = str(pack_dir)
             done({"pack_dir": ctx["pack_dir"], "reused": False})
 
+        extra = {"pack_options": req["pack_options"]} if req["pack_options"] else {}
         session.generate_pack_async(
+            **extra,
             prompt=req["prompt"],
             preset=ctx["resolved"].get("preset", req["preset"]),
             out_root=req["out_root"],
@@ -692,6 +696,7 @@ def start_pack_generation(
     find_python_fn: Callable[[], str | None] | None = None,
     build_cmd_fn: Callable[..., list[str]] | None = None,
     env_fn: Callable[..., dict[str, str]] | None = None,
+    pack_options: dict[str, Any] | None = None,
 ) -> None:
     """Coordinate background UE5 Landscape Pack generation through ``session._run_background``."""
     import unreal
@@ -722,6 +727,7 @@ def start_pack_generation(
         change=change,
         seed=seed,
         size_m=size_m,
+        **({"pack_options": pack_options} if pack_options else {}),
     )
     env = (env_fn or ctrl.native_pack_environment)(api_key, python_path=numpy_path)
 
