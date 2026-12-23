@@ -667,5 +667,148 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(exp.stage, "prepare")
 
 
+
+class SweepPlanAndCliTests(unittest.TestCase):
+    def test_sweep_plan_gives_each_seed_its_own_lab_folders(self):
+        plan = lab.plan_seed_sweep([1337, 1338, 2049])
+        self.assertEqual(plan, lab.plan_seed_sweep([1337, 1338, 2049]))
+        self.assertEqual((plan["mode"], plan["targets"], plan["keep_work"]), ("sweep", "primary", False))
+        self.assertEqual([s["label"] for s in plan["specimens"]], ["S1337", "S1338", "S2049"])
+        spec = plan["specimens"][0]
+        self.assertEqual(spec["mesh_path"], f"{lab.SWEEP_ROOT}/Meshes/S1337/SM_CedarSweep_S1337")
+        self.assertEqual(spec["work_path"], f"{lab.SWEEP_ROOT}/Work/S1337/PVE_CedarSweep_S1337")
+        for spec in plan["specimens"]:
+            self.assertTrue(lab.is_lab_path(spec["work_path"]) and lab.is_lab_path(spec["mesh_path"]))
+        # Only the named seeds are cleared; never the A/B/A folders or the whole sweep root.
+        self.assertEqual(len(plan["clear_folders"]), 6)
+        self.assertTrue(all("/S1337" in f or "/S1338" in f or "/S2049" in f for f in plan["clear_folders"]))
+        self.assertNotIn(lab.MESH_FOLDER, plan["clear_folders"])
+        self.assertEqual(plan["run_timeout_s"], lab.RUN_TIMEOUT_S)
+        self.assertEqual(lab.plan_seed_sweep(range(1, 13))["run_timeout_s"], 12 * lab.SPECIMEN_BUDGET_S)
+        self.assertEqual(len(lab.plan_seed_sweep([7])["specimens"]), 1)
+
+    def test_sweep_plan_rejects_bad_seed_lists(self):
+        for seeds in ([], [5, 5], list(range(13)), [-1], [lab.UINT32_MAX + 1]):
+            with self.assertRaises(ValueError, msg=seeds):
+                lab.plan_seed_sweep(seeds)
+
+    def test_aba_plan_still_clears_its_own_folders(self):
+        plan = lab.plan_cedar_experiment()
+        self.assertEqual(plan["mode"], "aba")
+        self.assertEqual(plan["clear_folders"], [lab.WORK_FOLDER, lab.MESH_FOLDER])
+
+    def test_parse_seeds(self):
+        self.assertEqual(lab.parse_seeds("1337, 2049"), [1337, 2049])
+        self.assertEqual(lab.parse_seeds("1337-1339,9001"), [1337, 1338, 1339, 9001])
+        for bad in ("", "12a", "9-3", "1-20"):
+            with self.assertRaises(ValueError, msg=bad):
+                lab.parse_seeds(bad)
+
+    def test_parse_cli(self):
+        self.assertEqual(lab.parse_cli([]), {"action": "aba", "kwargs": {"mesh_name": lab.DEFAULT_MESH,
+                                                                         "shape_preservation": "VOXELIZE"}})
+        cmd = lab.parse_cli(["--sweep", "1337-1339", "--fast"])
+        self.assertEqual((cmd["action"], cmd["seeds"]), ("sweep", [1337, 1338, 1339]))
+        self.assertEqual(cmd["kwargs"]["shape_preservation"], "NONE")
+        self.assertNotIn("targets", cmd["kwargs"])
+        self.assertEqual(lab.parse_cli(["--sweep", "1", "--targets", "main"])["kwargs"]["targets"], "main")
+        self.assertEqual(lab.parse_cli(["--sweep", "1", "--targets", "G_a, G_b"])["kwargs"]["targets"], ["G_a", "G_b"])
+        self.assertEqual(lab.parse_cli(["--cancel"]), {"action": "cancel"})
+        for bad in (["--sweep", "1,1"], ["--keep-work"], ["--bogus"], ["--sweep", "x"]):
+            with self.assertRaises(ValueError, msg=bad):
+                lab.parse_cli(bad)
+
+    def test_summarize_sweep_and_verdict(self):
+        def pair(a, b, result, coverage):
+            return {"seeds": [a, b], "result": result, "metrics": {"coverage": coverage}}
+        pairs = [pair(1337, 1338, "INCONCLUSIVE", 0.9), pair(1337, 2049, "PASS", 0.46), pair(1338, 2049, "PASS", 0.5)]
+        summary = lab.summarize_sweep(pairs)
+        self.assertEqual((summary["distinct"], summary["in_between"], summary["near_identical"]), (2, 1, []))
+        self.assertEqual(summary["closest"]["seeds"], [1337, 1338])
+        self.assertEqual(summary["adjacent"], [{"seeds": [1337, 1338], "result": "INCONCLUSIVE", "coverage": 0.9}])
+        report = {"plan": {"mode": "sweep"}, "sweep": {"pairs": pairs}, "protection": {"status": "PASS"}}
+        self.assertEqual(lab.overall_verdict(report), "INCONCLUSIVE")
+        pairs[0]["result"] = "PASS"
+        self.assertEqual(lab.overall_verdict(report), "PASS")
+        pairs[1]["result"] = "FAIL"
+        self.assertEqual(lab.overall_verdict(report), "FAIL")
+        self.assertEqual(lab.summarize_sweep([])["closest"], None)
+
+
+class SweepRunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def finish(self, seeds, plan_kw=None, **opts):
+        plan = lab.plan_seed_sweep(seeds, "Tree_A", source=SOURCE_PKG, **(plan_kw or {}))
+        exp, ops, clock, done = run(self.tmp.name, plan=plan, **opts)
+        drive(exp, ops, clock, max_ticks=2000)
+        return exp, ops, done[0]
+
+    def test_sweep_compares_every_pair_and_touches_only_its_seeds(self):
+        exp, ops, report = self.finish([1337, 1338, 2049])
+        self.assertEqual(report["verdict"], "PASS", report.get("error"))
+        self.assertEqual(report["phase"], "4H.1c")
+        self.assertEqual(report["targets"], ["G_trunk"])
+        self.assertEqual([r["seeds"] for r in report["sweep"]["pairs"]], [[1337, 1338], [1337, 2049], [1338, 2049]])
+        self.assertEqual(report["sweep"]["distinct"], 3)
+        self.assertEqual(report["sweep"]["adjacent"][0]["seeds"], [1337, 1338])
+        deleted = [c[1] for c in ops.calls if c[0] == "delete"]
+        self.assertNotIn(lab.WORK_FOLDER, deleted)
+        self.assertNotIn(lab.MESH_FOLDER, deleted)
+        self.assertTrue(all(lab.is_lab_path(f) and f.startswith(lab.SWEEP_ROOT) for f in deleted))
+        self.assertEqual([c[1] for c in ops.calls if c[0] == "create"],
+                         [f"{lab.SWEEP_ROOT}/Work/S{s}/PVE_CedarSweep_S{s}" for s in (1337, 1338, 2049)])
+        self.assertTrue(report["work_deleted"])
+        self.assertFalse([p for p in ops.saved if "/Work/" in p])
+        self.assertIsNone(ops.handle)
+        saved = Path(self.tmp.name, "AIBiome", "TreeLab", "cedar_sweep_test.json")
+        self.assertEqual(json.loads(saved.read_text(encoding="utf-8"))["verdict"], "PASS")
+        md = saved.with_suffix(".md").read_text(encoding="utf-8")
+        self.assertIn("Cedar seed sweep", md)
+        self.assertIn("| seed | 1337 | 1338 | 2049 |", md)
+        self.assertNotIn("reproduction", report)
+
+    def test_fast_sweep_warns_that_meshes_are_measurement_only(self):
+        exp, ops, report = self.finish([1, 2], plan_kw={"shape_preservation": "NONE"})
+        self.assertIn(lab.FAST_WARNING, report["warnings"])
+        self.assertTrue(all(c[3]["shape_preservation"] == "NONE" for c in ops.calls if c[0] == "export"))
+
+    def test_seeds_without_effect_fail_as_near_identical(self):
+        exp, ops, report = self.finish([1, 2, 3], seed_ignored=True)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(len(report["sweep"]["near_identical"]), 3)
+
+    def test_single_seed_re_export(self):
+        exp, ops, report = self.finish([4096])
+        self.assertEqual(report["verdict"], "PASS", report.get("error"))
+        self.assertEqual(report["sweep"]["pairs"], [])
+        self.assertNotIn(lab.FAST_WARNING, report["warnings"])
+
+    def test_sweep_accepts_the_graphs_own_seed_as_a_baseline(self):
+        """Regression for sweep 20261223T004051: seed 7023 (the source's own) stopped the whole sweep."""
+        exp, ops, report = self.finish([1337, 7023, 2049])
+        self.assertEqual(report["verdict"], "PASS", report.get("error"))
+        row = next(r for r in report["specimens"] if r["seed"] == 7023)
+        self.assertEqual([(w["baseline"], w["ok"]) for w in row["writes"]], [(True, True)])
+        self.assertEqual(len(report["sweep"]["pairs"]), 3)
+        self.assertNotIn("capability_gap", report)
+
+    def test_aba_with_the_graphs_own_seed_is_a_plan_error_not_a_capability_gap(self):
+        plan = lab.plan_cedar_experiment("Tree_A", specimens=(("A", 7023), ("B", 2049), ("C", 7023)), source=SOURCE_PKG)
+        exp, ops, clock, done = run(self.tmp.name, plan=plan)
+        drive(exp, ops, clock)
+        self.assertEqual(done[0]["error"]["kind"], "plan")
+        self.assertNotIn("capability_gap", done[0])
+
+    def test_sweep_keep_work_saves_working_graphs(self):
+        exp, ops, report = self.finish([1, 2], plan_kw={"keep_work": True})
+        self.assertNotIn("work_deleted", report)
+        self.assertIn(f"{lab.SWEEP_ROOT}/Work/S1/PVE_CedarSweep_S1", ops.saved)
+
+
 if __name__ == "__main__":
     unittest.main()

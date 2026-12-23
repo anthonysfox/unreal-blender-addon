@@ -12,6 +12,13 @@ rebuilding the plugin:
     lab = u.module_from_spec(s); sys.modules["ue5_tree_lab"] = lab; s.loader.exec_module(lab)
     lab.run_cedar_experiment()
 
+Phase 4H.1c adds seed sweeps: one tree per seed, every pair compared. From the Output Log (Cmd):
+
+    py "<repo>/ai_biome_composer/export/ue5_tree_lab.py" --sweep 1337,1338,2049 --fast
+    py "<repo>/ai_biome_composer/export/ue5_tree_lab.py" --sweep 2049           (re-export a pick, VOXELIZE)
+    py "<repo>/ai_biome_composer/export/ue5_tree_lab.py" --cancel
+    py "<repo>/ai_biome_composer/export/ue5_tree_lab.py"                        (the A/B/A run)
+
 Safety rules enforced here, not left to the caller:
 - The source graph, its presets and the supplied A-H meshes are only read. Every write goes to a
   working copy made with ProceduralVegetationEditorSubsystem.CreateGraph, and the copy's
@@ -28,6 +35,7 @@ import hashlib
 import json
 import math
 import re
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +44,11 @@ from typing import Any, Callable, Iterable
 LAB_ROOT = "/Game/AIBiome/TreeLab"
 WORK_FOLDER = f"{LAB_ROOT}/Work"
 MESH_FOLDER = f"{LAB_ROOT}/Meshes"
+# Seed sweeps (4H.1c) live apart from the A/B/A folders, one folder pair per seed, so a rerun replaces only the
+# seeds it names: a fast sweep's picks can be re-exported with VOXELIZE without losing the rest.
+SWEEP_ROOT = f"{LAB_ROOT}/Sweep"
+SWEEP_MAX_SEEDS = 12
+SPECIMEN_BUDGET_S = 400.0  # run timeout grows by this per specimen beyond the A/B/A's three
 REPORT_SUBDIR = ("AIBiome", "TreeLab")
 
 SOURCE_ASSET = "/Game/Megaplant_Library/Tree_Himalayan_Cedar/Tree_Himalayan_Cedar_01/PVE_Himalayan_Cedar_01"
@@ -107,7 +120,7 @@ def plan_cedar_experiment(mesh_name: str = DEFAULT_MESH, specimens: Iterable[tup
                           targets: str | Iterable[str] = "upstream", mesh_type: str = "STATIC_MESH",
                           nanite_foliage: bool | None = None, shape_preservation: str | None = LAB_SHAPE_PRESERVATION,
                           keep_work: bool = True, save: bool = True, source: str = SOURCE_ASSET) -> dict[str, Any]:
-    """Deterministic experiment plan. Raises ValueError for a plan that can't isolate structure."""
+    """Deterministic A/B/A plan. Raises ValueError for a plan that can't isolate structure."""
     rows = [(str(label), int(seed)) for label, seed in specimens]
     labels = [label for label, _ in rows]
     if len(set(labels)) != len(labels) or not all(re.fullmatch(r"[A-Za-z0-9]+", label) for label in labels):
@@ -122,6 +135,21 @@ def plan_cedar_experiment(mesh_name: str = DEFAULT_MESH, specimens: Iterable[tup
         raise ValueError("The reproduction pair must share a seed.")
     if seeds[VARIATION_PAIR[0]] == seeds[VARIATION_PAIR[1]]:
         raise ValueError("The variation pair must use different seeds.")
+    targets = _check_options(targets, mesh_type, shape_preservation)
+    out = []
+    for label, seed in rows:
+        folder = f"{MESH_FOLDER}/{label}"
+        name = f"SM_CedarLab_{label}"
+        out.append({"label": label, "seed": seed, "work_folder": WORK_FOLDER, "work_name": f"PVE_CedarLab_{label}",
+                    "work_path": f"{WORK_FOLDER}/PVE_CedarLab_{label}", "mesh_folder": folder,
+                    "mesh_name": name, "mesh_path": f"{folder}/{name}"})
+    return {"mode": "aba", "source": package_of(source), "mesh_name": str(mesh_name), "targets": targets,
+            "mesh_type": mesh_type, "nanite_foliage": nanite_foliage, "shape_preservation": shape_preservation,
+            "keep_work": bool(keep_work), "save": bool(save), "specimens": out,
+            "clear_folders": [WORK_FOLDER, MESH_FOLDER], "work_folders": [WORK_FOLDER], "run_timeout_s": RUN_TIMEOUT_S}
+
+
+def _check_options(targets: str | Iterable[str], mesh_type: str, shape_preservation: str | None) -> str | list[str]:
     if isinstance(targets, str):
         if targets not in TARGET_MODES:
             raise ValueError(f"targets must be one of {TARGET_MODES} or a list of Grower node names.")
@@ -133,16 +161,101 @@ def plan_cedar_experiment(mesh_name: str = DEFAULT_MESH, specimens: Iterable[tup
         raise ValueError(f"shape_preservation must be None or one of {SHAPE_PRESERVATION}.")
     if mesh_type not in ("STATIC_MESH", "SKELETAL_MESH"):
         raise ValueError("mesh_type must be 'STATIC_MESH' or 'SKELETAL_MESH'.")
+    return targets
+
+
+def plan_seed_sweep(seeds: Iterable[int], mesh_name: str = DEFAULT_MESH, *, targets: str | Iterable[str] = "primary",
+                    mesh_type: str = "STATIC_MESH", nanite_foliage: bool | None = None,
+                    shape_preservation: str | None = LAB_SHAPE_PRESERVATION, keep_work: bool = False,
+                    save: bool = True, source: str = SOURCE_ASSET) -> dict[str, Any]:
+    """One specimen per seed, each in its own Sweep/Work/S<seed> and Sweep/Meshes/S<seed> folders.
+
+    Only the named seeds' folders are cleared, so earlier sweeps' other seeds stay. A single seed is allowed:
+    that is how a pick from a fast sweep is re-exported with VOXELIZE."""
+    seeds = [int(seed) for seed in seeds]
+    if not 1 <= len(seeds) <= SWEEP_MAX_SEEDS:
+        raise ValueError(f"A sweep takes 1 to {SWEEP_MAX_SEEDS} seeds.")
+    if len(set(seeds)) != len(seeds):
+        raise ValueError("Sweep seeds must be unique.")
+    if not all(0 <= seed <= UINT32_MAX for seed in seeds):
+        raise ValueError("Seeds must fit RandomSeed (uint32).")
+    targets = _check_options(targets, mesh_type, shape_preservation)
     out = []
-    for label, seed in rows:
-        folder = f"{MESH_FOLDER}/{label}"
-        name = f"SM_CedarLab_{label}"
-        out.append({"label": label, "seed": seed, "work_name": f"PVE_CedarLab_{label}",
-                    "work_path": f"{WORK_FOLDER}/PVE_CedarLab_{label}", "mesh_folder": folder,
-                    "mesh_name": name, "mesh_path": f"{folder}/{name}"})
-    return {"source": package_of(source), "mesh_name": str(mesh_name), "targets": targets, "mesh_type": mesh_type,
-            "nanite_foliage": nanite_foliage, "shape_preservation": shape_preservation, "keep_work": bool(keep_work),
-            "save": bool(save), "specimens": out}
+    for seed in seeds:
+        label = f"S{seed}"
+        work, folder, name = f"{SWEEP_ROOT}/Work/{label}", f"{SWEEP_ROOT}/Meshes/{label}", f"SM_CedarSweep_{label}"
+        out.append({"label": label, "seed": seed, "work_folder": work, "work_name": f"PVE_CedarSweep_{label}",
+                    "work_path": f"{work}/PVE_CedarSweep_{label}", "mesh_folder": folder, "mesh_name": name,
+                    "mesh_path": f"{folder}/{name}"})
+    return {"mode": "sweep", "source": package_of(source), "mesh_name": str(mesh_name), "targets": targets,
+            "mesh_type": mesh_type, "nanite_foliage": nanite_foliage, "shape_preservation": shape_preservation,
+            "keep_work": bool(keep_work), "save": bool(save), "specimens": out,
+            "clear_folders": [f for spec in out for f in (spec["work_folder"], spec["mesh_folder"])],
+            "work_folders": [spec["work_folder"] for spec in out],
+            "run_timeout_s": max(RUN_TIMEOUT_S, SPECIMEN_BUDGET_S * len(out))}
+
+
+def parse_seeds(text: str) -> list[int]:
+    """'1337,1338,2049' or ranges such as '1337-1340' (inclusive)."""
+    seeds: list[int] = []
+    for token in (t.strip() for t in str(text).split(",")):
+        if not token:
+            continue
+        if re.fullmatch(r"\d+-\d+", token):
+            lo, hi = (int(x) for x in token.split("-"))
+            if hi < lo or hi - lo >= SWEEP_MAX_SEEDS:
+                raise ValueError(f"Seed range {token!r} must ascend and span at most {SWEEP_MAX_SEEDS} seeds.")
+            seeds.extend(range(lo, hi + 1))
+        elif token.isdigit():
+            seeds.append(int(token))
+        else:
+            raise ValueError(f"Not a seed: {token!r}")
+    if not seeds:
+        raise ValueError("No seeds given.")
+    return seeds
+
+
+class _CliParser:
+    """argparse that raises ValueError instead of exiting the editor's Python."""
+
+    @staticmethod
+    def build() -> Any:
+        import argparse
+
+        class Parser(argparse.ArgumentParser):
+            def error(self, message: str) -> None:  # type: ignore[override]
+                raise ValueError(message)
+
+        p = Parser(prog="ue5_tree_lab.py", description="AI Biome Composer cedar lab (opt-in experiment).")
+        p.add_argument("--sweep", help="seeds, e.g. 1337,1338,2049 or 1337-1342; omit for the A/B/A run")
+        p.add_argument("--fast", action="store_true",
+                       help="Nanite shape preservation NONE: ~35 s per seed, measurement only, thins out at a distance")
+        p.add_argument("--mesh", default=DEFAULT_MESH, help="supplied mesh whose Export node is used")
+        p.add_argument("--targets", help="upstream, main, primary or Grower names separated by commas "
+                                         "(default: primary for sweeps, upstream for A/B/A)")
+        p.add_argument("--keep-work", action="store_true", help="keep sweep working graphs")
+        p.add_argument("--cancel", action="store_true", help="cancel the running experiment")
+        return p
+
+
+def parse_cli(argv: list[str]) -> dict[str, Any]:
+    """Console arguments -> {"action": "cancel" | "sweep" | "aba", ...}. Raises ValueError on bad input."""
+    args = _CliParser.build().parse_args(list(argv))
+    if args.cancel:
+        return {"action": "cancel"}
+    kwargs: dict[str, Any] = {"mesh_name": args.mesh, "shape_preservation": "NONE" if args.fast else LAB_SHAPE_PRESERVATION}
+    if args.targets:
+        names = [t.strip() for t in args.targets.split(",") if t.strip()]
+        kwargs["targets"] = names[0] if len(names) == 1 and names[0] in TARGET_MODES else names
+    if args.sweep is None:
+        if args.keep_work:
+            raise ValueError("--keep-work applies to sweeps; the A/B/A run always keeps its working graphs.")
+        plan_cedar_experiment(**kwargs)  # validate now, before touching Unreal
+        return {"action": "aba", "kwargs": kwargs}
+    seeds = parse_seeds(args.sweep)
+    kwargs["keep_work"] = args.keep_work
+    plan_seed_sweep(seeds, **kwargs)
+    return {"action": "sweep", "seeds": seeds, "kwargs": kwargs}
 
 
 # ---------------------------------------------------------------- graph topology (read-only)
@@ -608,12 +721,38 @@ def seed_table(snapshot: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def sweep_pairs(labels: list[str]) -> list[tuple[str, str]]:
+    return [(a, b) for i, a in enumerate(labels) for b in labels[i + 1:]]
+
+
+def summarize_sweep(pairs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Counts, the closest pair, near-identical pairs and how adjacent seeds (n, n+1) compare."""
+    closest = max(pairs, key=lambda r: r["metrics"]["coverage"], default=None)
+    return {
+        "distinct": sum(r["result"] == "PASS" for r in pairs),
+        "in_between": sum(r["result"] == "INCONCLUSIVE" for r in pairs),
+        "near_identical": [r["seeds"] for r in pairs if r["result"] == "FAIL"],
+        "adjacent": [{"seeds": r["seeds"], "result": r["result"], "coverage": r["metrics"]["coverage"]}
+                     for r in pairs if abs(r["seeds"][0] - r["seeds"][1]) == 1],
+        "closest": None if closest is None else {"seeds": closest["seeds"], "coverage": closest["metrics"]["coverage"],
+                                                 "result": closest["result"]},
+    }
+
+
 def overall_verdict(report: dict[str, Any]) -> str:
     error = report.get("error") or {}
     if error.get("kind") in ("cancelled", "timeout", "readback", "topology"):
         return "INCONCLUSIVE"
     if error:
         return "FAIL"
+    protection = report.get("protection", {}).get("status")
+    if report.get("plan", {}).get("mode") == "sweep":
+        results = [r["result"] for r in report.get("sweep", {}).get("pairs", [])]
+        if protection == "FAIL" or "FAIL" in results:
+            return "FAIL"
+        if protection in ("PASS", "WARN") and "sweep" in report and all(r == "PASS" for r in results):
+            return "PASS"
+        return "INCONCLUSIVE"
     results = [report.get("reproduction", {}).get("result"), report.get("variation", {}).get("result")]
     if report.get("protection", {}).get("status") == "FAIL" or "FAIL" in results:
         return "FAIL"
@@ -629,6 +768,8 @@ UNSUPPORTED = [
     "With Nanite foliage on, the export rebuilds foliage part meshes next to the source foliage meshes, outside the "
     "lab. They are reported and never saved by this experiment.",
 ]
+FAST_WARNING = ("Exported with Nanite shape preservation NONE: fine for measurement, but the crowns thin out at a "
+                "distance. Re-export picks without --fast (VOXELIZE) before judging them by eye.")
 CPP_GAP = ("If nested writes fail: add one UFUNCTION to the opt-in AIBiomeComposerBridge, e.g. "
            "SetGrowerRandomSeed(UPCGNode* Node, int64 Seed), that finds FProperty 'GrowerParams' on the node's "
            "settings by name (UPVGrowerSettings is in a Private header), sets its inner 'RandomSeed' with "
@@ -649,9 +790,12 @@ class CedarExperiment:
         self.graph = self.pending = None
         self.started = self.stage_started = 0.0
         self.structures: dict[str, dict[str, Any]] = {}
-        self.report: dict[str, Any] = {"run_id": self.run_id, "phase": "4H.1b", "plan": plan, "status": "running",
-                                       "timings_s": {}, "specimens": [], "warnings": [], "unsupported": list(UNSUPPORTED),
-                                       "tolerances": TOLERANCES, "voxel_cm": VOXEL_CM}
+        self.sweep = plan.get("mode") == "sweep"
+        self.report: dict[str, Any] = {"run_id": self.run_id, "phase": "4H.1c" if self.sweep else "4H.1b", "plan": plan,
+                                       "status": "running", "timings_s": {}, "specimens": [], "warnings": [],
+                                       "unsupported": list(UNSUPPORTED), "tolerances": TOLERANCES, "voxel_cm": VOXEL_CM}
+        if plan.get("shape_preservation") == "NONE":
+            self.report["warnings"].append(FAST_WARNING)
         self.report_path: Path | None = None
 
     # -- lifecycle
@@ -670,8 +814,8 @@ class CedarExperiment:
         try:
             if self.cancel_reason and self.stage not in ("report", "cleanup"):
                 self._abort("cancelled", self.cancel_reason)
-            elif self.clock() - self.started > RUN_TIMEOUT_S and self.stage not in ("report", "cleanup"):
-                self._abort("timeout", f"run exceeded {RUN_TIMEOUT_S:.0f} s")
+            elif self.clock() - self.started > self.plan.get("run_timeout_s", RUN_TIMEOUT_S) and self.stage not in ("report", "cleanup"):
+                self._abort("timeout", f"run exceeded {self.plan.get('run_timeout_s', RUN_TIMEOUT_S):.0f} s")
             else:
                 getattr(self, "_" + self.stage)()
         except Exception as exc:
@@ -722,7 +866,7 @@ class CedarExperiment:
         self.export_node = res["export"]["node"]
         self.protected = protected_packages(package_of(self.source_info["package"]), self.source_snap, self.source_exports)
         self.before = {"dirty": ops.dirty_packages(), "seeds": seed_table(self.source_snap), "exports": self.source_exports}
-        for folder in (WORK_FOLDER, MESH_FOLDER):
+        for folder in plan.get("clear_folders", (WORK_FOLDER, MESH_FOLDER)):
             if not ops.delete_lab_folder(folder):
                 raise self._error("prepare", f"Could not clear {folder} from an earlier run; close any open lab assets.")
         self._goto("copy")
@@ -731,7 +875,7 @@ class CedarExperiment:
         spec = self._spec()
         self.report["specimens"].append({"label": spec["label"], "seed": spec["seed"], "work_graph": spec["work_path"],
                                          "mesh": spec["mesh_path"]})
-        self.graph = self.ops.create_work_graph(spec["work_name"], WORK_FOLDER, self.plan["source"])
+        self.graph = self.ops.create_work_graph(spec["work_name"], spec.get("work_folder", WORK_FOLDER), self.plan["source"])
         if self.graph is None:
             raise self._error("isolation", "CreateGraph returned nothing.")
         info = self.ops.graph_info(self.graph)
@@ -743,12 +887,24 @@ class CedarExperiment:
         self._goto("apply")
 
     def _apply(self) -> None:
-        seed = self._spec()["seed"]
-        writes = [write_grower_field(self.ops.grower_settings(self.graph, name), "random_seed", seed,
-                                     source_settings=self.ops.grower_settings(self.source, name), node=name)
-                  for name in self.targets]
+        seed, writes = self._spec()["seed"], []
+        for name in self.targets:
+            original = ((self.source_snap["nodes"][name].get("grower")) or {}).get("random_seed")
+            if self.sweep and original == seed:
+                # The graph's own seed: nothing to write, and a write could not be proven anyway. The copy must
+                # already read it; _verify checks that again. Write capability is proven by the other seeds.
+                current = ((self.copy_snap["nodes"][name].get("grower")) or {}).get("random_seed")
+                writes.append({"node": name, "field": "random_seed", "requested": seed, "original": original,
+                               "readback": current, "baseline": True, "ok": current == seed,
+                               "error": "" if current == seed else f"copy reads {current}, not the source's {seed}"})
+                continue
+            writes.append(write_grower_field(self.ops.grower_settings(self.graph, name), "random_seed", seed,
+                                             source_settings=self.ops.grower_settings(self.source, name), node=name))
         self._row()["writes"] = writes
         bad = [w for w in writes if not w["ok"]]
+        if bad and all(w["original"] == w["requested"] and w["readback"] == w["requested"] for w in bad):
+            raise self._error("plan", f"seed {seed} is already the graph's own value on {bad[0]['node']}, so the write "
+                                      "can't be proven; pick a different seed (sweeps accept it as a baseline).")
         if bad:
             raise self._error("write", f"{len(bad)} of {len(writes)} RandomSeed writes failed: {bad[0]['node']}: {bad[0]['error']}")
         self._goto("verify")
@@ -841,6 +997,9 @@ class CedarExperiment:
 
     def _compare(self) -> None:
         """One pair per tick: each comparison can take a second or two of Python on large meshes."""
+        if self.sweep:
+            self._compare_sweep()
+            return
         if "reproduction" not in self.report:
             meshes = {row["label"]: row["mesh"] for row in self.report["specimens"]}
             a, c = REPRODUCE_PAIR
@@ -852,6 +1011,24 @@ class CedarExperiment:
         cmp_ab = compare_structures(self.structures[a], self.structures[b])
         result, why = classify_variation(cmp_ab)
         self.report["variation"] = {"pair": [a, b], "result": result, "reason": why, "metrics": cmp_ab}
+        self._goto("protect")
+
+    def _compare_sweep(self) -> None:
+        sweep = self.report.setdefault("sweep", {"pairs": []})
+        todo = sweep_pairs([spec["label"] for spec in self.plan["specimens"]])
+        done = len(sweep["pairs"])
+        if done < len(todo):
+            a, b = todo[done]
+            seeds = {spec["label"]: spec["seed"] for spec in self.plan["specimens"]}
+            cmp = compare_structures(self.structures[a], self.structures[b])
+            result, why = classify_variation(cmp)
+            keep = ("coverage", "jaccard", "nearest_mean_cm", "nearest_p95_cm", "bounds_delta_cm",
+                    "crown_profile_delta_max", "same_signature")
+            sweep["pairs"].append({"pair": [a, b], "seeds": [seeds[a], seeds[b]], "result": result, "reason": why,
+                                   "metrics": {k: cmp[k] for k in keep}})
+            if done + 1 < len(todo):
+                return
+        sweep.update(summarize_sweep(sweep["pairs"]))
         self._goto("protect")
 
     def _protect(self) -> None:
@@ -867,7 +1044,7 @@ class CedarExperiment:
 
     def _save(self) -> None:
         if self.plan["save"]:
-            paths = [row["mesh"] for row in self.report["specimens"]]
+            paths = [spec["mesh_path"] for spec in self.plan["specimens"][:len(self.report["specimens"])]]
             paths += [p for row in self.report["specimens"] for n in (row.get("export") or {}).get("nodes", []) for p in n["created"]]
             paths += [s["work_path"] for s in self.plan["specimens"]] if self.plan["keep_work"] else []
             lab = sorted({package_of(p) for p in paths if is_lab_path(p)})
@@ -889,7 +1066,8 @@ class CedarExperiment:
             handle, self.handle = self.handle, None
             self.ops.unregister_tick(handle)
         if not self.plan["keep_work"]:
-            self.report["work_deleted"] = self.ops.delete_lab_folder(WORK_FOLDER)
+            self.report["work_deleted"] = all([self.ops.delete_lab_folder(f)
+                                               for f in self.plan.get("work_folders", [WORK_FOLDER])])
         self.graph = self.source = self.pending = None
         self.ops.log(f"Cedar lab {self.report.get('verdict')}: {self.report_path}")
         if self.on_done:
@@ -925,21 +1103,30 @@ class CedarExperiment:
     def _write_report(self) -> Path:
         folder = Path(self.ops.saved_dir()).joinpath(*REPORT_SUBDIR)
         folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"cedar_ab_{self.run_id}.json"
+        stem = f"cedar_{'sweep' if self.sweep else 'ab'}_{self.run_id}"
+        path = folder / f"{stem}.json"
         path.write_text(json.dumps(self.report, indent=2, default=str), encoding="utf-8")
-        (folder / f"cedar_ab_{self.run_id}.md").write_text(summarize(self.report), encoding="utf-8")
+        (folder / f"{stem}.md").write_text(summarize(self.report), encoding="utf-8")
         return path
 
 
+def _short_enum(text: Any) -> str:
+    match = re.match(r"<\w+\.(\w+):", str(text))
+    return match.group(1) if match else str(text)
+
+
 def summarize(report: dict[str, Any]) -> str:
-    lines = [f"# Cedar A/B/A {report.get('run_id')}: {report.get('verdict', '?')}", "",
+    sweep = report.get("plan", {}).get("mode") == "sweep"
+    title = "Cedar seed sweep" if sweep else "Cedar A/B/A"
+    lines = [f"# {title} {report.get('run_id')}: {report.get('verdict', '?')}", "",
              f"Status {report.get('status')} · engine {report.get('engine', '?')} · export "
              f"{((report.get('topology') or {}).get('export') or {}).get('node')}"]
     if report.get("error"):
         e = report["error"]
         lines.append(f"Error ({e['kind']} at {e['stage']}): {e['message']}")
-    lines.append(f"Targets: {len(report.get('targets', []))} Growers; primary "
+    lines.append(f"Targets: {', '.join(report.get('targets', [])) or 'none'}; primary "
                  f"{(report.get('topology') or {}).get('primary')}")
+    lines += [f"Warning: {w}" for w in report.get("warnings", [])]
     for key in ("reproduction", "variation"):
         if key in report:
             r, m = report[key], report[key]["metrics"]
@@ -947,13 +1134,40 @@ def summarize(report: dict[str, Any]) -> str:
                          f"jaccard {m['jaccard']}, nearest p95 {m['nearest_p95_cm']} cm")
     if "protection" in report:
         lines.append(f"- source protection: {report['protection']['status']} {report['protection']['problems'] + report['protection']['warnings']}")
+    if sweep and "sweep" in report:
+        lines += _sweep_lines(report)
     for row in report.get("specimens", []):
-        mesh = row.get("mesh") or {}
+        mesh = row.get("mesh") if isinstance(row.get("mesh"), dict) else {"path": row.get("mesh")}
+        shape = _short_enum((mesh.get("nanite") or {}).get("shape_preservation", "—"))
         lines.append(f"- {row['label']} seed {row['seed']}: {mesh.get('class', '—')} {mesh.get('vertices', '—')} verts "
-                     f"{mesh.get('triangles', '—')} tris · {row['mesh']}")
+                     f"{mesh.get('triangles', '—')} tris · Nanite {shape} · {mesh.get('path')}")
     if report.get("capability_gap"):
         lines += ["", report["capability_gap"]]
     return "\n".join(lines) + "\n"
+
+
+def _sweep_lines(report: dict[str, Any]) -> list[str]:
+    sweep, seeds = report["sweep"], [spec["seed"] for spec in report["plan"]["specimens"]]
+    cells = {tuple(r["seeds"]): r for r in sweep["pairs"]}
+    lines = ["", f"Pairs: {sweep.get('distinct', 0)} distinct, {sweep.get('in_between', 0)} in between, "
+                 f"{len(sweep.get('near_identical', []))} near-identical {sweep.get('near_identical', [])}"]
+    if sweep.get("closest"):
+        c = sweep["closest"]
+        lines.append(f"Closest pair: {c['seeds'][0]} / {c['seeds'][1]} (coverage {c['coverage']}, {c['result']})")
+    for adj in sweep.get("adjacent", []):
+        lines.append(f"Adjacent seeds {adj['seeds'][0]} / {adj['seeds'][1]}: {adj['result']}, coverage {adj['coverage']}")
+    if len(seeds) > 1:
+        lines += ["", "Coverage (share of one tree's wood within 10 cm of the other's; lower is more different, "
+                      f"PASS at {TOLERANCES['variation']['coverage_max']} or less):", "",
+                  "| seed | " + " | ".join(str(s) for s in seeds) + " |", "|---" * (len(seeds) + 1) + "|"]
+        for a in seeds:
+            row = []
+            for b in seeds:
+                r = cells.get((a, b)) or cells.get((b, a))
+                row.append("—" if r is None else f"{r['metrics']['coverage']}{'' if r['result'] == 'PASS' else ' ' + r['result'][0]}")
+            lines.append(f"| {a} | " + " | ".join(row) + " |")
+        lines.append("")
+    return lines
 
 
 # ---- Unreal side ----
@@ -1134,7 +1348,36 @@ class UnrealOps:
         return {p: bool(self.eal.save_asset(require_lab_path(p), False)) for p in paths if self.eal.does_asset_exist(p)}
 
 
-_ACTIVE: CedarExperiment | None = None
+# The running experiment is kept in a small module that survives reloading this file, so the "already running"
+# guard and cancel work whichever copy of the lab (console loader or py command) started it.
+_STATE = sys.modules.setdefault("_ai_biome_tree_lab_state", type(sys)("_ai_biome_tree_lab_state"))
+
+
+def active_experiment() -> CedarExperiment | None:
+    return getattr(_STATE, "active", None)
+
+
+def _start(plan: dict[str, Any], on_done: Callable[[dict[str, Any]], None] | None) -> CedarExperiment:
+    import unreal
+
+    running = active_experiment()
+    if running is not None and not running.finished:
+        raise RuntimeError("A cedar experiment is already running; cancel it first (--cancel).")
+    if not hasattr(unreal, "ProceduralVegetationEditorSubsystem"):
+        raise RuntimeError("Enable the Procedural Vegetation Editor plugin.")
+    _STATE.active = CedarExperiment(UnrealOps(unreal), plan, on_done=on_done).start()
+    unreal.log(f"Cedar lab {plan['mode']} started ({_STATE.active.run_id}): {plan['mesh_name']}, Nanite "
+               f"{plan['shape_preservation']}, seeds " + ", ".join(f"{s['label']}={s['seed']}" for s in plan["specimens"]))
+    return _STATE.active
+
+
+def run_seed_sweep(seeds: Iterable[int], mesh_name: str = DEFAULT_MESH, *, targets: str | list[str] = "primary",
+                   shape_preservation: str | None = LAB_SHAPE_PRESERVATION, keep_work: bool = False, save: bool = True,
+                   on_done: Callable[[dict[str, Any]], None] | None = None) -> CedarExperiment:
+    """Export one tree per seed and compare every pair. Pass shape_preservation="NONE" for a fast,
+    measurement-only sweep, then rerun the picks with the default VOXELIZE."""
+    return _start(plan_seed_sweep(seeds, mesh_name, targets=targets, shape_preservation=shape_preservation,
+                                  keep_work=keep_work, save=save), on_done)
 
 
 def run_cedar_experiment(mesh_name: str = DEFAULT_MESH, *, targets: str | list[str] = "upstream",
@@ -1146,23 +1389,37 @@ def run_cedar_experiment(mesh_name: str = DEFAULT_MESH, *, targets: str | list[s
     targets: "upstream" (every Grower feeding the export), "main" (main-chain stages), "primary" (chain root),
     or a list of Grower node names. Keep nanite_foliage on: with it off, the export merges every foliage
     instance into the mesh, which is slower and puts foliage into the structural comparison."""
-    import unreal
-
-    global _ACTIVE
-    if _ACTIVE is not None and not _ACTIVE.finished:
-        raise RuntimeError("A cedar experiment is already running; call cancel_cedar_experiment() first.")
-    if not hasattr(unreal, "ProceduralVegetationEditorSubsystem"):
-        raise RuntimeError("Enable the Procedural Vegetation Editor plugin.")
     plan = plan_cedar_experiment(mesh_name, targets=targets, mesh_type=mesh_type, nanite_foliage=nanite_foliage,
                                  shape_preservation=shape_preservation, keep_work=keep_work, save=save)
-    _ACTIVE = CedarExperiment(UnrealOps(unreal), plan, on_done=on_done).start()
-    unreal.log(f"Cedar lab started ({_ACTIVE.run_id}): {mesh_name}, seeds "
-               + ", ".join(f"{s['label']}={s['seed']}" for s in plan["specimens"]))
-    return _ACTIVE
+    return _start(plan, on_done)
 
 
 def cancel_cedar_experiment(reason: str = "cancelled by user") -> bool:
-    if _ACTIVE is None or _ACTIVE.finished:
+    running = active_experiment()
+    if running is None or running.finished:
         return False
-    _ACTIVE.cancel(reason)
+    running.cancel(reason)
     return True
+
+
+def _main(argv: list[str]) -> None:
+    """Output Log (Cmd): py "<repo>/ai_biome_composer/export/ue5_tree_lab.py" --sweep 1337,1338,2049 --fast"""
+    import unreal
+
+    try:
+        cmd = parse_cli(argv)
+    except SystemExit:  # --help printed its text
+        return
+    except ValueError as exc:
+        unreal.log_error(f"ue5_tree_lab: {exc}")
+        return
+    if cmd["action"] == "cancel":
+        unreal.log(f"Cedar lab cancel requested: {cancel_cedar_experiment()}")
+    elif cmd["action"] == "sweep":
+        run_seed_sweep(cmd["seeds"], **cmd["kwargs"])
+    else:
+        run_cedar_experiment(**cmd["kwargs"])
+
+
+if __name__ == "__main__":
+    _main(sys.argv[1:])
