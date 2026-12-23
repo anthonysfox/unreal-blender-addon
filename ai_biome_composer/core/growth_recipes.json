@@ -1,0 +1,68 @@
+{
+    "schema_version": "1.0",
+    "notes": "Reusable growth rules. A biome lists the ones it needs under growth.recipes in biome_rules_matrix.json and can change values under growth.adjust. 'habitat' says where plants gather (distances in cm, fractions 0..1). 'scatter' tunes the PCG sampler per mesh slot and is applied over the biome matrix (density in points per m2 before filtering, other lengths in cm).",
+    "recipes": {
+        "meadow_drifts": {
+            "description": "Grass grows in broad overlapping drifts in the open and reaches close to tree trunks.",
+            "habitat": {
+                "guilds": {
+                    "GrassMeshes": {"fraction": 0.22, "radius_cm": 390, "spacing_cm": 15, "open_cm": 420, "growth": [1.14, 1.24], "targets": ["drifts"]}
+                }
+            },
+            "scatter": {
+                "TreeMeshes": {"canopy_halo": 1.3},
+                "GrassMeshes": {"density": 7.0, "scale": [1.3, 1.7], "gap_layers": [[0.0015, 110.0, 0.6, 1.1]], "tiers": [[0.45, 10000, 14000], [0.30, 13000, 17000], [0.25, 16000, 20000]]}
+            }
+        },
+        "fern_understory": {
+            "description": "Ferns gather under trees, in dips and beside rocks and fallen wood.",
+            "habitat": {
+                "guilds": {
+                    "FernMeshes": {"fraction": 0.42, "local_fraction": 0.32, "radius_cm": 520, "spacing_cm": 23, "draw_scale": 1.90, "growth": [1.15, 1.23], "skirt_cm": 130, "targets": ["trees", "dips", "rocks", "wood"]}
+                }
+            },
+            "scatter": {
+                "FernMeshes": {"density": 1.2, "extent": 24.0, "scale": [1.0, 1.7], "gap_layers": [[0.003, 200.0, 0.6, 1.1]], "tiers": [[0.5, 11000, 15000], [0.5, 15000, 20000]]}
+            }
+        },
+        "leaf_litter": {
+            "description": "Fallen leaves and twigs collect under trees, in dips and against rocks and wood.",
+            "habitat": {
+                "guilds": {
+                    "LeafMeshes": {"fraction": 0.30, "radius_cm": 500, "spacing_cm": 24, "draw_scale": 1.35, "skirt_cm": 120, "targets": ["trees", "dips", "rocks", "wood"]},
+                    "LitterMeshes": {"fraction": 0.30, "radius_cm": 500, "spacing_cm": 32, "draw_scale": 1.35, "skirt_cm": 120, "targets": ["trees", "dips", "rocks", "wood"]}
+                }
+            },
+            "scatter": {
+                "LitterMeshes": {"density": 0.45, "extent": 22.0, "cull_distance": [12000, 16000]},
+                "LeafMeshes": {"density": 0.8, "extent": 18.0, "sink": [-0.3, 0.2], "cull_distance": [12000, 16000]}
+            }
+        },
+        "forest_edge": {
+            "description": "Clearings get an uneven edge with younger, smaller trees and islands of shrubs.",
+            "habitat": {
+                "edge_jitter_cm": 300,
+                "young_fraction": 0.15,
+                "young_scale": [0.68, 0.84],
+                "guilds": {
+                    "ShrubMeshes": {"fraction": 0.32, "radius_cm": 360, "spacing_cm": 95, "draw_scale": 2.6, "tree_fraction": 0.12, "skirt_cm": 270, "targets": ["edge", "wood"]}
+                }
+            },
+            "scatter": {
+                "ShrubMeshes": {"density": 0.065, "extent": 70.0, "scale": [0.75, 1.35], "gap_layers": [[0.004, 350.0, 0.8, 1.6]]}
+            }
+        },
+        "nurse_logs": {
+            "description": "Dead wood lies near trees and clearing edges, and a share of it shelters new plants.",
+            "habitat": {
+                "wood_nurse_fraction": 0.18,
+                "guilds": {
+                    "DeadwoodMeshes": {"fraction": 0.30, "radius_cm": 520, "spacing_cm": 165, "open_cm": 135, "draw_scale": 1.4, "skirt_cm": 460, "targets": ["trees", "edge"]}
+                }
+            },
+            "scatter": {
+                "DeadwoodMeshes": {"density": 0.035, "extent": 90.0}
+            }
+        }
+    }
+}

@@ -159,24 +159,6 @@ _SLOT_TO_BUCKET = {
 }
 
 
-# Ground-layer tuning applied over the biome matrix, so beds overlap instead of dotting bare soil.
-BIOME_RULE_OVERRIDES: dict[str, dict[str, dict[str, Any]]] = {
-    "temperate_deciduous_forest": {
-        # Grass grows up to this multiple of a tree's footprint (1.8 elsewhere), which left most of the floor bare.
-        "TreeMeshes": {"canopy_halo": 1.3},
-        "GrassMeshes": {"density": 7.0, "scale": (1.3, 1.7), "gap_layers": ((0.0015, 110.0, 0.6, 1.1),),
-                        "tiers": ((0.45, 10000, 14000), (0.30, 13000, 17000), (0.25, 16000, 20000))},
-        # The sampler places at most one point per 2 * extent * (1 + looseness) square, so a large extent
-        # caps the density before self-pruning (extent * bounds_multiplier) ever does.
-        "FernMeshes": {"density": 1.2, "extent": 24.0, "scale": (1.0, 1.7), "gap_layers": ((0.003, 200.0, 0.6, 1.1),),
-                       "tiers": ((0.5, 11000, 15000), (0.5, 15000, 20000))},
-        "ShrubMeshes": {"density": 0.065, "extent": 70.0, "scale": (0.75, 1.35), "gap_layers": ((0.004, 350.0, 0.8, 1.6),)},
-        "LitterMeshes": {"density": 0.45, "extent": 22.0, "cull_distance": (12000, 16000)},
-        # Flat leaf mats rest on the soil.
-        "LeafMeshes": {"density": 0.8, "extent": 18.0, "sink": (-0.3, 0.2), "cull_distance": (12000, 16000)},
-        "DeadwoodMeshes": {"density": 0.035, "extent": 90.0},
-    },
-}
 # Megascans branches and stumps are authored the way they rest, unlike upright PVE branches.
 SCANNED_DEADWOOD_RULE = {"lay": False, "upright": False, "tilt_deg": 4.0, "sink": (-2.0, 0.0)}
 
@@ -316,7 +298,9 @@ def biome_slot_rules(biome_id: str | None, base_rules: dict[str, dict[str, Any]]
             rule["talus_boost"] = "talus" in cluster_note or "cliff" in cluster_note
         if slot in ("ReedMeshes", "FernMeshes"):
             rule["flow_boost"] = "drain" in cluster_note or "stream" in cluster_note or "canopy" in cluster_note
-    for slot, override in BIOME_RULE_OVERRIDES.get(biome_id, {}).items():
+    # The sampler places at most one point per 2 * extent * (1 + looseness) square, so a large extent in a
+    # recipe caps the density before self-pruning (extent * bounds_multiplier) ever does.
+    for slot, override in br.growth_profile(biome_id)["scatter"].items():
         if slot in out:
             out[slot].update(override)
     return out

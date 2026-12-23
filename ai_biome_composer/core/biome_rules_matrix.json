@@ -12,19 +12,8 @@
         {
             "id": "temperate_deciduous_forest",
             "display_name": "Temperate Deciduous Forest",
-            "spatial_ecology": {
-                "edge_jitter_cm": 300,
-                "young_fraction": 0.15,
-                "young_scale": [0.68, 0.84],
-                "wood_nurse_fraction": 0.18,
-                "guilds": {
-                    "GrassMeshes": {"fraction": 0.22, "radius_cm": 390, "spacing_cm": 15, "open_cm": 420, "growth": [1.14, 1.24], "targets": ["drifts"]},
-                    "FernMeshes": {"fraction": 0.42, "local_fraction": 0.32, "radius_cm": 520, "spacing_cm": 23, "draw_scale": 1.90, "growth": [1.15, 1.23], "skirt_cm": 130, "targets": ["trees", "dips", "rocks", "wood"]},
-                    "LeafMeshes": {"fraction": 0.30, "radius_cm": 500, "spacing_cm": 24, "draw_scale": 1.35, "skirt_cm": 120, "targets": ["trees", "dips", "rocks", "wood"]},
-                    "LitterMeshes": {"fraction": 0.30, "radius_cm": 500, "spacing_cm": 32, "draw_scale": 1.35, "skirt_cm": 120, "targets": ["trees", "dips", "rocks", "wood"]},
-                    "ShrubMeshes": {"fraction": 0.32, "radius_cm": 360, "spacing_cm": 95, "draw_scale": 2.6, "tree_fraction": 0.12, "skirt_cm": 270, "targets": ["edge", "wood"]},
-                    "DeadwoodMeshes": {"fraction": 0.30, "radius_cm": 520, "spacing_cm": 165, "open_cm": 135, "draw_scale": 1.4, "skirt_cm": 460, "targets": ["trees", "edge"]}
-                }
+            "growth": {
+                "recipes": ["meadow_drifts", "fern_understory", "leaf_litter", "forest_edge", "nurse_logs"]
             },
             "climate": {
                 "mean_annual_temp_c": [

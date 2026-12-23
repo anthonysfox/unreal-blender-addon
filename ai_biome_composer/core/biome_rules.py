@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -63,6 +64,48 @@ def get_biome_rule(biome_id: str) -> dict[str, Any]:
     if target in biomes:
         return biomes[target]
     return biomes[DEFAULT_BIOME_ID]
+
+
+@lru_cache(maxsize=1)
+def load_growth_recipes() -> dict[str, dict[str, Any]]:
+    """Load the reusable growth recipes from ai_biome_composer/core/growth_recipes.json."""
+    path = Path(__file__).resolve().parent / "growth_recipes.json"
+    return json.loads(path.read_text(encoding="utf-8"))["recipes"]
+
+
+def _merge_into(base: dict[str, Any], extra: dict[str, Any]) -> None:
+    """Merge nested dicts in place. Lists and scalars are replaced, and the later value wins."""
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _merge_into(base[key], value)
+        else:
+            base[key] = copy.deepcopy(value)
+
+
+def _tuples(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _tuples(v) for k, v in value.items()}
+    return tuple(_tuples(v) for v in value) if isinstance(value, list) else value
+
+
+def growth_profile(biome_id: str | None) -> dict[str, dict[str, Any]]:
+    """Combine the recipes a biome lists, then its own adjustments, into {"habitat": ..., "scatter": ...}.
+
+    Both parts are empty for biomes without recipes. Unknown IDs never inherit the default forest's growth.
+    """
+    out: dict[str, dict[str, Any]] = {"habitat": {}, "scatter": {}}
+    rule = get_biome_rule(biome_id or "")
+    if rule["id"] != biome_id:
+        return out
+    growth = rule.get("growth") or {}
+    recipes = load_growth_recipes()
+    for name in growth.get("recipes") or []:
+        if name not in recipes:
+            raise ValueError(f"{biome_id} lists unknown growth recipe {name!r}; known: {', '.join(recipes)}.")
+        _merge_into(out, {part: recipes[name].get(part, {}) for part in out})
+    _merge_into(out, growth.get("adjust") or {})
+    out["scatter"] = _tuples(out["scatter"])  # same shape as SLOT_RULES
+    return out
 
 
 def canonical_layer_bucket(role: str) -> str:

@@ -93,7 +93,8 @@ Modules marked `[UE-SPLIT]` follow the `# ---- Unreal side ----` pure-Python / `
 | File | Responsibility & Key Symbols |
 |---|---|
 | `schema.py` | `BiomeSpec`, `TerrainSpec`, `PropLayerSpec`, `AtmosphereSpec`, `CompositionSpec`, `SurfaceStorySpec`, JSON schema generators (`get_biome_response_schema`, `to_standard_json_schema`, `validate_schema_parity`). |
-| `biome_rules.py` + `biome_rules_matrix.json` | Single source of truth for 10 biomes (`load_biome_matrix`, `match_biome_id`, `biome_element_manifest`, `resolve_season_modifiers`, `is_archetype_forbidden`, `slope_deg_to_normal_z_range`). |
+| `growth_recipes.json` | Reusable growth rules (`meadow_drifts`, `fern_understory`, `leaf_litter`, `forest_edge`, `nurse_logs`). Biomes list them under `growth.recipes` in the matrix; `biome_rules.growth_profile` combines them. |
+| `biome_rules.py` + `biome_rules_matrix.json` | Single source of truth for 10 biomes (`load_biome_matrix`, `growth_profile`, `match_biome_id`, `biome_element_manifest`, `resolve_season_modifiers`, `is_archetype_forbidden`, `slope_deg_to_normal_z_range`). |
 | `spec_validator.py` | Contradiction validator & auto-repair (`validate_and_repair_spec`, `compute_camera_relative_sun_azimuth`, `compute_sun_direction`, `compute_wind_lean_axis`). |
 | `terrain_heightfield.py` + `erosion_solver.py` + `noise.py` | Pure-NumPy heightfield & mask synthesis (`generate_biome_heightfield`, `solve_terrain_erosion`, `apply_hydraulic_erosion`, `apply_thermal_erosion`, `turned_fbm`). |
 | `surroundings.py` | 8 km surrounding terrain generator (`build_surroundings`, `encode_surroundings`, `tree_spots`). |
@@ -120,6 +121,7 @@ Modules marked `[UE-SPLIT]` follow the `# ---- Unreal side ----` pure-Python / `
 - **Build and inspect the P2 reference clearing:** `core/presets.py` → `export/ue5_reference_biome.py` → `tests/test_reference_biome.py`. Follow the CodexBuilding instructions in [HANDOFF.md](HANDOFF.md) to run the dedicated Python entry point and inspect the saved recipe.
 
 - **Fix GPU/Lumen overflow or PCG scatter rules:** `export/ue5_pcg_scatter.py` -> `export/ue5_fab_wirer.py` -> `export/ue5_world_partition.py` -> `tests/test_pcg_macro_micro.py`.
+- **Add or tune a growth recipe:** `core/growth_recipes.json` -> `growth` entry in `core/biome_rules_matrix.json` -> `tests/test_growth_recipes.py`.
 - **Add or tune a biome / season rule:** `core/biome_rules_matrix.json` -> `core/biome_rules.py` -> `export/ue5_season_engine.py` -> `tests/test_season_engine.py`.
 - **Change Fab gap detection or Megascans ranking:** `export/ue5_fab_pipeline.py` -> `export/ue5_asset_catalog.py` -> `export/ue5_studio_controller.py` (`find_missing`, `add_listings`) -> `tests/test_fab_pipeline.py`.
 - **Debug PVE Megaplants baking or C++ parameter writes:** `export/ue5_pve_trees.py` -> `unreal/AIBiomeComposer/Source/AIBiomeComposerBridge/Private/PVEParameterBridge.cpp` -> `tests/test_asset_catalog_and_pve.py`.

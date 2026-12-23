@@ -6,7 +6,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from statistics import pstdev
 
-from .biome_rules import get_biome_rule
+from .biome_rules import growth_profile
 
 
 def depression(height, x, y, step=350):
@@ -55,9 +55,8 @@ def habitat_boxes(centre, half, radius, jitter, seed, height):
 
 def plan_ecology(biome_id, seed, centre, half, radius, local_xy, rocks, height=None):
     """Opt in explicitly. Unknown biomes must not inherit the default forest profile."""
-    rule = get_biome_rule(biome_id)
-    profile = rule.get("spatial_ecology")
-    if rule["id"] != biome_id or not profile:
+    profile = growth_profile(biome_id)["habitat"]
+    if not profile:
         return None
     boxes = habitat_boxes(centre, half, radius, profile["edge_jitter_cm"], seed, height)
     boxes["rocks"] = list(rocks)
