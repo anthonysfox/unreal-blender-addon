@@ -1,0 +1,671 @@
+"""Phase 4H.1b cedar structural variation experiment: offline tests with a fake Unreal adapter."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import math
+import random
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PATH = Path(__file__).resolve().parents[1] / "ai_biome_composer" / "export" / "ue5_tree_lab.py"
+_spec = importlib.util.spec_from_file_location("ue5_tree_lab_under_test", PATH)
+lab = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = lab
+_spec.loader.exec_module(lab)  # standalone: no package, no unreal
+
+SOURCE_PKG = "/Game/Megaplant_Library/Tree_Himalayan_Cedar/Tree_Himalayan_Cedar_01/PVE_Himalayan_Cedar_01"
+MEGA = "/Game/Megaplant_Library/Tree_Himalayan_Cedar/Tree_Himalayan_Cedar_01"
+PRESET = "/ProceduralVegetationEditor/SampleAssets/StarterContent/Presets/PVE_Preset_Spruce_02.PVE_Preset_Spruce_02"
+
+
+# ---------------------------------------------------------------- fake reflected objects
+
+class FakeParams:
+    """FPVGrowerParams as Python sees it: a detached copy."""
+
+    def __init__(self, values, fail_set=False):
+        self.values, self.fail_set = dict(values), fail_set
+
+    def get_editor_property(self, name):
+        return self.values[name]
+
+    def set_editor_property(self, name, value):
+        if self.fail_set:
+            raise RuntimeError("property is read-only")
+        self.values[name] = value
+
+    def export_text(self):
+        return "(" + ",".join(f"{lab.STRUCT_FIELD_TEXT.get(k, k)}={v}" for k, v in sorted(self.values.items())) + ")"
+
+
+class FakeSettings:
+    def __init__(self, path, values, mode="normal"):
+        self.path, self.values, self.mode = path, values, mode
+
+    def get_editor_property(self, name):
+        assert name == "grower_params"
+        return FakeParams(self.values, fail_set=self.mode == "raise")
+
+    def set_editor_property(self, name, params):
+        assert name == "grower_params"
+        if self.mode == "ignore":
+            return
+        self.values.clear()
+        self.values.update(params.values)
+        if self.mode == "clobber":
+            self.values["growth_cycles"] += 1
+
+
+def grower(seed=7023, cycles=35, **inputs):
+    return {"class": lab.GROWER, "inputs": inputs, "grower": {"random_seed": seed, "growth_cycles": cycles, "preset": PRESET}}
+
+
+def node(cls, **inputs):
+    return {"class": cls, "inputs": inputs}
+
+
+def mini_cedar():
+    """Two exports. Node names deliberately don't match the meshes they write."""
+    return {
+        "G_trunk": grower(cycles=75),
+        "G_crown": grower(cycles=35, In=[["G_trunk", "Out"]], Gravity=[["Grav", "Out"]]),
+        "Grav": node("PVGravitySettings"),
+        "Decl": node("PCGNamedRerouteDeclarationSettings", In=[["G_crown", "Out"]]),
+        "Use": {**node("PCGNamedRerouteUsageSettings", InvisiblePin=[["Decl", "InvisiblePin"]]), "declaration": "Decl"},
+        "Fol": {**node(lab.FOLIAGE_DISTRIBUTOR, In=[["Use", "Out"]]), "random_seed": 123456},
+        "G_side": grower(cycles=19),
+        "GraftPal": node("PVGraftPaletteSettings", In=[["G_side", "Out"]]),
+        # Real Graft Distributor pins (PVGraftDistributorSettings.cpp): Skeleton is the tree, Graft the twig. No "In".
+        "Graft": {**node(lab.GRAFT_DISTRIBUTOR, Skeleton=[["Fol", "Out"]], Graft=[["GraftPal", "Out"]], ParametricSettings=[]),
+                  "random_seed": 123456},
+        "Mesh": node("PVMeshBuilderSettings", In=[["Graft", "Out"]]),
+        "Tree_X_D_2": node("PVExportSettings", In=[["Mesh", "Out"]]),
+        "G_other": grower(cycles=27),
+        "GraftPal2": node("PVGraftPaletteSettings", In=[["G_side", "Out"]]),
+        "Mesh2": node("PVMeshBuilderSettings", In=[["G_other", "Out"]], Graft=[["GraftPal2", "Out"]]),
+        "Tree_X_E_0": node("PVExportSettings", In=[["Mesh2", "Out"]]),
+    }
+
+
+EXPORTS = [
+    {"node": "Tree_X_D_2", "mesh_name": "Tree_A", "mesh_type": "SKELETAL_MESH", "nanite_foliage": True,
+     "shape_preservation": "VOXELIZE", "folder": MEGA},
+    {"node": "Tree_X_E_0", "mesh_name": "Tree_B", "mesh_type": "SKELETAL_MESH", "nanite_foliage": True,
+     "shape_preservation": "VOXELIZE", "folder": MEGA},
+]
+
+
+def snapshot_of(nodes, package=SOURCE_PKG):
+    out = {}
+    for name, row in nodes.items():
+        row = copy.deepcopy(row)
+        row.setdefault("declaration", None)
+        row["settings_path"] = f"{package}.X:Graph.{name}.Settings"
+        out[name] = row
+    return {"package": package, "path": package + ".X", "nodes": out}
+
+
+# ---------------------------------------------------------------- fake Unreal adapter
+
+class FakeGraph:
+    def __init__(self, package, nodes):
+        self.package = package
+        self.nodes = copy.deepcopy(nodes)
+        self.settings = {name: FakeSettings(f"{package}.X:Graph.{name}.Settings", row["grower"])
+                         for name, row in self.nodes.items() if row.get("grower")}
+
+
+class FakeResult:
+    def __init__(self, ticks, value=None, error=""):
+        self.ticks, self._value, self._error = ticks, value, error
+
+    @property
+    def is_complete(self):
+        return self.ticks <= 0
+
+    @property
+    def error(self):
+        return self._error
+
+    @property
+    def value(self):
+        return self._value
+
+    def advance(self):
+        self.ticks -= 1
+
+
+class NS:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def tree_points(seed):
+    """Deterministic fake woody mesh: a fixed trunk plus seeded branches."""
+    pts = [(10 * math.cos(i), 10 * math.sin(i), i * 1.0) for i in range(1500)]
+    rng = random.Random(seed)
+    for _ in range(30):
+        z0, ang, length = rng.uniform(200, 1400), rng.uniform(0, math.tau), rng.uniform(150, 300)
+        pts += [(s * math.cos(ang), s * math.sin(ang), z0 + 0.3 * s) for s in range(0, int(length), 2)]
+    return pts
+
+
+class FakeOps:
+    def __init__(self, tmp, **opts):
+        self.tmp, self.opts = Path(tmp), opts
+        self.source = FakeGraph(SOURCE_PKG, mini_cedar())
+        self.graphs, self.calls, self.results, self.ticks = {}, [], [], {}
+        self.dirty = list(opts.get("dirty_before", []))
+        self.handle = None
+        self.saved = []
+
+    # lifecycle
+    def engine_version(self):
+        return "5.9.0-test"
+
+    def export_support(self):
+        return {"nanite_supported": True, "nanite_foliage_supported": True, "nanite_voxels_supported": True}
+
+    def saved_dir(self):
+        return self.tmp
+
+    def register_tick(self, fn):
+        self.handle = ("handle", fn)
+        return self.handle
+
+    def unregister_tick(self, handle):
+        assert handle is self.handle
+        self.calls.append("unregister")
+        self.handle = None
+
+    def log(self, _msg):
+        pass
+
+    # graphs
+    def load_graph(self, package):
+        assert package == SOURCE_PKG
+        return self.source
+
+    def graph_info(self, graph):
+        return {"package": graph.package, "path": graph.package + ".X"}
+
+    def snapshot(self, graph):
+        snap = snapshot_of(graph.nodes, graph.package)
+        for name, settings in graph.settings.items():
+            snap["nodes"][name]["grower"] = dict(settings.values)
+            snap["nodes"][name]["settings_path"] = settings.path
+        return snap
+
+    def export_entries(self, graph):
+        return copy.deepcopy(EXPORTS)
+
+    def grower_settings(self, graph, name):
+        return graph.settings[name]
+
+    def delete_lab_folder(self, folder):
+        lab.require_lab_path(folder)
+        self.calls.append(("delete", folder))
+        return not self.opts.get("delete_fails")
+
+    def create_work_graph(self, name, folder, source):
+        lab.require_lab_path(f"{folder}/{name}")
+        package = f"{folder}/{name}" + ("_1" if self.opts.get("rename") else "")
+        graph = FakeGraph(package, self.source.nodes)
+        if self.opts.get("share_settings"):
+            graph.settings = self.source.settings
+        for settings in graph.settings.values():
+            settings.mode = self.opts.get("write_mode", "normal")
+        self.graphs[name] = graph
+        self.calls.append(("create", package))
+        return graph
+
+    def execute(self, graph):
+        self.calls.append(("execute", graph.package))
+        res = FakeResult(self.opts.get("exec_ticks", 2), NS(succeeded=True, is_out_of_date=False, messages=[]))
+        self.results.append(res)
+        return res
+
+    def execution_state(self, graph):
+        return {"running": False, "has_result": True, "out_of_date": False}
+
+    def export(self, graph, node, cfg):
+        self.calls.append(("export", graph.package, node, dict(cfg)))
+        mesh = f"{cfg['folder']}/{cfg['mesh_name']}"
+        created = [f"{mesh}.{cfg['mesh_name']}"] + self.opts.get("extra_created", [])
+        warnings = []
+        if self.opts.get("parts"):
+            warnings.append(f"The exported mesh uses Nanite foliage part meshes that the export created or rebuilt next "
+                            f"to the foliage meshes they come from: {', '.join(self.opts['parts'])}. They aren't in CreatedAssets.")
+            self.dirty = sorted(set(self.dirty) | set(self.opts["parts"]))
+        self.dirty = sorted(set(self.dirty) | {mesh} | set(self.opts.get("dirty_protected", [])))
+        seed = graph.settings["G_trunk"].values["random_seed"]
+        self.meshes = getattr(self, "meshes", {})
+        self.meshes[mesh] = seed
+        value = NS(succeeded=True, warnings=[], nodes=[NS(node_name=node, status="Exported", message="",
+                                                           created_assets=created, warnings=warnings)])
+        res = FakeResult(self.opts.get("export_ticks", 2), value)
+        self.results.append(res)
+        return res
+
+    def cancel_execution(self, graph):
+        self.calls.append(("cancel_execution", graph.package))
+        return True
+
+    def cancel_export(self, graph):
+        self.calls.append(("cancel_export", graph.package))
+        return True
+
+    def inspect_mesh(self, path):
+        self.calls.append(("inspect", path))
+        seed = 1 if self.opts.get("seed_ignored") else self.meshes[path]
+        pts = tree_points(seed)
+        return {"path": path, "class": self.opts.get("mesh_class", "StaticMesh"), "points": pts,
+                "vertices": len(pts), "triangles": 2 * len(pts), "materials": [], "nanite": {"enabled": True}}
+
+    def dirty_packages(self):
+        return list(self.dirty)
+
+    def save_assets(self, paths):
+        for p in paths:
+            lab.require_lab_path(p)
+        self.saved.extend(paths)
+        return {p: True for p in paths}
+
+
+def drive(exp, ops, clock, *, max_ticks=500, step=1.0, before_tick=None):
+    for _ in range(max_ticks):
+        if exp.finished:
+            return
+        if before_tick:
+            before_tick()
+        clock[0] += step
+        for res in ops.results:
+            res.advance()
+        exp.tick(step)
+    raise AssertionError(f"experiment did not finish; stuck at {exp.stage}")
+
+
+def run(tmp, plan=None, **opts):
+    ops = FakeOps(tmp, **opts)
+    clock = [0.0]
+    done = []
+    exp = lab.CedarExperiment(ops, plan or lab.plan_cedar_experiment("Tree_A", source=SOURCE_PKG),
+                              clock=lambda: clock[0], on_done=done.append, run_id="test").start()
+    return exp, ops, clock, done
+
+
+# ---------------------------------------------------------------- tests
+
+class PlanAndGuardTests(unittest.TestCase):
+    def test_plan_is_deterministic_and_lab_scoped(self):
+        a, b = lab.plan_cedar_experiment(), lab.plan_cedar_experiment()
+        self.assertEqual(a, b)
+        self.assertEqual([(s["label"], s["seed"]) for s in a["specimens"]], [("A", 1337), ("B", 2049), ("C", 1337)])
+        for spec in a["specimens"]:
+            self.assertTrue(lab.is_lab_path(spec["work_path"]) and lab.is_lab_path(spec["mesh_path"]))
+        self.assertEqual(a["mesh_type"], "STATIC_MESH")
+
+    def test_plan_rejects_pairs_that_cannot_isolate_structure(self):
+        with self.assertRaises(ValueError):
+            lab.plan_cedar_experiment(specimens=(("A", 1), ("B", 1), ("C", 1)))
+        with self.assertRaises(ValueError):
+            lab.plan_cedar_experiment(specimens=(("A", 1), ("B", 2), ("C", 3)))
+        with self.assertRaises(ValueError):
+            lab.plan_cedar_experiment(specimens=(("A", -1), ("B", 2), ("C", -1)))
+
+    def test_target_and_shape_preservation_options(self):
+        plan = lab.plan_cedar_experiment()
+        self.assertEqual(plan["shape_preservation"], "VOXELIZE")
+        self.assertEqual(lab.plan_cedar_experiment(shape_preservation="NONE")["shape_preservation"], "NONE")
+        self.assertEqual(lab.plan_cedar_experiment(targets=("G_side",))["targets"], ["G_side"])
+        self.assertIsNone(lab.plan_cedar_experiment(shape_preservation=None)["shape_preservation"])
+        for bad in ({"targets": "everything"}, {"targets": []}, {"targets": ["G", "G"]},
+                    {"shape_preservation": "FAST"}):
+            with self.assertRaises(ValueError, msg=bad):
+                lab.plan_cedar_experiment(**bad)
+
+    def test_paths_outside_the_lab_are_refused(self):
+        for path in (SOURCE_PKG, "/Game/AIBiome/TreeLabX/Work", "/Game/AIBiome/TreeLab/../BakedTrees/SM", "/Engine/X"):
+            with self.assertRaises(PermissionError):
+                lab.require_lab_path(path)
+        self.assertEqual(lab.require_lab_path("/Game/AIBiome/TreeLab/Meshes/A/SM.SM"), "/Game/AIBiome/TreeLab/Meshes/A/SM")
+
+
+class TopologyTests(unittest.TestCase):
+    def test_export_resolved_by_mesh_name_and_growers_traced_through_reroutes(self):
+        res = lab.resolve_export_growers(snapshot_of(mini_cedar()), EXPORTS, "Tree_A")
+        self.assertTrue(res["ok"], res["diagnostics"])
+        self.assertEqual(res["export"]["node"], "Tree_X_D_2")
+        rows = {g["node"]: g for g in res["growers"]}
+        self.assertEqual(set(rows), {"G_trunk", "G_crown", "G_side"})
+        self.assertEqual(res["primary"], "G_trunk")
+        self.assertEqual((rows["G_trunk"]["role"], rows["G_trunk"]["stage"]), ("primary", 1))
+        self.assertEqual((rows["G_crown"]["role"], rows["G_crown"]["stage"]), ("chain_stage", 2))
+        self.assertEqual(rows["G_side"]["role"], "side")
+        self.assertEqual(rows["G_side"]["entered_via"], "Graft.Graft")
+        self.assertEqual(rows["G_side"]["shared_with"], ["Tree_B"])
+        self.assertEqual(rows["G_crown"]["param_inputs"], ["Gravity"])
+        self.assertEqual(set(res["foliage_seeds"]), {"Fol"})
+        self.assertEqual(set(res["graft_seeds"]), {"Graft"})
+
+    def test_graft_distributor_skeleton_carries_the_main_chain(self):
+        """Regression for run 20261222T231635: the chain stopped at GraftDistributor_11 and every Grower was 'side'."""
+        res = lab.resolve_export_growers(snapshot_of(mini_cedar()), EXPORTS, "Tree_A")
+        self.assertEqual(res["primary"], "G_trunk")
+        self.assertFalse(res["warnings"], res["warnings"])
+        self.assertFalse(res["diagnostics"], res["diagnostics"])
+        roles = {g["node"]: g["role"] for g in res["growers"]}
+        self.assertEqual(roles, {"G_trunk": "primary", "G_crown": "chain_stage", "G_side": "side"})
+
+    def test_real_cedar_shape_two_stages_on_skeleton_and_twig_on_graft(self):
+        """Mirrors PVE_Himalayan_Cedar_01: Grower_57 (75 cycles) -> Grower_52 (1) -> Skeleton, Grower_56 (1) -> Graft."""
+        nodes = {
+            "G57": grower(cycles=75),
+            "G52": grower(cycles=1, In=[["G57", "Out"]]),
+            "G56": grower(cycles=1),
+            "Graft": {**node(lab.GRAFT_DISTRIBUTOR, Skeleton=[["G52", "Out"]], Graft=[["G56", "Out"]]), "random_seed": 123456},
+            "Fol": {**node(lab.FOLIAGE_DISTRIBUTOR, In=[["Graft", "Out"]], Foliage=[]), "random_seed": 123456},
+            "Mesh": node("PVMeshBuilderSettings", In=[["Fol", "Out"]], Profile=[]),
+            "Exp": node("PVExportSettings", In=[["Mesh", "Out"]]),
+        }
+        exports = [dict(EXPORTS[0], node="Exp")]
+        res = lab.resolve_export_growers(snapshot_of(nodes), exports, "Tree_A")
+        rows = {g["node"]: g for g in res["growers"]}
+        self.assertEqual(res["primary"], "G57")
+        self.assertEqual((rows["G57"]["role"], rows["G57"]["stage"]), ("primary", 1))
+        self.assertEqual((rows["G52"]["role"], rows["G52"]["stage"]), ("chain_stage", 2))
+        self.assertEqual((rows["G56"]["role"], rows["G56"]["entered_via"]), ("side", "Graft.Graft"))
+        self.assertEqual(lab.target_growers(res, "primary"), ["G57"])
+        self.assertEqual(lab.target_growers(res, "main"), ["G57", "G52"])
+        self.assertEqual(lab.target_growers(res, ["G56"]), ["G56"])
+        with self.assertRaises(LookupError):
+            lab.target_growers(res, ["G99"])
+
+    def test_unknown_multi_input_node_reports_where_the_chain_stops(self):
+        nodes = mini_cedar()
+        nodes["Graft"]["class"] = "PVFutureCombinerSettings"
+        res = lab.resolve_export_growers(snapshot_of(nodes), EXPORTS, "Tree_A")
+        self.assertIsNone(res["primary"])
+        self.assertTrue(all(g["role"] == "side" for g in res["growers"]))
+        self.assertTrue(any("Main chain stops at Graft" in d and "Graft" in d and "Skeleton" in d
+                            for d in res["diagnostics"]), res["diagnostics"])
+        with self.assertRaises(LookupError):
+            lab.target_growers(res, "main")
+
+    def test_named_reroute_followed_by_declaration_when_no_edge_is_visible(self):
+        nodes = mini_cedar()
+        nodes["Use"]["inputs"] = {}
+        res = lab.resolve_export_growers(snapshot_of(nodes), EXPORTS, "Tree_A")
+        self.assertIn("G_trunk", [g["node"] for g in res["growers"]])
+        self.assertEqual(res["primary"], "G_trunk")
+
+    def test_high_cycle_count_does_not_pick_the_primary(self):
+        nodes = mini_cedar()
+        nodes["G_side"]["grower"]["growth_cycles"] = 500
+        res = lab.resolve_export_growers(snapshot_of(nodes), EXPORTS, "Tree_A")
+        self.assertEqual(res["primary"], "G_trunk")
+
+    def test_missing_or_duplicate_mesh_is_reported_not_guessed(self):
+        snap = snapshot_of(mini_cedar())
+        res = lab.resolve_export_growers(snap, EXPORTS, "Tree_Z")
+        self.assertFalse(res["ok"])
+        self.assertIn("0 Export nodes write", res["diagnostics"][0])
+        res = lab.resolve_export_growers(snap, EXPORTS + [dict(EXPORTS[0], node="Tree_X_D_9")], "Tree_A")
+        self.assertFalse(res["ok"])
+
+    def test_export_without_growers_gives_a_targeted_diagnostic(self):
+        nodes = mini_cedar()
+        nodes["Tree_X_D_2"]["inputs"] = {"In": []}
+        res = lab.resolve_export_growers(snapshot_of(nodes), EXPORTS, "Tree_A")
+        self.assertFalse(res["ok"])
+        self.assertIn("No Grower feeds Tree_X_D_2", res["diagnostics"][-1])
+
+    def test_dangling_edge_and_ambiguous_primary(self):
+        nodes = mini_cedar()
+        nodes["Mesh"]["inputs"]["In"].append(["G_other", "Out"])
+        nodes["Mesh"]["inputs"]["In"].append(["Ghost", "Out"])
+        res = lab.resolve_export_growers(snapshot_of(nodes), EXPORTS, "Tree_A")
+        self.assertIsNone(res["primary"])
+        self.assertTrue(any("ambiguous" in w for w in res["warnings"]))
+        self.assertTrue(any("Ghost" in d for d in res["diagnostics"]))
+        with self.assertRaises(LookupError):
+            lab.target_growers(res, "primary")
+        self.assertEqual(len(lab.target_growers(res, "upstream")), 4)
+
+    def test_unknown_connected_input_is_flagged_as_possible_override(self):
+        nodes = mini_cedar()
+        nodes["G_trunk"]["inputs"]["Growth Cycles"] = [["Grav", "Out"]]
+        res = lab.resolve_export_growers(snapshot_of(nodes), EXPORTS, "Tree_A")
+        row = next(g for g in res["growers"] if g["node"] == "G_trunk")
+        self.assertEqual(row["unknown_inputs"], ["Growth Cycles"])
+        self.assertTrue(any("RandomSeed is not overridable" in w for w in res["warnings"]))
+
+
+class WriteTests(unittest.TestCase):
+    def pair(self, mode="normal", shared=False):
+        source = FakeSettings("src", {"random_seed": 7023, "growth_cycles": 35})
+        work = source if shared else FakeSettings("dup", {"random_seed": 7023, "growth_cycles": 35}, mode)
+        return work, source
+
+    def test_nested_write_is_read_back_and_source_untouched(self):
+        work, source = self.pair()
+        rec = lab.write_grower_field(work, "random_seed", 1337, source_settings=source, node="G")
+        self.assertTrue(rec["ok"], rec)
+        self.assertEqual((rec["original"], rec["requested"], rec["readback"]), (7023, 1337, 1337))
+        self.assertEqual((rec["source_before"], rec["source_after"]), (7023, 7023))
+        self.assertTrue(rec["source_unchanged"] and rec["other_fields_unchanged"])
+        rec = lab.write_grower_field(work, "growth_cycles", 40, source_settings=source)
+        self.assertTrue(rec["ok"])
+
+    def test_silently_ignored_write_fails(self):
+        work, source = self.pair("ignore")
+        rec = lab.write_grower_field(work, "random_seed", 1337, source_settings=source)
+        self.assertFalse(rec["ok"])
+        self.assertIn("readback 7023 != requested 1337", rec["error"])
+
+    def test_setter_exception_is_recorded(self):
+        work, source = self.pair("raise")
+        rec = lab.write_grower_field(work, "random_seed", 1337, source_settings=source)
+        self.assertFalse(rec["ok"])
+        self.assertIn("read-only", rec["error"])
+
+    def test_write_reaching_the_source_fails(self):
+        work, source = self.pair(shared=True)
+        rec = lab.write_grower_field(work, "random_seed", 1337, source_settings=source)
+        self.assertFalse(rec["ok"])
+        self.assertFalse(rec["source_unchanged"])
+
+    def test_side_effect_on_other_fields_fails(self):
+        work, source = self.pair("clobber")
+        rec = lab.write_grower_field(work, "random_seed", 1337, source_settings=source)
+        self.assertFalse(rec["ok"])
+        self.assertFalse(rec["other_fields_unchanged"])
+
+    def test_writing_the_existing_value_proves_nothing(self):
+        work, source = self.pair()
+        self.assertFalse(lab.write_grower_field(work, "random_seed", 7023, source_settings=source)["ok"])
+
+
+class IsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.src = snapshot_of(mini_cedar())
+        self.work = "/Game/AIBiome/TreeLab/Work/PVE_CedarLab_A"
+        self.dup = snapshot_of(mini_cedar(), self.work)
+
+    def check(self, copy_pkg=None, dup=None):
+        return lab.verify_isolation({"package": SOURCE_PKG}, {"package": copy_pkg or self.work}, self.src,
+                                    dup or self.dup, ["G_trunk", "G_crown"], self.work)
+
+    def test_isolated_copy_passes(self):
+        self.assertTrue(self.check()["ok"])
+
+    def test_failures_are_specific(self):
+        self.assertIn("same package", " ".join(self.check(SOURCE_PKG, self.src)["problems"]))
+        self.assertIn("unique name", " ".join(self.check(self.work + "_1")["problems"]))
+        self.assertIn("outside", " ".join(self.check("/Game/Other/PVE_CedarLab_A")["problems"]))
+        shared = copy.deepcopy(self.dup)
+        shared["nodes"]["G_trunk"]["settings_path"] = self.src["nodes"]["G_trunk"]["settings_path"]
+        self.assertFalse(self.check(dup=shared)["ok"])
+
+
+class StructureTests(unittest.TestCase):
+    def test_reproduction_and_variation_verdicts(self):
+        a, b, c = (lab.describe_structure(tree_points(s)) for s in (1337, 2049, 1337))
+        mesh = {"vertices": a["points"], "triangles": 2 * a["points"]}
+        result, _ = lab.classify_reproduction(lab.compare_structures(a, c), mesh, dict(mesh))
+        self.assertEqual(result, "PASS")
+        cmp = lab.compare_structures(a, b)
+        self.assertEqual(lab.classify_variation(cmp)[0], "PASS", cmp)
+        self.assertEqual(lab.classify_variation(lab.compare_structures(a, c))[0], "FAIL")
+
+    def test_vertex_order_and_float_noise_do_not_break_reproduction(self):
+        pts = tree_points(7)
+        rng = random.Random(1)
+        noisy = [(x + rng.uniform(-0.001, 0.001), y, z) for x, y, z in reversed(pts)]
+        a, c = lab.describe_structure(pts), lab.describe_structure(noisy)
+        mesh = {"vertices": len(pts), "triangles": 1}
+        cmp = lab.compare_structures(a, c)
+        self.assertGreaterEqual(cmp["coverage"], 0.999)
+        self.assertEqual(lab.classify_reproduction(cmp, mesh, mesh)[0], "PASS")
+
+    def test_too_little_geometry_is_inconclusive(self):
+        a = lab.describe_structure(tree_points(1)[:50])
+        cmp = lab.compare_structures(a, a)
+        self.assertEqual(lab.classify_variation(cmp)[0], "INCONCLUSIVE")
+        self.assertEqual(lab.classify_reproduction(cmp, {}, {})[0], "INCONCLUSIVE")
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def finish(self, **opts):
+        exp, ops, clock, done = run(self.tmp.name, **opts)
+        drive(exp, ops, clock)
+        return exp, ops, done[0]
+
+    def test_full_run_passes_and_cleans_up(self):
+        exp, ops, report = self.finish(parts=[MEGA + "/SM_Needles_Part"])
+        self.assertEqual(report["verdict"], "PASS", report.get("error"))
+        self.assertEqual(report["reproduction"]["result"], "PASS")
+        self.assertEqual(report["variation"]["result"], "PASS")
+        self.assertEqual(report["protection"]["status"], "WARN")
+        self.assertIsNone(ops.handle)
+        self.assertEqual(ops.calls.count("unregister"), 1)
+        self.assertEqual([c[1] for c in ops.calls if c[0] == "create"],
+                         [f"{lab.WORK_FOLDER}/PVE_CedarLab_{x}" for x in "ABC"])
+        for c in (c for c in ops.calls if c[0] == "export"):
+            self.assertEqual(c[2], "Tree_X_D_2")
+            self.assertEqual(c[3]["mesh_type"], "STATIC_MESH")
+            self.assertTrue(lab.is_lab_path(c[3]["folder"] + "/x"))
+        self.assertTrue(all(lab.is_lab_path(p) for p in ops.saved))
+        self.assertEqual(lab.seed_table(ops.snapshot(ops.source)), lab.seed_table(snapshot_of(mini_cedar())))
+        writes = report["specimens"][1]["writes"]
+        self.assertEqual({w["node"] for w in writes}, {"G_trunk", "G_crown", "G_side"})
+        self.assertTrue(all(w["readback"] == 2049 for w in writes))
+        saved = Path(self.tmp.name, "AIBiome", "TreeLab", "cedar_ab_test.json")
+        self.assertEqual(json.loads(saved.read_text(encoding="utf-8"))["verdict"], "PASS")
+        self.assertTrue(saved.with_suffix(".md").exists())
+        self.assertIn(("delete", lab.WORK_FOLDER), ops.calls)
+        self.assertIn("SM_Needles_Part", " ".join(report["protection"]["warnings"]))
+        self.assertTrue(any(k.startswith("B.await_export") for k in report["timings_s"]))
+        self.assertTrue(all(c[3]["shape_preservation"] == "VOXELIZE" for c in ops.calls if c[0] == "export"))
+
+    def test_primary_only_run_writes_only_the_chain_root(self):
+        plan = lab.plan_cedar_experiment("Tree_A", targets="primary", source=SOURCE_PKG)
+        exp, ops, report = self.finish(plan=plan)
+        self.assertEqual(report["verdict"], "PASS", report.get("error"))
+        self.assertEqual(report["targets"], ["G_trunk"])
+        self.assertEqual({w["node"] for w in report["specimens"][1]["writes"]}, {"G_trunk"})
+
+    def test_unknown_explicit_target_is_inconclusive_before_any_copy(self):
+        plan = lab.plan_cedar_experiment("Tree_A", targets=["G_missing"], source=SOURCE_PKG)
+        exp, ops, report = self.finish(plan=plan)
+        self.assertEqual(report["verdict"], "INCONCLUSIVE")
+        self.assertEqual(report["error"]["kind"], "topology")
+        self.assertFalse([c for c in ops.calls if c[0] == "create"])
+        self.assertIsNone(ops.handle)
+
+    def test_rejected_write_stops_before_execution(self):
+        exp, ops, report = self.finish(write_mode="ignore")
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["error"]["kind"], "write")
+        self.assertIn("capability_gap", report)
+        self.assertFalse([c for c in ops.calls if c[0] == "execute"])
+        self.assertIsNone(ops.handle)
+
+    def test_isolation_failure_stops_before_writes(self):
+        for opts in ({"rename": True}, {"share_settings": True}):
+            exp, ops, report = self.finish(**opts)
+            self.assertEqual(report["error"]["kind"], "isolation", opts)
+            self.assertNotIn("writes", report["specimens"][0])
+            self.assertEqual(ops.source.settings["G_trunk"].values["random_seed"], 7023)
+
+    def test_execution_timeout_cancels_and_releases_the_tick(self):
+        exp, ops, clock, done = run(self.tmp.name, exec_ticks=10 ** 9)
+        drive(exp, ops, clock, step=60.0, max_ticks=100)
+        report = done[0]
+        self.assertEqual(report["status"], "timed_out")
+        self.assertEqual(report["verdict"], "INCONCLUSIVE")
+        self.assertIn(("cancel_execution", f"{lab.WORK_FOLDER}/PVE_CedarLab_A"), ops.calls)
+        self.assertIsNone(ops.handle)
+
+    def test_cancel_during_export(self):
+        exp, ops, clock, done = run(self.tmp.name, export_ticks=10 ** 9)
+        drive(exp, ops, clock, before_tick=lambda: exp.stage == "await_export" and exp.cancel("stop"))
+        report = done[0]
+        self.assertEqual(report["status"], "cancelled")
+        self.assertIn(("cancel_export", f"{lab.WORK_FOLDER}/PVE_CedarLab_A"), ops.calls)
+        self.assertIsNone(ops.handle)
+
+    def test_skeletal_result_is_not_silently_accepted(self):
+        exp, ops, report = self.finish(mesh_class="SkeletalMesh")
+        self.assertEqual(report["error"]["kind"], "mesh_type")
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(len([c for c in ops.calls if c[0] == "inspect"]), 1)
+
+    def test_assets_created_outside_the_lab_fail_the_export(self):
+        exp, ops, report = self.finish(extra_created=[MEGA + "/M_Leak.M_Leak"])
+        self.assertEqual(report["error"]["kind"], "export")
+        self.assertIn("outside", report["error"]["message"])
+        self.assertNotIn(MEGA + "/M_Leak", ops.saved)
+
+    def test_seed_without_effect_fails_variation(self):
+        exp, ops, report = self.finish(seed_ignored=True)
+        self.assertEqual(report["variation"]["result"], "FAIL")
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_protected_package_change_fails(self):
+        exp, ops, report = self.finish(dirty_protected=[MEGA + "/Tree_A"])
+        self.assertEqual(report["protection"]["status"], "FAIL")
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_stale_lab_folder_stops_the_run(self):
+        exp, ops, report = self.finish(delete_fails=True)
+        self.assertEqual(report["error"]["stage"], "prepare")
+        self.assertFalse([c for c in ops.calls if c[0] == "create"])
+
+    def test_cleanup_can_delete_work_copies(self):
+        plan = lab.plan_cedar_experiment("Tree_A", source=SOURCE_PKG, keep_work=False)
+        exp, ops, clock, done = run(self.tmp.name, plan=plan)
+        drive(exp, ops, clock)
+        self.assertTrue(done[0]["work_deleted"])
+        self.assertNotIn(f"{lab.WORK_FOLDER}/PVE_CedarLab_A", ops.saved)
+
+    def test_reentrant_tick_is_ignored(self):
+        exp, ops, clock, done = run(self.tmp.name)
+        exp._busy = True
+        exp.tick(1.0)
+        self.assertEqual(exp.stage, "prepare")
+
+
+if __name__ == "__main__":
+    unittest.main()
