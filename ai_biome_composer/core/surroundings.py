@@ -418,6 +418,12 @@ def carve_creek_into_surroundings(
     shoulders = creek_path.get("shoulders_m") or [3.0] * len(pts)
     column = max(0.15, float(depth_m) - float(water_surface_offset_m))
     bed_z_samples = [float(wz) - column for wz in water_z_samples_m]
+    natural = creek_path.get("natural_reaches")
+    if natural:
+        arc = creek_path["arc_lengths_m"]
+        for i, s in enumerate(arc):
+            # Deepen the receiving pool as its banks open up.
+            bed_z_samples[i] -= .65 * float(_smoothstep(arc[-1]-35, arc[-1], s))
 
     pos = data["positions"].copy()
     x = pos[..., 0]
@@ -441,8 +447,9 @@ def carve_creek_into_surroundings(
     best_sh = np.full(rx.shape, float(shoulders[0]), dtype=np.float64)
     best_bed = np.full(rx.shape, bed_z_samples[0], dtype=np.float64)
     best_wz = np.full(rx.shape, float(water_z_samples_m[0]), dtype=np.float64)
-    best_u = np.zeros(rx.shape, dtype=np.float64)
 
+    if natural:
+        shelf = np.zeros_like(rx)
     n_seg = len(pts) - 1
     for i in range(n_seg):
         ax, ay = float(pts[i][0]), float(pts[i][1])
@@ -459,29 +466,48 @@ def carve_creek_into_surroundings(
         d2 = (rx - px) ** 2 + (ry - py) ** 2
         closer = d2 < best_d2
         if np.any(closer):
+            if natural:
+                along = arc[i] + (arc[i+1]-arc[i])*t
+                side = np.sign(dx*(ry-py) - dy*(rx-px))
+                shelf = np.where(closer, side*np.sin(along/14), shelf)
             best_d2 = np.where(closer, d2, best_d2)
             best_hw = np.where(closer, hws[i] + (hws[i + 1] - hws[i]) * t, best_hw)
             best_sh = np.where(closer, shoulders[i] + (shoulders[i + 1] - shoulders[i]) * t, best_sh)
             best_bed = np.where(closer, bed_z_samples[i] + (bed_z_samples[i + 1] - bed_z_samples[i]) * t, best_bed)
             best_wz = np.where(closer, water_z_samples_m[i] + (water_z_samples_m[i + 1] - water_z_samples_m[i]) * t, best_wz)
-            best_u = np.where(closer, (i + t) / n_seg, best_u)
 
     dist = np.sqrt(best_d2)
-    # Match the inner tile U-trough + smooth bank shoulder profile, tapering gently at far tips.
-    tip_taper = _smoothstep(0.0, 0.04, best_u) * _smoothstep(1.0, 0.96, best_u)
+    if natural:
+        # Alternating shallow shelves on opposite banks. Retain the centre depth,
+        # stitched seam and full outer containment margin of the exported ribbon.
+        edge = np.maximum(np.abs(rx), np.abs(ry)) - half_tile_m
+        bar = _smoothstep(6., 35., edge) * _smoothstep(.1, .95, shelf)
+        bar *= 1 - _smoothstep(3., 5., best_hw)
+        best_hw *= 1 - .16*bar
+        best_sh *= 1 - .18*bar
+        # Recess the waterline into uneven shelves on the broad pool only.
+        # The ribbon and containment lip still extend past every shelf.
+        tip_x, tip_y = pts[-1]
+        u, v = rx-tip_x, ry-tip_y
+        pool = _smoothstep(3.2, 5.8, best_hw) * _smoothstep(2., 5., dist)
+        scallop = .5 + .3*np.sin(.57*u + .29*v) + .2*np.cos(.43*v - .19*u)
+        best_hw *= 1 - .28*pool*scallop
+        best_sh *= 1 - .12*pool*scallop
+    # Projection clamps to the last segment, so distance already rounds off each
+    # end. Keep full depth through the last sample and blend across that arc.
     inner_t = np.clip(dist / np.maximum(best_hw, 0.2), 0.0, 1.0)
     channel_z = best_bed + (best_wz - best_bed) * (inner_t ** 4) * 0.45
     outer_t = np.clip((dist - best_hw) / np.maximum(best_sh, 0.2), 0.0, 1.0)
     blend = outer_t * outer_t * (3.0 - 2.0 * outer_t)
     z_roi = z[roi]
     raw_target = np.where(dist <= best_hw, channel_z, channel_z * (1.0 - blend) + z_roi * blend)
-    carved_roi = np.minimum(z_roi, raw_target * tip_taper + z_roi * (1.0 - tip_taper))
+    carved_roi = np.minimum(z_roi, raw_target)
     # Subtle natural bank-lip containment on cross-slopes so outer ribbon edges stay buried.
     bank_rise = _smoothstep(best_hw, best_hw + np.maximum(best_sh * 0.5, 1.0), dist) * (
         1.0 - _smoothstep(best_hw + best_sh + 1.5, best_hw + best_sh + 7.5, dist)
     )
     bank_floor = best_wz + 0.30
-    contained = np.maximum(carved_roi, carved_roi + (bank_floor - carved_roi) * bank_rise * tip_taper)
+    contained = np.maximum(carved_roi, carved_roi + (bank_floor - carved_roi) * bank_rise)
     carved_roi = np.where(dist <= best_hw, carved_roi, contained)
     z[roi] = carved_roi
     pos[..., 2] = z
@@ -493,6 +519,18 @@ def carve_creek_into_surroundings(
     normal[:2] = normal[2]
 
     masks = data["masks"].copy()
+    if natural:
+        # Reuse the shader's hollow/weathering channel for mottling. Leave
+        # seams, slopes, woodland and the drainage channel itself intact.
+        mx, my = x, y_ue
+        zone = ((_smoothstep(8., 95., np.maximum(abs(mx), abs(my))-half_tile_m))
+                * (1-_smoothstep(470., 740., np.hypot(mx, my)))
+                * _smoothstep(.77, .95, normal[..., 2]) * (1-masks[..., 2]))
+        zone[roi] *= _smoothstep(0., 6., dist-best_hw)
+        meadow = zone > 0
+        noise = _fbm_2d(mx[meadow]/34., my[meadow]/34., octaves=3, seed=creek_path["spec"]["seed"]+311)
+        shade = masks[..., 1]
+        shade[meadow] = np.clip(shade[meadow] + zone[meadow]*(noise-.5)*1.4, 0., 1.)
     # Clear woodland mask in and beside the exterior creek channel so distant trees never stand in water.
     clear_woods = dist < (best_hw + best_sh + 3.5)
     woods_roi = masks[..., 2][roi]

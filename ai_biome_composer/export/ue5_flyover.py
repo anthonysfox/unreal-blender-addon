@@ -438,8 +438,9 @@ def build_rail_rig_data(keys: list[Key], *, look_distance_cm: float = 25000.0) -
 # Unreal side
 # ----------------------------------------------------------------------------
 
-def sequence_path(slug: str) -> str:
-    return f"/Game/AIBiome/{slug}/LS_{slug}_Flyover"
+def sequence_path(slug: str, *, creek_cinematic: bool = False) -> str:
+    suffix = "CreekCinematic" if creek_cinematic else "Flyover"
+    return f"/Game/AIBiome/{slug}/LS_{slug}_{suffix}"
 
 
 def spawn_camera_corridor_exclusion(
@@ -502,9 +503,10 @@ def build_sequence(unreal: Any, slug: str, keys: list[Key], *, sky_actor: Any = 
                    hours: tuple[float, float] | None = None, dof: bool = True,
                    focus_distance_cm: float = 6500.0, aperture_fstop: float | None = None,
                    lens_preset: str = "grounded_wide_establishing", focal_mm: float | None = None,
-                   use_rig_rail: bool = True, spawn_corridor_exclusion: bool = True) -> Any:
+                   use_rig_rail: bool = True, spawn_corridor_exclusion: bool = True,
+                   creek_cinematic: bool = False) -> Any:
     """Create (or refill) the biome's flyover sequence: decoupled CameraRigRail + LookAtTarget or direct camera."""
-    eal, path = unreal.EditorAssetLibrary, sequence_path(slug)
+    eal, path = unreal.EditorAssetLibrary, sequence_path(slug, creek_cinematic=creek_cinematic)
     folder, name = path.rsplit("/", 1)
     if eal.does_asset_exist(path):
         seq = eal.load_asset(path)
@@ -811,6 +813,7 @@ def render(
     cull_distance_scale: float | None = 3.0,
     min_cull_end_cm: float = 42000.0,
     use_staging_map: bool = True,
+    creek_cinematic: bool = False,
 ) -> str:
     """Render the flight with Movie Render Queue. Returns what it writes ("mp4" or "png frames")."""
     queue_system = unreal.get_editor_subsystem(unreal.MoviePipelineQueueSubsystem)
@@ -834,7 +837,8 @@ def render(
     job = queue.allocate_new_job(unreal.MoviePipelinePIEExecutorJob if hasattr(unreal, "MoviePipelinePIEExecutorJob")
                                  else unreal.MoviePipelineExecutorJob)
     job.job_name = f"AI Biome {slug}"
-    job.sequence = unreal.SoftObjectPath(f"{sequence_path(slug)}.LS_{slug}_Flyover")
+    path = sequence_path(slug, creek_cinematic=creek_cinematic)
+    job.sequence = unreal.SoftObjectPath(f"{path}.{path.rsplit('/', 1)[-1]}")
     job.map = unreal.SoftObjectPath(world_path)
     config = job.get_configuration()
     config.find_or_add_setting_by_class(unreal.MoviePipelineDeferredPassBase)
@@ -842,7 +846,8 @@ def render(
     config.find_or_add_setting_by_class(movie or unreal.MoviePipelineImageSequenceOutput_PNG)
     output = config.find_or_add_setting_by_class(unreal.MoviePipelineOutputSetting)
     output.output_directory = unreal.DirectoryPath(str(folder).replace("\\", "/"))
-    output.file_name_format = f"{slug}_flyover" if movie else f"{slug}_flyover.{{frame_number}}"
+    stem = f"{slug}_creek_cinematic" if creek_cinematic else f"{slug}_flyover"
+    output.file_name_format = stem if movie else stem + ".{frame_number}"
     output.output_resolution = unreal.IntPoint(1920, 1080)
     if start_frame is not None and end_frame is not None:
         output.use_custom_playback_range = True
@@ -954,7 +959,8 @@ def render(
                 state["weather"] = next(iter(sky_mod.find_actors_in_world(unreal, game_world, sky_mod.WEATHER_CLASS)), None)
                 try:
                     qmod = _quality_module()
-                    qmod.apply_quality_mode(unreal, "Cinematic", slug, world=game_world)
+                    qmod.apply_quality_mode(unreal, "Cinematic", slug, world=game_world,
+                                            managed_cvars=cvars if cvar_cls and cvars else ())
                 except Exception:
                     pass
                 try:

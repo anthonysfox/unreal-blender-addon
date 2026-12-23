@@ -94,6 +94,12 @@ def evaluate_gates(report, profile=None):
     if "cover_visibility" in report:
         timed.extend(AERIAL_HEIGHTS)
         fail_fps = max(45, fail_fps)
+    if report.get("flight_required"):
+        timed.append("creek_flight")
+        fail_fps = max(45, fail_fps)
+        p95 = report.get("performance", {}).get("creek_flight", {}).get("p95_ms")
+        gate("creek_flight.p95_ms", p95, "warn if 95th percentile exceeds 22.22 ms",
+             not p95, bool(p95 and p95 > 1000/45))
     for name in timed:
         timing = report.get("performance", {}).get(name, {})
         fps, ms = timing.get("fps", 0), timing.get("ms", 0)
@@ -135,6 +141,42 @@ def evaluate_gates(report, profile=None):
     scene = report.get("scene_integrity")
     if env.environment_mode(report) == env.FULL:
         evidence = scene or {}
+        if "transition_expected" in report:
+            actual = evidence.get("transition", {})
+            gate("transition_cover", actual, "exterior grass and ferns match planted counts",
+                 actual != report["transition_expected"] or not all(actual.get(k) for k in ("GrassMeshes", "FernMeshes")))
+            gate("transition_wet_roots", evidence.get("transition_wet_roots"), "no exterior cover in the creek",
+                 evidence.get("transition_wet_roots") != 0)
+        if report.get("survey_bands"):
+            gate("transition_floating", evidence.get("transition_floating"), "no roots >2 cm above exported triangles",
+                 evidence.get("transition_floating") != 0)
+            bands = evidence.get("bands_m", {})
+            gate("transition_distribution", len(bands), "grass and fern coverage through 300 m",
+                 len(bands) != 6 or any(not row["counts"].get(slot) for hi, row in bands.items()
+                                        if int(hi) <= 300 for slot in ("GrassMeshes", "FernMeshes")))
+            if report.get("flight_required"):
+                stream = evidence.get("stream", {})
+                gate("imported_ribbon", stream.get("bounds_error_cm"), "visible, world bounds within 2 cm",
+                     not stream.get("visible") or stream.get("bounds_error_cm", math.inf) > 2)
+                gate("stream_shader", stream.get("shader_version"), "current bank shader with zero error expressions",
+                     stream.get("shader_errors") != 0 or not stream.get("shader_version")
+                     or stream.get("shader_version") != stream.get("expected_shader_version"))
+                terrain = evidence.get("terrain_render", {})
+                nanite = report.get("terrain_nanite", False)
+                gate("terrain_nanite" if nanite else "terrain_fallback", terrain,
+                     "requested renderer and full fallback geometry",
+                     terrain.get("disallow_nanite") != (not nanite) or terrain.get("fallback_fraction") != 1,
+                     terrain.get("lod0_triangles") != terrain.get("export_triangles"))
+            if report.get("cinematic_available"):
+                clearance_cm = evidence.get("cinematic", {}).get("min_ground_clearance_cm")
+                gate("cinematic_clearance_cm", clearance_cm, "all camera keys at least 150 cm above terrain",
+                     clearance_cm is None or clearance_cm < 150)
+            if "expected_rushes" in report:
+                gate("pool_rushes", evidence.get("rush_count"), "nonempty colonies within the grass budget",
+                     not evidence.get("rush_count") or evidence.get("rush_count") != report["expected_rushes"])
+            if report.get("expected_trees"):
+                gate("exterior_trees", evidence.get("distant_trees"), "match planted tree count",
+                     evidence.get("distant_trees") != report["expected_trees"])
         expected = f"AI_Biome_{report.get('slug')}_Surroundings"
         gate("surroundings_required", evidence.get("surroundings"), "matching terrain mesh and distant woodland",
              evidence.get("surroundings") != [expected] or not evidence.get("surroundings_mesh")
@@ -162,13 +204,18 @@ def evaluate_gates(report, profile=None):
             gate("stream_excavation_m", stream.get("max_cut_m"), "warn over the WaterSpec max_cut_m",
                  False, bool(stream.get("cut_exceeded")))
             ext = scene.get("stream_extension")
-            if isinstance(ext, dict):
+            if env.environment_mode(report) == env.FULL or isinstance(ext, dict):
+                ext = ext or {}
                 gate("stream_ext_dry_bed", ext.get("dry_bed"), "exterior surroundings channel carved below water",
                      ext.get("dry_bed") != 0 or not ext.get("checked"))
                 gate("stream_ext_floating_edges", ext.get("floating_edges"),
                      "exterior ribbon edges buried in surroundings banks", ext.get("floating_edges") != 0)
                 gate("stream_ext_uphill_steps", ext.get("uphill_steps"), "extended water never rises downstream",
                      ext.get("uphill_steps") != 0)
+                # Historical _31 reports predate cap measurements. A fresh rich run must supply them.
+                if "exposed_ends" in ext or "transition_expected" in report:
+                    gate("stream_ext_ends", ext.get("exposed_ends"), "both water ribbon ends buried in banks",
+                         ext.get("exposed_ends") != 0)
     return rows
 
 
@@ -216,6 +263,29 @@ def compare_validation_runs(baseline, current, profile=None):
                 compare(name + "." + field, a, b, "warn >5% worse, fail >10% worse",
                         delta > .10 + 1e-9, delta > .05 + 1e-9)
             rows[-1].update(delta=b - a, delta_percent=100 * (b - a) / a)
+    if current.get("survey_bands"):
+        for slot in ("GrassMeshes", "FernMeshes"):
+            a, b = (r["slots"].get(slot, {}).get("tile", {}).get("count") for r in (baseline, current))
+            compare(slot+".preserved", a, b, "unchanged interior count", a != b)
+        for name in ("stream_bank", *AERIAL_HEIGHTS, "creek_flight"):
+            for field in (("fps", "low_1pct_fps", "p95_ms", "worst_ms") if name == "creek_flight" else ("fps",)):
+                a, b = (r["performance"].get(name, {}).get(field) for r in (baseline, current))
+                if a and b:
+                    compare(name+"."+field, a, b, "track change", False)
+                    rows[-1].update(delta=b-a, delta_percent=100*(b-a)/a)
+        prior = baseline.get("scene_integrity", {}).get("bands_m", {})
+        for hi, band in current["scene_integrity"].get("bands_m", {}).items():
+            old_band = prior.get(str(hi), prior.get(hi, {}))
+            for slot in ("GrassMeshes", "FernMeshes"):
+                old = old_band.get("per_m2", {}).get(slot)
+                if old is not None:
+                    density = band["per_m2"][slot]
+                    compare(f"exterior.{hi}m.{slot}.per_m2", old, density, "track density by band", False)
+                    rows[-1]["delta"] = density-old
+        for slot, count in current["scene_integrity"]["transition"].items():
+            old = baseline.get("scene_integrity", {}).get("transition", {}).get(slot)
+            if old is not None:
+                compare("exterior."+slot, old, count, "maintain or increase", count < old)
     return rows
 
 
@@ -298,6 +368,8 @@ def publish(folder, report, baseline=None):
             old = baseline["performance"][name]
             change = f" (Δ {t['ms']-old['ms']:+.3f} ms / {t['fps']-old['fps']:+.3f} FPS)"
         lines.append(f"- {name} {t['ms']:.2f} ms / {t['fps']:.2f} FPS{change}")
+        if "p95_ms" in t:
+            lines.append(f"  - p95 {t['p95_ms']:.2f} ms · 1% low {t['low_1pct_fps']:.2f} FPS · worst {t['worst_ms']:.2f} ms")
     for name, s in report["shaders"].items():
         lines.append(f"- {s.get('name', name)} v{s.get('version')} · {s.get('errors')} errors · "
                      f"pixel / vertex instructions {s.get('pixel')} / {s.get('vertex')}")
@@ -310,6 +382,23 @@ def publish(folder, report, baseline=None):
     for name, s in report["slots"].items():
         lines.append(f"| {name} | {s['tile']['count']} | {s['local']['count']} | {s.get('median_height_cm', '—')} |")
     lines.extend(_spatial_summary(report, diff))
+    if report.get("terrain_comparison"):
+        lines += ["", "## Terrain renderer comparison", "",
+                  "| View | Fallback FPS | Nanite FPS | Nanite minus fallback (ms) |",
+                  "|---|---:|---:|---:|"]
+        for name, row in report["terrain_comparison"].items():
+            a, b = row["fallback"], row["nanite"]
+            lines.append(f"| {name} | {a['fps']:.2f} | {b['fps']:.2f} | {b['ms']-a['ms']:+.2f} |")
+    if report.get("survey_bands"):
+        lines += ["", "## Exterior survey", "", "Bands use distance from the nearest tile edge in square rings.",
+                  "", "| Outer limit (m) | Category | Count | Instances/m² |", "|---:|---|---:|---:|"]
+        for hi, row in report["scene_integrity"]["bands_m"].items():
+            for slot, n in row["counts"].items():
+                lines.append(f"| {hi} | {slot} | {n:,} | {row['per_m2'][slot]:.5f} |")
+        if report.get("flight_required"):
+            lines += ["", f"Frames over 22.22 ms · {len(report.get('slow_frames', []))}",
+                      f"Creek stations · {len(report.get('creek_stations', []))}",
+                      "Review paired captures and the movie for water visibility and foliage popping."]
     for name, rows in (("Gates", gates), ("Regression", diff)):
         if not rows:
             continue

@@ -166,6 +166,7 @@ def export_native_ue5_pack(
     avoid_points_m: tuple[tuple[float, float, float], ...] | list[tuple[float, float, float]] = (),
     surroundings: bool = True,
     environment_mode: str | None = None,
+    natural_reaches: bool = False,
 ) -> dict[str, Any]:
     """Generate and write a complete UE5 Landscape & Mask pack directly in Python/NumPy without Blender."""
     if environment_mode is not None:
@@ -232,6 +233,7 @@ def export_native_ue5_pack(
             ws,
             stream_meta["water_z_samples_m"],
             lambda x_ue, y_ue: sample_near_height_ue(hills["near"], x_ue, y_ue),
+            natural_reaches=natural_reaches and environment_mode == env.FULL,
         )
         hills = carve_creek_into_surroundings(
             hills,

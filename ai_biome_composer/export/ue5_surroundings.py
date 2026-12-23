@@ -7,6 +7,7 @@ import random
 import struct
 import sys
 from array import array
+from bisect import bisect_left
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -62,6 +63,306 @@ def ring_triangles(rings: int, segments: int) -> list[tuple[int, int, int]]:
             out += [(a, c, b), (b, c, d)]
     return out
 
+
+def tile_half_cm(pack: dict[str, Any]) -> float:
+    n = pack["segments"] * 3
+    return max(abs(v) for v in pack["positions"][n:2 * n:3])
+
+
+def ring_height_sampler(pack: dict[str, Any]):
+    """Interpolate exported triangles in local UE cm, including the wraparound cell."""
+    n, rings, p = pack["segments"], pack["rings"], pack["positions"]
+
+    def height(x, y, *, with_vertex=False):
+        # _perimeter starts at (-half, +half) after the UE Y flip.
+        if not x and not y:
+            raise ValueError("The tile centre has no surrounding triangle")
+        if abs(y) >= abs(x):
+            side, fraction = (0, x / y) if y > 0 else (2, x / y)
+        else:
+            side, fraction = (1, -y / x) if x > 0 else (3, -y / x)
+        s = int((side + (fraction + 1) / 2) * (n // 4)) % n
+        t = (s + 1) % n
+        lo, hi = 1, rings - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            a, b = 3 * (mid * n + s), 3 * (mid * n + t)
+            if (p[b] - p[a]) * (y - p[a+1]) > (p[b+1] - p[a+1]) * (x - p[a]):
+                lo = mid
+            else:
+                hi = mid
+        a, b = 3 * (lo * n + s), 3 * (lo * n + t)
+        c, d = a + 3*n, b + 3*n
+        for i, j, k in ((a, c, b), (b, c, d)):
+            ax, ay = p[i], p[i+1]
+            ux, uy, vx, vy = p[j]-ax, p[j+1]-ay, p[k]-ax, p[k+1]-ay
+            det = ux * vy - uy * vx
+            u = ((x-ax)*vy - (y-ay)*vx) / det
+            v = ((y-ay)*ux - (x-ax)*uy) / det
+            if min(u, v, 1-u-v) >= -1e-4:
+                z = p[i+2] * (1-u-v) + p[j+2] * u + p[k+2] * v
+                return (z, i//3) if with_vertex else z
+        raise ValueError(f"No surrounding triangle at {x:.1f}, {y:.1f} cm")
+
+    return height
+
+
+TRANSITION_LIMITS = {"GrassMeshes": 450000, "FernMeshes": 85000, "ShrubMeshes": 18000,
+                     "BoulderMeshes": 12000, "LitterMeshes": 35000, "DeadwoodMeshes": 1500}
+
+
+def gravel_pockets(creek, ends, seed):
+    """Sparse bars separated by at least 23 m of channel. Leave the pool mouth open."""
+    rng = random.Random(seed+3161)
+    arc = creek["arc_lengths_m"]
+    selected = []
+    for i in rng.sample(ends, len(ends)):
+        if 10 < arc[i] < arc[-1]-27 and all(abs(arc[i]-arc[j]) >= 23 for j in selected):
+            selected.append(i)
+            if len(selected) == 12:
+                break
+    return selected
+
+
+def bank_candidate(rng, creek, ends, stone):
+    # A loose fan of larger stones shelters each rounded water cap.
+    terminal = rng.random() < (.045 if stone else .002)
+    i = rng.choice((0, len(creek["points_m"])-1)) if terminal else rng.choice(ends)
+    x, y = creek["points_m"][i]
+    nx, ny = creek["normals"][i]
+    offset = creek["half_widths_m"][i] + .6 + min(55., rng.expovariate(.38 if stone else .12))
+    if terminal:
+        angle = rng.uniform(-1.45, 1.45)
+        along = (-1 if i == 0 else 1) * offset * math.cos(angle)
+        offset *= math.sin(angle)
+    else:
+        if stone:
+            # Scatter around the shelf with a broad inland tail rather than tracing its edge.
+            sign = 1 if math.sin(creek["arc_lengths_m"][i]/14) > 0 else -1
+            offset = sign*(creek["half_widths_m"][i] + rng.triangular(-.4, 5., 1.4))
+            along = rng.triangular(-4., 4., 0.)
+        else:
+            offset *= rng.choice((-1, 1))
+            along = rng.uniform(-3.5, 3.5)
+    return (100*(x+nx*offset+ny*along), 100*(y+ny*offset-nx*along), terminal, i)
+
+
+def pool_rushes(creek, levels, height, blocked, seed, budget):
+    """Broken colonies above the waterline, with open gaps across the pool."""
+    rng = random.Random(seed+616)
+    cx, cy = creek["points_m"][-1]
+    nx, ny = creek["normals"][-1]
+    radius = creek["half_widths_m"][-1]
+    cells = set()
+    for attempt in range(min(2048, budget*32)):
+        if attempt % 96 == 0:
+            yield None
+        angle = rng.choice((-1.69, -.52, .92, 1.98)) + rng.triangular(-.38, .38, 0.)
+        r = radius + rng.uniform(.55, 3.8)
+        across, along = r*math.sin(angle), r*math.cos(angle)
+        x = 100*(cx + nx*across + ny*along)
+        y = 100*(cy + ny*across - nx*along)
+        key = (x//32, y//32)
+        if key in cells:
+            continue
+        z = height(x, y)-2
+        if not 14 <= z-levels[-1] <= 60 or blocked(x, y, z-1):
+            continue
+        cells.add(key)
+        yield (x, y, z, rng.uniform(0, 360), rng.uniform(.72, 1.32))
+        if len(cells) >= budget:
+            return
+
+
+def transition_batches(pack, slots, rules, seed, blocked=None, *, creek=None, levels=None, rush_path=None):
+    """Yield bounded planning work and then one mesh group per frame, in UE cm."""
+    n, p, masks = pack["segments"], pack["positions"], pack["masks"]
+    tile = tile_half_cm(pack)
+    # Rings are radial offsets from the square perimeter. Draw directly on
+    # their two triangles so even sloping banks use the rendered elevation.
+    radii = [math.hypot(p[i]-p[3*n], p[i+1]-p[3*n+1])
+             for i in range(3*n, len(p), 3*n)]
+    height = ring_height_sampler(pack)
+    ends = [i for i, xy in enumerate(creek["points_m"]) if max(map(abs, xy))*100 >= tile] if creek else []
+    pockets = gravel_pockets(creek, ends, seed) if ends else []
+    for slot, budget in TRANSITION_LIMITS.items():
+        paths = slots.get(slot)
+        if not paths:
+            continue
+        if slot == "GrassMeshes" and rush_path and ends and levels and blocked:
+            rushes = []
+            for item in pool_rushes(creek, levels, height, blocked, seed, min(120, budget)):
+                if item is None:
+                    yield None
+                else:
+                    rushes.append(item)
+            if rushes:
+                yield (slot, rush_path), rushes
+                budget -= len(rushes)
+        rule = rules[slot]
+        fern = slot == "FernMeshes"
+        rng = random.Random(seed + rule["seed"])
+        groups = {path: [] for path in paths}
+        count = 0
+        stone = slot == "BoulderMeshes"
+        shrubs = slot == "ShrubMeshes"
+        wood = slot == "DeadwoodMeshes"
+        occupied = set()
+        wet_counts = {}
+        for attempt in range(budget * 8):
+            if attempt % 512 == 0:
+                yield None
+            # Dense first metres, interleaved longer tails rather than a second hard edge.
+            # Retain the first metres, shift the additional budget into broad meadows.
+            reach = rng.expovariate(1 / (19500 if rng.random() < .72 else 3000))
+            if reach >= min(47500, radii[-1]):
+                continue
+            ring = max(1, bisect_left(radii, reach))
+            s = rng.randrange(n)
+            a, b = ring*n + s, ring*n + (s+1) % n
+            u, v = rng.random(), rng.random()
+            if u + v > 1:
+                a, b, c = b+n, b, a+n
+                u, v = 1-u, 1-v
+            else:
+                c = a+n
+            x, y, z = (p[3*a+k]*(1-u-v) + p[3*b+k]*u + p[3*c+k]*v for k in range(3))
+            candidates = pockets if stone else ends
+            bank = candidates and rng.random() < (.045 if stone else .23 if fern else .10)
+            terminal = False
+            if bank:
+                x, y, terminal, station = bank_candidate(rng, creek, candidates, stone)
+                if max(abs(x), abs(y)) <= tile + 8:
+                    continue
+                z, a = height(x, y, with_vertex=True)
+            sink = -6 if stone else -2 if wood else rng.uniform(*rule["sink"])
+            if max(abs(x), abs(y)) <= tile + (200 if wood else 8):
+                continue
+            wet_stone = False
+            if blocked and blocked(x, y, z + sink - 1):
+                if not (stone and bank and levels and -10 <= z-levels[station] <= 5):
+                    continue
+                if wet_counts.get(station, 0) >= 3:
+                    continue
+                wet_stone = True
+            if wood and (pack["normals"][3*a+2] < .97 or
+                         (blocked and any(blocked(x+dx, y+dy, z-12) for dx, dy in
+                                          ((170, 0), (-170, 0), (0, 170), (0, -170))))):
+                continue
+            if pack["normals"][3*a+2] < rule["normal_z"][0]:
+                continue
+            hollow, woods, rock = (masks[4*a+k] / 255 for k in (1, 2, 3))
+            patch = 0.5 + 0.25 * (math.sin(x*.0021 + math.sin(y*.0017)) + math.cos(y*.0033 - x*.0011))
+            patch = .7*patch + .3*(.5 + .5*math.sin(x*.00059 + math.cos(y*.00083) + y*.00032))
+            if fern:
+                habitat = .2 + .46*hollow + .34*woods
+            elif shrubs:
+                habitat = .28 + 2.5*woods*(1-woods)
+            elif stone:
+                habitat = .42 + .58*rock
+            elif wood or slot == "LitterMeshes":
+                habitat = .24 + .76*woods
+            else:
+                habitat = 1 - .63*woods
+            if bank:
+                habitat = max(habitat, .86)
+            probability = habitat * (1 if stone else 1-rock) * (.14 + 1.35*patch**1.6)
+            if not terminal and rng.random() > probability:
+                continue
+            if shrubs or stone or wood:
+                cell = 270 if wood else 140 if shrubs else 85 if terminal else 55
+                key = (x//cell, y//cell)
+                if key in occupied:
+                    continue
+                occupied.add(key)
+            if wet_stone:
+                wet_counts[station] = wet_counts.get(station, 0)+1
+            scale = rng.uniform(*rule["scale"]) * (.94 + .31*patch)
+            if stone:
+                # Desired diameter in cm, normalized to each scanned mesh at import.
+                scale = (rng.uniform(65, 155) if terminal else rng.uniform(60, 95) if wet_stone
+                         else rng.uniform(9, 32) if bank else rng.uniform(16, 55))
+            path = rng.choice(paths)
+            groups[path].append((x, y, z + sink, rng.uniform(0, 360), scale))
+            # Drain full batches incrementally so the generator never holds
+            # hundreds of thousands of transforms until the end of the slot.
+            if len(groups[path]) == 4096:
+                yield (slot, path), groups[path]
+                groups[path] = []
+            count += 1
+            if count == budget:
+                break
+        for path, places in groups.items():
+            if places:
+                yield (slot, path), places
+
+
+def rush_geometry(seed):
+    """Tapered, curved two-sided blades in cm with root-to-tip coloration."""
+    rng = random.Random(seed + 9901)
+    vertices, colors, uv, faces = [], [], [], []
+    for i in range(52):
+        theta = i*2.39996
+        dx, dy = math.cos(theta), math.sin(theta)
+        r = 13*math.sqrt(rng.random())
+        h = rng.uniform(65, 117) - 2*r
+        lean = rng.uniform(.65, 1.6)*r
+        width = rng.uniform(.48, 1.1)
+        hue = rng.uniform(.75, 1.2)
+        base = len(vertices)
+        for k in range(5):
+            t = k/4
+            reach = r + lean*t*t
+            for side in (-1, 1):
+                w = side*width*(1-.96*t*t)
+                vertices.append((dx*reach-dy*w, dy*reach+dx*w, h*t))
+                colors.append((hue*(.022+.12*t*t), hue*(.041+.17*t), .012+.024*t, 1.))
+                uv.append(((side+1)/2, t))
+            if k:
+                a = base+2*(k-1)
+                faces.extend(((a, a+1, a+2), (a+1, a+3, a+2)))
+    return vertices, colors, uv, faces
+
+
+# ---- Unreal side ----
+
+
+def create_rush_mesh(ue, slug, seed):
+    """Build a local opaque two-sided tuft without editing scanned assets."""
+    folder = f"{CONTENT_ROOT}/{slug}"
+    path = f"{folder}/SM_PoolRush"
+    eal, mel = ue.EditorAssetLibrary, ue.MaterialEditingLibrary
+    if eal.does_asset_exist(path) or eal.does_asset_exist(f"{folder}/M_PoolRush"):
+        raise RuntimeError("Pool rush assets require a fresh level")
+    mat = ue.AssetToolsHelpers.get_asset_tools().create_asset("M_PoolRush", folder, ue.Material, ue.MaterialFactoryNew())
+    mat.set_editor_property("two_sided", True)
+    color = mel.create_material_expression(mat, ue.MaterialExpressionVertexColor, -400, 0)
+    if not mel.connect_material_property(color, "", ue.MaterialProperty.MP_BASE_COLOR):
+        raise RuntimeError("Could not connect pool rush vertex color")
+    mel.recompile_material(mat)
+    if mel.get_material_error_expressions(mat):
+        raise RuntimeError("Pool rush material failed to compile")
+    eal.save_loaded_asset(mat, False)
+    vertices, colors, uv, faces = rush_geometry(seed)
+    buffers = ue.GeometryScriptSimpleMeshBuffers()
+    buffers.set_editor_property("vertices", [ue.Vector(*p) for p in vertices])
+    buffers.set_editor_property("vertex_colors", [ue.LinearColor(*c) for c in colors])
+    buffers.set_editor_property("uv0", [ue.Vector2D(*p) for p in uv])
+    buffers.set_editor_property("triangles", [ue.IntVector(*f) for f in faces])
+    dynamic = ue.DynamicMesh()
+    ue.GeometryScript_MeshEdits.append_buffers_to_mesh(dynamic, buffers)
+    options = ue.GeometryScriptCreateNewStaticMeshAssetOptions()
+    options.set_editor_property("enable_recompute_normals", True)
+    options.set_editor_property("enable_recompute_tangents", True)
+    options.set_editor_property("enable_nanite", False)
+    options.set_editor_property("enable_collision", False)
+    mesh = ue.GeometryScript_NewAssetUtils.create_new_static_mesh_asset_from_mesh(dynamic, path, options)
+    mesh = mesh[0] if isinstance(mesh, tuple) else mesh
+    if mesh is None:
+        raise RuntimeError("Could not build pool rush geometry")
+    mesh.set_material(0, mat)
+    eal.save_loaded_asset(mesh, False)
+    return path
 
 def build_mesh(unreal: Any, pack: dict[str, Any], slug: str, material: Any) -> Any:
     """Create this biome's surroundings mesh, or refill it when it already exists."""
@@ -592,7 +893,8 @@ def clear_trees(unreal: Any, slug: str) -> None:
 
 @_with_foliage_cells
 def plant_trees(unreal: Any, slug: str, spots: list[tuple[float, ...]], tree_paths: list[str],
-                looks: dict[str, list[str]] | None = None, *, water_z_cm: float | None = None) -> int:
+                looks: dict[str, list[str]] | None = None, *, water_z_cm: float | None = None,
+                tree_limit: int | None = None) -> int:
     """Plant the hills with the biome's own trees as solid foliage instances, staying clear of flood sandbars."""
     clear_trees(unreal, slug)
     eal = unreal.EditorAssetLibrary
@@ -636,8 +938,22 @@ def plant_trees(unreal: Any, slug: str, spots: list[tuple[float, ...]], tree_pat
     kept = 0
     # Full PVE assemblies overflow the visible part buffer at the old 30k valley density.
     # Subsample deterministically across the entire valley, leaving the hero tile alone.
-    if any(voxel_flags.get(path) for path in kinds) and len(spots) > 8000:
-        spots = random.Random(1907).sample(spots, 8000)
+    limit = tree_limit or (8000 if any(voxel_flags.get(path) for path in kinds) else len(spots))
+    if len(spots) > limit:
+        rng = random.Random(1907)
+        if tree_limit and tree_limit > 8000:
+            # Keep a valley-wide population and spend the increase near the flight.
+            base = rng.sample(range(len(spots)), 8000)
+            used = set(base)
+            near = [i for i, spot in enumerate(spots)
+                    if i not in used and max(abs(spot[0]), abs(spot[1])) < 60000]
+            extra = rng.sample(near, min(len(near), limit-len(base)))
+            used.update(extra)
+            if len(used) < limit:
+                extra.extend(rng.sample([i for i in range(len(spots)) if i not in used], limit-len(used)))
+            spots = [spots[i] for i in base+extra]
+        else:
+            spots = rng.sample(spots, limit)
     for x, y, z, yaw, scale, pick in spots:
         if z < min_tree_z:
             continue
@@ -678,11 +994,6 @@ def near_heights(placement: Any, pack: dict[str, Any]) -> Any:
         return None
     step = 2.0 * near["half"] / (near["size"] - 1)
     return placement.HeightField((-near["half"], -near["half"]), (step, step), (near["size"], near["size"]), near["z"])
-
-
-def tile_half_cm(pack: dict[str, Any]) -> float:
-    n = pack["segments"] * 3
-    return max(abs(v) for v in pack["positions"][n:2 * n:3])
 
 
 def rock_spots(placement: Any, heights: Any, tile: float, shapes: dict[str, dict[str, Any]],
@@ -803,7 +1114,7 @@ def near_spots(placement: Any, heights: Any, tile: float, slots: dict[str, dict[
 
 @_with_foliage_cells
 def plant_near(unreal: Any, slug: str, spots: dict[tuple[str, str], list[tuple[float, ...]]], rules: dict[str, dict[str, Any]],
-               looks: dict[str, Any]) -> int:
+               looks: dict[str, Any], *, transition_index: int | None = None) -> int:
     """Add full-valley small plants & shrubs as HISM foliage (``clear_trees`` removes it with the rest)."""
     eal, total = unreal.EditorAssetLibrary, 0
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
@@ -819,7 +1130,28 @@ def plant_near(unreal: Any, slug: str, spots: dict[tuple[str, str], list[tuple[f
         pitch = 86.0 if rule.get("lay") else 0.0
 
         # Split dense groundcover into near-detail and mid-carpet cull tiers so walking runs fast and renders reach far.
-        if slot in tiered_slots and len(places) >= 20:
+        if transition_index is not None:
+            name = f"FT_{slug}_Transition_{transition_index}"
+            split = int(len(places) * 0.6)
+            if slot == "DeadwoodMeshes":
+                # Scanned branches already lie flat. Rotate only upright source meshes.
+                box = mesh.get_bounding_box()
+                pitch = 90. if box.max.z-box.min.z > max(box.max.x-box.min.x, box.max.y-box.min.y) else 0.
+                base = box.min.x if pitch else box.min.z
+                places = [(x, y, z-base*scale, yaw, scale) for x, y, z, yaw, scale in places]
+            if slot == "BoulderMeshes":
+                box = mesh.get_bounding_box()
+                span = max(1., box.max.x-box.min.x, box.max.y-box.min.y)
+                places = [(x, y, z+6-(box.min.z+.22*(box.max.z-box.min.z))*d/span, yaw, d/span)
+                          for x, y, z, yaw, d in places]
+            # Interleave nearby and persistent specimens, then sort within each
+            # tier for spatial locality. Stagger end distances even on non-fading materials.
+            drift = (transition_index * 1597) % 6000
+            chunks = ((name, (14500+drift, 22500+drift), places[:split]),
+                      (name + "_Far", (26000+drift, 36500+drift), places[split:]))
+            for _, _, chunk in chunks:
+                chunk.sort(key=lambda p: (p[0]//5000, p[1]//5000))
+        elif slot in tiered_slots and len(places) >= 20:
             split = int(len(places) * 0.55)
             chunks = (
                 (f"FT_{slug}_Near_{i}", (5500, 10500), places[:split]),

@@ -1,13 +1,178 @@
-# AI Biome Composer — Antigravity handoff, Phase 4G Complete
+# AI Biome Composer — Phase 4G.4d cinematic polish and rendering stability
 
-## Start here
+## 4G.4d verification
 
-**Phase 4G (4G.1–4G.3) is verified in Unreal 5.9 on Windows** (`reference_clearing_31` / `20261222T070213_969031Z`, **46/46 PASS**, 73.48–96.58 FPS across all five timed views, zero exterior `dry_bed`, `floating_edges`, or `uphill_steps`).
+Offline and Unreal verification are pending. Keep `reference_clearing_5` and `20261222T205938_337234Z` intact, along with all earlier protected levels and promoted files. Build a new rich full level. No baseline promotion.
 
-**Next tasks:**
-1. Promote `20261222T070213_969031Z` to the `full_environment_reference_clearing_31` baseline in CodexBuilding.
-2. Render 1080p / 4K MRQ stills (`render_reference_stills`) and build/preview the Sequencer cinematic flyover (`StudioSession.make_flyover` / `play_flyover` / `render_flyover`) on `reference_clearing_31`.
-3. Clean up intermediate builds (`reference_clearing_15`–`_21`, `_23`–`_30`) while preserving `_14`, `_22`, and `_31`.
+The _5 run passed 58 gates, 45 comparisons with _31 and 66 with _4. Flight performance was 82.72 FPS, 58.22 FPS 1% low, 14.61 ms p95 and 20.70 ms worst. MRQ then set `r.RayTracing.Nanite.Mode` to 1 and logged three vertex and three index buffer overflows during the successful benchmark render. The 72 s movie was absent at review time.
+
+Creek MRQ jobs now request mode 0, using fallback geometry for ray tracing. The PIE quality pass leaves the override to MRQ. Check shadows and reflections because the fallback can diverge from detailed raster geometry. The terrain Nanite switch is independent. The previous 613,500 exterior budget includes up to 120 generated rush clumps charged to the grass category. Review the new shelves, shoreline gaps, rushes, meadow shading and stone clusters, particularly beyond the second seam.
+
+Use the build and generation steps below. Include `tests/test_sky_and_flyover.py` in the offline tests. Once the fresh build succeeds, use this comparison in place of the historical _4 comparison.
+
+```python
+run = run_reference_validation(profile="walkable_cinematic", baseline=root / "baselines" / "full_environment_reference_clearing_31.json", comparison=root / "20261222T205938_337234Z" / "report.json", probe_creek=True)
+print(run)
+```
+
+Check `pool_rushes`, the 23 cinematic previews and the paired upstream and pool timings under `terrain_comparison`. The pairs run after the original benchmark and restore the terrain component flag. Keep the full-detail fallback as the initial setting. Repeat with `terrain_nanite=True` on another fresh level if comparing a complete Nanite flight. Inspect the 72 s film for canopy intersections, foliage LOD changes and camera motion. See [movie commands](#two-independent-movies).
+
+After rendering, replace the timestamp with the new validation folder name in PowerShell.
+
+```powershell
+& $python tools/audit_creek_render.py "$HOME/OneDrive/Documents/Unreal Projects/CodexBuilding/Saved/AIBiome/validation/<timestamp>"
+```
+
+The audit checks matching completed jobs in Saved/Logs. Verify both routes appear with mode 0, zero vertex and index overflows and ok true. Missing log evidence requires review. The editor validation pass precedes MRQ and cannot certify the movie.
+
+## 4G.4c verification
+
+Historical 4G.4c workflow. Preserve `reference_clearing_4` and all outputs under `20261222T202008_068566Z`, including its benchmark movie. Preserve `_31`, `_2` and the promoted JSON files. Generate a fresh level for every experiment. No baseline promotion.
+
+The verified 4G.4b run on `_4` passed 56 gates, 45 comparisons against `_31` and 51 against `_2`. The corrected bank shader compiled with zero reported errors. The 28 m/s flight averaged 87.29 FPS, with 56.17 FPS 1% low, 14.38 ms p95 and 19.82 ms worst frame. The movie showed bare terrain outside the tile, especially after the second seam, and a straight downstream reach.
+
+### Build and compare
+
+Close CodexBuilding before installation. From the repository root in PowerShell run
+
+```powershell
+$python = "C:/Program Files/Blender Foundation/Blender 5.3/5.3/python/bin/python.exe"
+& $python -m unittest tests/test_reference_biome.py tests/test_reference_validation.py tests/test_water_hydrology.py tests/test_spatial_ecology.py tests/test_reference_material_ecology.py tests/test_cinematic_render.py tests/test_ue5_flyover.py tests/test_unreal_plugin.py
+& $python build_unreal_plugin.py --install "$HOME/OneDrive/Documents/Unreal Projects/CodexBuilding"
+```
+
+Restart Unreal, wait for the Asset Registry and start from a saved map. Use Output Log Python mode.
+
+```python
+import unreal
+from pathlib import Path
+from ai_biome_composer.export.ue5_reference_biome import run_reference_biome
+from ai_biome_composer.export.ue5_reference_validation import run_reference_validation, render_creek_flight
+root = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())) / "AIBiome" / "validation"
+results = []
+job = run_reference_biome(environment_mode="full_environment", ground_detail="rich", water=True, terrain_nanite=False, on_done=results.append)
+```
+
+After completion check `print(results[-1]["status"], results[-1].get("error"))`. Keep the new level active in a realtime unpiloted Lit viewport. Wait for validation to finish in the foreground.
+
+```python
+run = run_reference_validation(profile="walkable_cinematic", baseline=root / "baselines" / "full_environment_reference_clearing_31.json", comparison=root / "20261222T202008_068566Z" / "report.json", probe_creek=True)
+print(run)
+```
+
+Review `diff.json` for the protected baseline and `comparison.json` for the separate comparison with `_4`. Inspect the six density bands, especially 40–300 m. Verify unchanged 303,191 interior grass and 69,194 ferns, dry roots, grounded props, continuous water and at least 45 FPS. Exterior ceilings are 450,000 grass, 85,000 ferns, 18,000 shrubs, 12,000 stones, 35,000 litter, 1,500 deadwood and 12,000 trees. Check for PVE visible-part buffer warnings. Inspect both banks, gravel shelves, the narrower spring and the wider, deeper pool. The shader gain changes only on the new stream instance.
+
+The benchmark still runs at 28 m/s with a 60 m height and 32 m look-ahead. The new meanders change the measured arc length and duration. Compare by station and seam, using `flight_route` and `creek_stations`. The default uses the same full-detail terrain fallback as `_4`. For a timed Nanite experiment repeat the build on another fresh level with `terrain_nanite=True`. The paired diagnostic screenshots temporarily switch renderers before timing.
+
+### Two independent movies
+
+Review the seven `cinematic_*s.png` previews before rendering. The 72 s cinematic uses a 28 mm lens, three low passes, higher canopy reveals and a pool approach. Terrain clearance is checked at 433 keys. Check branches and between-key clearance visually. Enable Movie Render Queue and Sequencer Scripting. Save the fresh map and start each command with an empty queue. Run one at a time, waiting for the editor to return to the fresh map between renders.
+
+```python
+print(render_creek_flight(run))
+```
+
+```python
+print(render_creek_flight(run, cinematic=True))
+```
+
+The benchmark uses `LS_<slug>_Flyover` and `creek_flight/`. The cinematic uses `LS_<slug>_CreekCinematic` and `creek_cinematic/`. Neither replaces an existing sequence or creates a camera exclusion. Review 1080p MP4 or PNG frames for canopy clipping, water tint, visible density changes and abrupt culling. MRQ output does not measure realtime frame cadence.
+
+## 4G.4b verification
+
+Historical workflow for the verified 4G.4b run. Use the 4G.4c commands above for new builds.
+
+The saved 4G.4 pack and cached `reference_clearing_2.bin` have identical SHA-256 hashes. At 11 exterior transects spaced about 50 m apart, the exported bed was 41–56 cm below water at the centre. Sampling every 10 cm across the local normal gave 5.7–7.7 m of submerged ground. The terminal cameras target the correct XY from 60 m above and 32 m back. Both show brown terrain in the channel. The old run lacks intermediate exterior captures, so it cannot establish the first lost frame or prove a Nanite failure. The stream is a non-Nanite ribbon. Pixel depth softens reflections, opacity controls foam coverage and the original absorption preferentially removes blue.
+
+The new reference uses the existing full triangle fallback on the surroundings component. A per-level Single Layer Water master increases optical density and red absorption over the first 60 m beyond the square. Interior coefficients, ribbon, excavation and heightmap are unchanged. Both changes are experiments. The detailed terrain costs more to draw. Check the actual imported LOD0 count against 1,041,984 triangles (604 rings × 864 segments, 603 strips).
+
+Exterior budgets are 180,000 grass, 35,000 ferns, 8,000 shrubs, 3,500 scaled stones and 11,500 litter. Sample the ring triangles and extra bank corridors with deterministic masks and patches. Larger stones frame the rounded ends. The old 160 m limit excluded both tips. The new long tail reaches about 410 m radially. Staggered foliage culling and spatial sorting spread transitions. Actual fading depends on the asset material. Rich clip, LOD and WPO settings on the tile stay unchanged.
+
+Run the [offline checks and installation](#offline-checks-and-installation) below. Restart Unreal on a saved map. Wait for Asset Registry scanning. Use the generation block in [Verify 4G.4](#verify-4g4) below. On success keep the fresh level active, unpiloted, realtime Lit and foreground. Use this validation block in place of the historical one.
+
+```python
+from ai_biome_composer.export.ue5_reference_validation import render_creek_flight
+run = run_reference_validation(profile="walkable_cinematic", baseline=root / "baselines" / "full_environment_reference_clearing_31.json", comparison=root / "20261222T194004_702701Z" / "report.json", probe_creek=True)
+print(run)
+```
+
+Allow several minutes. `diff.json` controls regression status against the promoted baseline. `comparison.json` separately tracks _2. Require 303,191 grass and 69,194 ferns inside, zero wet and floating roots, no lost channel sections and at least 45 FPS in each static view and flight. Floating checks use exported triangle heights with 2 cm tolerance, and mesh bottoms for stones. Inspect the actual rendered contact too. Review `slow_frames` by arc distance against p95, worst and 1% low.
+
+Read `reach_*` images in order, every 50 m plus seams and tips. High uses the benchmark framing, low aims from approximately 9 m up and 12 m back. Compare low against dry (hidden water), legacy_optics (original absorption and density), and nanite (alternate terrain). Compare high against nanite_high. A change only with terrain rendering implicates simplification. A weak low/dry difference with visible water under another material implicates optics. Use overlapping views and video to narrow any loss to a frame. Timing and bounds alone cannot certify visibility.
+
+After completion save the fresh map if dirty. Start with an empty Movie Render Queue and no existing flyover on that level. Enable Movie Render Queue and Sequencer Scripting.
+
+```python
+print(render_creek_flight(run))
+```
+
+This creates the new level's sequence and writes 1080p MP4 or PNG frames to `run/creek_flight` at 24 fps. Inspect at normal speed and frame by frame near both seams. Use frame × 28/24 for approximate arc metres. MRQ cinematic quality and warmup differ from editor cadence. The render helper refuses to overwrite an existing sequence.
+
+## 4G.4 evidence and original brief
+
+**Start 4G.4b by diagnosing exterior creek visibility.** 4G.4 passed Unreal validation, but neither endpoint screenshot shows a clearly identifiable water surface. Both show extensive bare ground. The cause is still unknown. Read [AGENTS.md](../AGENTS.md) and [PROJECT_STATUS.md](PROJECT_STATUS.md), then inspect the working tree on `phase4g-environmental-depth`. Preserve the uncommitted 4G.4 changes.
+
+Open the evidence under `C:/Users/owner/OneDrive/Documents/Unreal Projects/CodexBuilding/Saved/AIBiome/validation/`. Each run folder contains `report.json`, `summary.md` and screenshots. The latest also contains `diff.json`.
+
+| Role | Level | Run folder | Result |
+|---|---|---|---|
+| Promoted full baseline | `reference_clearing_31` | `20261222T070213_969031Z` | 46/46 gates, static views only |
+| Latest 4G.4 comparison | `reference_clearing_2` | `20261222T194004_702701Z` | 51/51 gates and 40/40 comparisons against `_31` passed |
+
+Keep both levels, their outputs and the promoted JSON untouched. The lower suffix belongs to the newer build. Use a fresh level for every experiment. Only promote a baseline with explicit user approval. The existing 1080p and 4K stills and flyover MP4 belong to `_31`. The 4G.4 moving benchmark recorded timings without recording video.
+
+### Verified 4G.4 results
+
+The old exterior checks stopped at 300 m. Of 33 more distant samples on the exported `_31` triangles, 11 had insufficient bed clearance and three had floating edges.
+
+4G.4 keeps full channel depth through both tips, rounds the excavation beyond each endpoint and carries the water surface under the terminal banks. Validation samples exported triangles along the entire exterior ribbon, including midpoints and end caps. Rich full builds inherit the tile's grass and fern materials on a thinning band extending about 160 m into the hills. Budgets are 52,000 grass and 10,000 ferns, with 60% culled by 205 m and the remainder by 320 m. The central tile survey remains separate.
+
+The latest run checked 153 interior and 212 exterior sections with zero dry beds, floating edges, exposed ends or uphill steps. Interior terrain error was 0.01 cm and maximum excavation was 3.0818 m. These checks establish sampled geometry. Rendered water visibility still needs direct inspection.
+
+Interior counts held at 303,191 grass and 69,194 ferns. All 428,951 interior water checks were clean. The exterior survey found 52,000 grass, 10,000 ferns, zero wet roots and 8,000 distant trees. The matched aerials show only a modest improvement near the edges. The central clearing and stream bank remain strong.
+
+| Foreground Game View | `_31` FPS | 4G.4 FPS |
+|---|---:|---:|
+| Wide establishing | 82.90 | 81.00 |
+| Rock foliage | 86.10 | 86.13 |
+| Stream bank | 73.48 | 72.91 |
+| Aerial 60 m | 93.40 | 90.66 |
+| Aerial 120 m | 96.58 | 93.90 |
+| Moving creek flight | — | 89.38 |
+
+The flight measured 2,631 frames over 29.44 seconds. Mean frame time was 11.19 ms, p95 was 14.38 ms, the 1% low was 54.82 FPS and the worst frame took 44.30 ms. The average cleared the target, with at least one noticeable frame-time spike.
+
+### Phase 4G.4b original objectives
+
+1. **Find where the water disappears.** Review `upstream_end.png`, `downstream_end.png`, `aerial_60m.png`, `aerial_120m.png`, `stream_bank.png` and `wide_establishing.png`. Add matched low oblique and aerial captures at regular intervals along both reaches, crossing both tile seams. Verify camera placement and compare the exported triangles, imported surroundings and rendered ribbon. Isolate Nanite simplification, water material visibility and depth or occlusion with controlled comparisons before changing generation. Inspect `core/surroundings.py` and `export/ue5_{surroundings,water,reference_validation}.py` under `ai_biome_composer/`. Once diagnosed, make both ends read naturally, considering a sheltered spring and a receiving pool. Preserve the interior creek and heightmap.
+2. **Fill the exterior selectively.** Trial total exterior budgets of 180,000 grass, 35,000 ferns, 8,000 shrubs and 15,000 small rocks or debris. These are experimental ceilings, not quotas. Extend coverage along banks and into woodland with irregular fern colonies, understory, stone clusters, varied grass and natural gaps. Improve distant soil shading. Reuse project assets, existing biome rules and the rich clip overrides of 0.14 for grass and 0.18 for ferns. Preserve interior density, LOD and WPO settings. Keep the change scoped to rich full builds.
+3. **Verify flight continuity.** Retain the existing 28 m/s benchmark and all meaningful gates. Add density measurements by distance from the tile, per-category exterior counts and checks for floating or submerged placements. Inspect a continuous creek flyover video for popping, streaming hitches and hard boundaries. Tune staggered culling, supported fades and foliage grouping based on evidence. Target at least 45 average FPS in every view and flight, investigate p95 above 22.22 ms and track 1% lows and worst frames.
+4. **Deliver the implementation and verification steps.** Add focused offline tests, update both status documents and provide exact PowerShell and Unreal Python commands for installation, fresh generation, comparison, diagnostic captures and a cinematic creek render. The user runs tests and Unreal validation and returns the timestamp. Separate measured outcomes from changes still awaiting verification.
+
+### Verify 4G.4
+
+Reuse this workflow for 4G.4b. Compare the fresh run against the promoted `_31` JSON below and use `20261222T194004_702701Z/report.json` for the 4G.4 flight and exterior comparison. Inspect the new metrics directly because the existing baseline diff covers only a subset of measurements.
+
+Run the [offline checks and installation](#offline-checks-and-installation), then restart CodexBuilding. Save pending work and wait for the Asset Registry. In Output Log Python mode run the following lines on a saved level. The build allocates a fresh level name.
+
+```python
+import unreal
+from pathlib import Path
+from ai_biome_composer.export.ue5_reference_biome import run_reference_biome
+from ai_biome_composer.export.ue5_reference_validation import run_reference_validation
+root = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())) / "AIBiome" / "validation"
+results = []
+job = run_reference_biome(environment_mode="full_environment", ground_detail="rich", water=True, on_done=results.append)
+```
+
+Wait for completion. Check `print(results[-1]["status"], results[-1].get("error"))`. After success keep the new level open with an unpiloted realtime Lit viewport in the foreground throughout the run.
+
+```python
+run = run_reference_validation(profile="walkable_cinematic", baseline=root / "baselines" / "full_environment_reference_clearing_31.json")
+print(run)
+```
+
+Review `upstream_end.png`, `downstream_end.png`, both aerials and the five original timed views. Check exterior counts, zero wet roots and all stream gates. The new `creek_flight` moves at 28 m/s across both boundaries and logs viewport cadence, p95 frame time, 1% low FPS and worst frame. Require at least 45 average FPS per view and flight. Investigate p95 above 22.22 ms and visible popping. There is no matching moving measurement in the original baseline. Keep the new run separate.
 
 ### Working tree map
 
@@ -22,7 +187,7 @@ Tests are in `tests/test_reference_biome.py`, `tests/test_reference_validation.p
 
 ### Protected reference
 
-**Current baseline is `reference_clearing_22`** on `phase4e-woodland-stream` at Phase 4E commit `3d72f95`. Read [AGENTS.md](../AGENTS.md) first. Preserve the promoted level, locked masters and all promoted JSON files. Use fresh slugs and output directories for experiments.
+Use `reference_clearing_22` for isolated references and `reference_clearing_31` for rich full environments. Read [AGENTS.md](../AGENTS.md) first. Preserve the promoted levels, locked masters and all promoted JSON files. Use fresh slugs and output directories for experiments.
 
 ## Phase 4G.2b elevated groundcover (verified in `reference_clearing_29`)
 
@@ -135,7 +300,7 @@ After validation, fly the same route on both full levels. Use a fixed lens and s
 
 ### Phase 4G.3 exterior creek continuation (verified in `reference_clearing_31`)
 
-Previously the surrounding mesh overtopped the upstream (+0.56 m) and downstream (+1.76 m) ribbon tips. Phase 4G.3 extends the creek seamlessly into the surroundings in `full_environment` while preserving the inner 250 m tile, inner `creek_path`, `water_z_samples_cm`, and `3.0818 m` excavation limit byte-for-byte:
+Previously the surrounding mesh overtopped the upstream (+0.56 m) and downstream (+1.76 m) ribbon tips. Phase 4G.3 extends the creek seamlessly into the surroundings in `full_environment` while preserving the inner 250 m tile, inner `creek_path`, `water_z_samples_cm`, and measured maximum excavation of `3.0818 m` byte-for-byte.
 
 - `ue5_water.extend_creek_path(...)` extends the downstream-ordered path C1-smoothly 220 m upstream and 280 m downstream, sampling the lowest of centerline and both banks against the surroundings `near` height grid to maintain a monotonic never-rising water line, and sets `tile_half_m=None` so `ribbon_mesh_data(...)` builds one continuous Single Layer Water ribbon without border clipping.
 - `core/surroundings.carve_creek_into_surroundings(...)` carves the matching U-trough and bank shoulders into rings ≥ 2 (keeping rings 0–1 stitched to the tile edge), applies a subtle bank-lip containment floor (`water_z + 0.30 m`) on low cross-slopes so outer ribbon edges stay buried, refreshes normals and `near` heights, clears the woodland mask along the exterior corridor, and `ue5_native_pack.py` filters distant tree spots clear of the extended banks.
@@ -267,6 +432,7 @@ To install the current working tree, close CodexBuilding first. This replaces th
 
 ```powershell
 $python = "C:/Program Files/Blender Foundation/Blender 5.3/5.3/python/bin/python.exe"
+& $python build_unreal_plugin.py
 & $python build_unreal_plugin.py --install "$HOME/OneDrive/Documents/Unreal Projects/CodexBuilding"
 ```
 

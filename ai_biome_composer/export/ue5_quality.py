@@ -107,12 +107,14 @@ def set_valley_pcg_radius(unreal: Any, slug: str | None, radius_cm: float) -> bo
     return True
 
 
-def apply_quality_mode(unreal: Any, mode: str, slug: str | None = None, world: Any = None) -> dict[str, Any]:
+def apply_quality_mode(unreal: Any, mode: str, slug: str | None = None, world: Any = None,
+                       *, managed_cvars=()) -> dict[str, Any]:
     """Apply Live Walk or Cinematic CVars and runtime PCG streaming radius to ``world`` (or active editor world)."""
     chosen = normalize_mode(mode)
     if world is None:
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
-    cvars = cvar_map(chosen)
+    # MRQ owns explicitly overridden variables, including restoration after PIE.
+    cvars = {k: v for k, v in cvar_map(chosen).items() if k not in managed_cvars}
     if world is not None:
         for name, val in cvars.items():
             num = int(val) if float(val).is_integer() and name in (

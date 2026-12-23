@@ -308,11 +308,17 @@ class ReferenceBiomeTests(unittest.TestCase):
                                                 "evaluate_world_position_offset": False}.get
         grass.get_lod_distance_scale.return_value = 2.8
         grass.get_num_materials.return_value = 1
-        grass.get_material.return_value = parent_mi
+        grass_mesh, leaf_mesh = Mock(), Mock()
+        grass_mesh.get_path_name.return_value = "/Game/Fab/SM_Grass.SM_Grass"
+        leaf_mesh.get_path_name.return_value = "/Game/Fab/SM_Leaf.SM_Leaf"
+        child_mi.get_path_name.return_value = "/Game/AIBiome/tile/Materials/MI_Grass.MI_Grass"
+        materials = [parent_mi]
+        grass.get_material.side_effect = materials.__getitem__
+        grass.set_material.side_effect = materials.__setitem__
         leaf.get_lod_distance_scale.return_value = 1.4
         with patch.object(reference, "_cover_components", return_value=[
-                ("GrassMeshes", None, grass), ("LeafMeshes", None, leaf)]):
-            reference._apply_cover_lods(ue, "tile", {}, {
+                ("GrassMeshes", grass_mesh, grass), ("LeafMeshes", leaf_mesh, leaf)]):
+            looks = reference._apply_cover_lods(ue, "tile", {}, {
                 "lod_scales": scatter.RICH_COVER_LODS,
                 "wpo_disable_cm": scatter.RICH_COVER_WPO_DISABLE_CM,
                 "opacity_mask_clip": scatter.RICH_COVER_CLIP_VALUES,
@@ -323,6 +329,7 @@ class ReferenceBiomeTests(unittest.TestCase):
         bpo.set_editor_property.assert_any_call("override_opacity_mask_clip_value", True)
         bpo.set_editor_property.assert_any_call("opacity_mask_clip_value", 0.14)
         grass.set_material.assert_called_once_with(0, child_mi)
+        self.assertEqual(looks, {"/Game/Fab/SM_Grass": [child_mi.get_path_name()]})
         leaf.set_world_position_offset_disable_distance.assert_not_called()
         leaf.set_lod_distance_scale.assert_not_called()
         leaf.set_material.assert_not_called()
@@ -394,11 +401,65 @@ class ReferenceBiomeTests(unittest.TestCase):
         session = SimpleNamespace(_reference_pipeline=Mock())
         reference.run_reference_biome(session, environment_mode="full_environment", ground_detail="reference")
         self.assertEqual(session._reference_pipeline.run.call_args.kwargs["state"]["ground_detail"], "reference")
+        self.assertNotIn("natural_reaches", session._reference_pipeline.run.call_args.kwargs["pack_options"])
+        reference.run_reference_biome(session, environment_mode="full_environment", terrain_nanite=True)
+        opts = session._reference_pipeline.run.call_args.kwargs
+        self.assertTrue(opts["pack_options"]["natural_reaches"])
+        self.assertTrue(opts["state"]["terrain_nanite"])
+        self.assertTrue(opts["new_level"])
         with self.assertRaises(ValueError):
             reference.run_reference_biome(session, ground_detail="rich")
 
     def test_full_environment_build(self):
         self._run_mock_build(True, True, full=True)
+
+    def test_pool_rushes_and_gravel_are_bounded_and_repeatable(self):
+        hills = reference._load_sibling("ue5_surroundings")
+        creek = dict(arc_lengths_m=list(range(0, 501, 5)), points_m=[(400., 0.)],
+                     normals=[(0., 1.)], half_widths_m=[6.7])
+        ends = list(range(101))
+        pockets = sorted(hills.gravel_pockets(creek, ends, 50501))
+        self.assertEqual(len(pockets), 12)
+        self.assertTrue(all(5*(b-a) >= 23 for a, b in zip(pockets, pockets[1:])))
+        self.assertLess(5*pockets[-1], 473)
+        def places(z, blocked):
+            return [p for p in hills.pool_rushes(creek, [100], lambda x, y: z, blocked, 50501, 40) if p]
+        dry = lambda x, y, z: False
+        self.assertFalse(places(99, dry))
+        self.assertFalse(places(128, lambda x, y, z: True))
+        group = places(128, dry)
+        self.assertEqual(group, places(128, dry))
+        self.assertEqual(len(group), 40)
+        self.assertEqual(len({(x//32, y//32) for x, y, *_ in group}), 40)
+        vertices, colors, uv, faces = hills.rush_geometry(50501)
+        self.assertEqual(len(vertices), len(colors))
+        self.assertEqual(len(uv), len(vertices))
+        self.assertTrue(all(0 <= i < len(vertices) for face in faces for i in face))
+        self.assertEqual(min(v[2] for v in vertices), 0)
+
+    def test_transition_ticks_complete_and_cancel(self):
+        ue, hills = Mock(), Mock()
+        done, fail = Mock(), Mock()
+        slots = {"GrassMeshes": ["g"], "FernMeshes": ["f"]}
+        hills.TRANSITION_LIMITS = dict.fromkeys(slots, 10)
+        hills.transition_batches.return_value = iter([None, (("GrassMeshes", "g"), [1]),
+                                                     (("FernMeshes", "f"), [1])])
+        hills.plant_near.return_value = 1
+        recipe = dict(seed=50501, assets=dict(slots=slots), surroundings={})
+        ctx = dict(recipe=recipe, slug="tile", _guard_error=Mock(return_value=None), _cancel=Mock())
+        reference._transition_async(ue, ctx, hills, {}, {"g": [], "f": []}, done, fail)
+        tick = ue.register_slate_post_tick_callback.call_args.args[0]
+        for _ in range(4):
+            tick(0)
+        done.assert_called_once()
+        fail.assert_not_called()
+        self.assertEqual(recipe["surroundings"]["transition"], dict.fromkeys(slots, 1))
+        ue.unregister_slate_post_tick_callback.assert_called_once()
+        ctx["_guard_error"].return_value = "Map changed"
+        reference._transition_async(ue, ctx, hills, {}, {}, done, fail)
+        ue.register_slate_post_tick_callback.call_args.args[0](0)
+        ctx["_cancel"].assert_called_once_with("pcg_scatter", "Map changed")
+        self.assertEqual(ue.unregister_slate_post_tick_callback.call_count, 2)
 
     def _run_mock_build(self, available, water, full=False):
         ue = Mock()
@@ -440,6 +501,8 @@ class ReferenceBiomeTests(unittest.TestCase):
               patch.object(hills, "match_ground"),
               patch.object(hills, "read_pack", return_value={"trees": [(14000, 0, 0, 0, 1, 0)]}),
               patch.object(hills, "plant_trees", return_value=1) as plant,
+              patch.object(reference, "_transition_async",
+                           side_effect=lambda ue, ctx, hills, pack, looks, complete, fail: complete()) as transition,
               patch.object(water_mod, "spawn_stream", return_value={"spawned": True}) as spawn,
               patch.object(reference, "_project_palette", return_value=palette),
               patch.object(wirer, "find_landscape", return_value=(Mock(), "reference_clearing")),
@@ -468,6 +531,7 @@ class ReferenceBiomeTests(unittest.TestCase):
         self.assertEqual(result["recipe"]["environment_mode"], mode)
         self.assertEqual(result["recipe"]["ground_detail"], "rich" if full else "reference")
         self.assertEqual(plant.call_count, int(full))
+        self.assertEqual(transition.call_count, int(full))
         self.assertEqual("cover_visibility" in result["recipe"], full)
         if full:
             self.assertEqual(result["recipe"]["cover_visibility"]["lod_scales"], scatter.RICH_COVER_LODS)
@@ -513,6 +577,7 @@ class ReferencePackTests(unittest.TestCase):
             def export(mode):
                 folder = Path(root) / mode
                 native.export_native_ue5_pack(spec, folder, resolution=1009, environment_mode=mode,
+                                            natural_reaches=mode == "full_environment",
                                             water_spec=reference.REFERENCE_WOODLAND_STREAM.to_dict(),
                                             avoid_points_m=reference.reference_avoid_points())
                 return folder, importer.load_layout(folder)
@@ -525,8 +590,14 @@ class ReferencePackTests(unittest.TestCase):
             grid = build.call_args.args[1]
             self.assertEqual(grid.shape, (1009, 1009))
             self.assertEqual(full["environment_mode"], "full_environment")
-            for key in ("landscape", "stream", "height_samples", "masks"):
+            for key in ("landscape", "height_samples", "masks"):
                 self.assertEqual(isolated[key], full[key])
+            self.assertEqual(isolated["stream"], {k: v for k, v in full["stream"].items()
+                                                  if k not in ("extended_creek_path", "extended_water_z_samples_m")})
+            creek = full["stream"]["extended_creek_path"]
+            self.assertTrue(creek["rounded_ends"])
+            self.assertTrue(creek["natural_reaches"])
+            self.assertGreater(creek["half_widths_m"][-1], 2.5*full["stream"]["creek_path"]["half_widths_m"][-1])
             self.assertEqual(full["stream"]["max_cut_m"], 3.0818)
             for png in first.glob("*.png"):
                 self.assertEqual(png.read_bytes(), (second / png.name).read_bytes(), png.name)
@@ -534,6 +605,45 @@ class ReferencePackTests(unittest.TestCase):
             self.assertEqual(list(plan["landscape"]["location_cm"][:2]), [0, 0])
             self.assertAlmostEqual(plan["landscape"]["scale_cm"][0], 25000 / 1008)
             data = reader.read_pack(plan["surroundings"])
+            ground = reader.ring_height_sampler(data)
+            for end in (0, -1):
+                x, y = creek["points_m"][end]
+                wz = full["stream"]["extended_water_z_samples_m"][end]
+                self.assertLess(ground(x*100, y*100), wz*100 - 15)
+            slots = {"GrassMeshes": ["g"], "FernMeshes": ["f"]}
+            blocked = reference._load_sibling("ue5_water").exterior_water_guard({
+                "extended_creek_path": creek,
+                "extended_water_z_samples_cm": [z*100 for z in full["stream"]["extended_water_z_samples_m"]]})
+            with patch.object(reader, "TRANSITION_LIMITS", dict.fromkeys(slots, 80)):
+                def batches():
+                    return [b for b in reader.transition_batches(data, slots, scatter.SLOT_RULES, 50501, blocked) if b]
+                groups = batches()
+                self.assertEqual(groups, batches())
+            self.assertEqual({k for (k, _), _places in groups}, set(slots))
+            for (slot, _), places in groups:
+                self.assertLessEqual(len(places), 80)
+                for x, y, z, *_ in places:
+                    self.assertGreater(max(abs(x), abs(y)), 12500)
+                    self.assertLess(z, ground(x, y))
+                    self.assertGreaterEqual(z, ground(x, y) + scatter.SLOT_RULES[slot]["sink"][0] - 0.01)
+                    dist, i, _ = native.point_to_creek_distance(x/100, y/100, creek["points_m"])
+                    self.assertGreater(dist, creek["half_widths_m"][i])
+            self.assertEqual(sum(reader.TRANSITION_LIMITS.values()), 601500)
+            self.assertIn("DeadwoodMeshes", reader.TRANSITION_LIMITS)
+            all_slots = {key: [key] for key in reader.TRANSITION_LIMITS}
+            with patch.object(reader, "TRANSITION_LIMITS", dict.fromkeys(all_slots, 128)):
+                def riparian():
+                    return [b for b in reader.transition_batches(data, all_slots, scatter.SLOT_RULES,
+                                                                50501, blocked, creek=creek) if b]
+                exterior = riparian()
+                self.assertEqual(exterior, riparian())
+            self.assertEqual({slot for (slot, _), _ in exterior}, set(all_slots))
+            for (slot, _), places in exterior:
+                self.assertLessEqual(len(places), 128)
+                for x, y, z, yaw, scale in places:
+                    self.assertFalse(blocked(x, y, z))
+                    self.assertGreater(scale, 0)
+                    self.assertLessEqual(z, ground(x, y) + .25)
             self.assertTrue(data["trees"])
             self.assertTrue(all(max(abs(x), abs(y)) >= 13500 for x, y, *_ in data["trees"]))
             pos = np.asarray(data["positions"]).reshape(data["rings"], -1, 3) / 100

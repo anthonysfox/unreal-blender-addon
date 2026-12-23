@@ -77,6 +77,121 @@ class Gates(unittest.TestCase):
             with patch.dict(data["performance"][name], ms=1000/44, fps=44):
                 self.assertEqual(worst(r.evaluate_gates(data)), "FAIL")
 
+    def test_creek_stations_and_sequence(self):
+        path = dict(points_m=[(-350, 0), (0, 0), (380, 0)], arc_lengths_m=[0, 350, 730])
+        water = dict(extended_creek_path=path, extended_water_z_samples_cm=[500, 300, 100])
+        stations = v.creek_stations(path)
+        self.assertEqual((stations[0], stations[-1]), (0, 730))
+        for seam in (225, 475):
+            self.assertTrue(any(abs(s-seam) < .001 for s in stations))
+        self.assertLessEqual(max(b-a for a, b in zip(stations, stations[1:])), 50)
+        keys = v.creek_keys(water)
+        self.assertAlmostEqual(keys[-1][0], 730/28)
+        self.assertEqual(keys[-1][1][:2], (34800, 0))
+        self.assertTrue(all(turn[1] < 0 and turn[2] == 0 for _, _, turn in keys))
+
+    def test_render_audit_separates_jobs_and_rejects_overflow(self):
+        from tools.audit_creek_render import render_events
+        start = "MoviePipelineLinearExecutorBase starting job [1/1]"
+        apply = 'Applying CVar "r.RayTracing.Nanite.Mode" PreviousValue: 0 NewValue: 0.0'
+        end = "Creek render success=True C:/validation/run/creek_flight"
+        issue = "Nanite Ray Tracing vertex buffer overflow detected"
+        entries = list(render_events([issue, start, apply, end, start, apply, issue, end,
+                                      start, apply, 'r.RayTracing.Nanite.Mode = "1"', end,
+                                      start, apply, end.replace("/run/", "/other/")], "run"))
+        self.assertEqual([item["ok"] for item in entries], [True, False, False])
+
+    def test_creek_mrq_owns_ray_tracing_mode(self):
+        fly = importlib.import_module(package.__name__ + ".export.ue5_flyover")
+        quality = fly._quality_module()
+        name = "r.RayTracing.Nanite.Mode"
+        self.assertEqual(fly.render_cvar_map(v.CREEK_RENDER_CVARS)[name], 0)
+        self.assertEqual(fly.render_cvar_map()[name], 1)
+        ue = Mock()
+        with patch.object(quality, "set_valley_pcg_radius", return_value=False):
+            quality.apply_quality_mode(ue, "Cinematic", world=Mock(), managed_cvars=v.CREEK_RENDER_CVARS)
+        commands = [call.args[1] for call in ue.SystemLibrary.execute_console_command.call_args_list]
+        self.assertTrue(commands)
+        self.assertFalse(any(cmd.startswith(name+" ") for cmd in commands))
+
+    def test_terrain_comparison_restores_mode_when_cancelled(self):
+        ue, actor = Mock(), Mock()
+        ue.get_editor_subsystem.return_value.get_all_level_actors.return_value = [actor]
+        actor.get_actor_label.return_value = "AI_Biome_test_Surroundings"
+        comp = actor.static_mesh_component
+        comp.get_editor_property.return_value = True
+        water = dict(extended_creek_path=dict(points_m=[(-350, 0), (350, 0)], arc_lengths_m=[0, 700]),
+                     extended_water_z_samples_cm=[500, 100])
+        def settled(*args):
+            yield
+            return lambda: True
+        with patch.object(v, "_settle", settled), patch.object(v.time, "perf_counter", side_effect=[0., 5.]):
+            checks = v._terrain_comparison(ue, None, None, dict(slug="test"), water, {})
+            for _ in range(3):
+                next(checks)
+            comp.set_editor_property.assert_called_with("disallow_nanite", False)
+            checks.close()
+        comp.set_editor_property.assert_called_with("disallow_nanite", True)
+
+    def test_cinematic_keeps_benchmark_and_sequence_separate(self):
+        fly = importlib.import_module(package.__name__ + ".export.ue5_flyover")
+        self.assertEqual(fly.sequence_path("tile"), "/Game/AIBiome/tile/LS_tile_Flyover")
+        self.assertNotEqual(fly.sequence_path("tile"), fly.sequence_path("tile", creek_cinematic=True))
+        water = dict(extended_creek_path=dict(points_m=[(-420, 0), (420, 0)], arc_lengths_m=[0, 840]),
+                     extended_water_z_samples_cm=[0, 0])
+        benchmark = v.creek_keys(water)
+        movie = v.cinematic_creek_keys(water)
+        self.assertEqual(benchmark, v.creek_keys(water))
+        self.assertEqual(benchmark[-1][0], 30)
+        self.assertTrue(all(pos[2] == 6000 for _, pos, _ in benchmark))
+        self.assertEqual(movie, v.cinematic_creek_keys(water))
+        self.assertEqual(movie[-1][0], 72)
+        self.assertTrue(all(turn[0] == 0 and turn[1] < 0 for _, _, turn in movie))
+        self.assertTrue(all(a[1][0] < b[1][0] for a, b in zip(movie, movie[1:])))
+        heights = [pos[2] for _, pos, _ in movie]
+        self.assertGreaterEqual(min(heights), 799)
+        self.assertLess(min(heights), 900)
+        self.assertGreater(max(heights), 4200)
+
+    def test_probe_cancellation_restores_stream_and_terrain(self):
+        ue, terrain, stream = Mock(), Mock(), Mock()
+        terrain.get_actor_label.return_value = "AI_Biome_test_Surroundings"
+        stream.get_actor_label.return_value = "AI_Biome_test_Stream"
+        terrain.static_mesh_component.get_editor_property.return_value = True
+        stream.static_mesh_component.is_visible.return_value = True
+        ue.get_editor_subsystem.return_value.get_all_level_actors.return_value = [terrain, stream]
+        water = dict(extended_creek_path=dict(points_m=[(-350, 0), (350, 0)], arc_lengths_m=[0, 700]),
+                     extended_water_z_samples_cm=[500, 100])
+        with patch.object(v, "_capture", side_effect=lambda *args: iter([args[-2].stem])):
+            probes = v._creek_probes(ue, None, None, Path("."), dict(slug="test", survey_bands=True), water, {})
+            self.assertTrue(next(probes).endswith("_high"))
+            self.assertTrue(next(probes).endswith("_low"))
+            self.assertTrue(next(probes).endswith("_dry"))
+            self.assertTrue(next(probes).endswith("_legacy_optics"))
+            self.assertTrue(next(probes).endswith("_nanite"))
+            probes.close()
+        stream.static_mesh_component.set_visibility.assert_called_with(True)
+        stream.static_mesh_component.set_material.assert_called_once()
+        terrain.static_mesh_component.set_editor_property.assert_called_with("disallow_nanite", True)
+
+    def test_moving_flight_and_frame_budget(self):
+        water = dict(extended_creek_path=dict(points_m=[(-360, 0), (0, 0), (380, 0)], arc_lengths_m=[0, 360, 740]),
+                     extended_water_z_samples_cm=[500, 300, 100])
+        self.assertEqual(v._flight_view(water, {}, 360)["look_at_cm"], [0, 0, 300])
+        end = v._flight_view(water, {}, 740)
+        self.assertEqual(end["look_at_cm"], [38000, 0, 100])
+        self.assertEqual(end["position_cm"][:2], [34800, 0])
+        # The eye is 32 m upstream on a reach that drops 200 cm over 380 m.
+        self.assertAlmostEqual(end["position_cm"][2], 6000 + 100 + 200 * 32 / 380)
+        data = dict(report(), flight_required=True)
+        metrics = v._flight_metrics([0.02]*99 + [0.1])
+        self.assertAlmostEqual(metrics["low_1pct_fps"], 10)
+        self.assertAlmostEqual(metrics["p95_ms"], 20)
+        for timing, expected in ((metrics, "PASS"), (v._flight_metrics([0.025]*100), "FAIL")):
+            data["performance"]["creek_flight"] = timing
+            gates = {g["metric"]: g["status"] for g in r.evaluate_gates(data)}
+            self.assertEqual(gates["creek_flight"], expected)
+
     def test_integrity(self):
         self.assertEqual(worst(r.evaluate_gates(report())), "PASS")
         for field in ("missing_asset_slots", "megaplant_selected", "megaplant_spawned"):

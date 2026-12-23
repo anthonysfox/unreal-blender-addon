@@ -333,6 +333,34 @@ class WetShorelineShaderAndSpawnTests(unittest.TestCase):
             self.assertTrue({"Mask_Shoreline", "WaterLevelZ", "WetBandCm"} <= ref_r[out_pin].params())
         self.assertNotIn("Mask_Shoreline", ref_r["MP_NORMAL"].params())
 
+    def test_bank_material_rebuilds_old_graph_with_scalar_axes(self):
+        ue = Mock()
+        assets, mel = ue.EditorAssetLibrary, ue.MaterialEditingLibrary
+        assets.get_metadata_tag.return_value = water_mod.GRAPH_VERSION
+        mel.get_material_error_expressions.return_value = []
+        masks = []
+
+        def create(material, kind, x, y):
+            expr = Mock()
+            if kind is ue.MaterialExpressionComponentMask:
+                channels = dict(r=True, g=True, b=False, a=False)
+                expr.set_editor_property.side_effect = channels.__setitem__
+                masks.append(channels)
+            return expr
+
+        mel.create_material_expression.side_effect = create
+        master = water_mod.build_material(ue, Path("."), exterior_slug="tile")
+        mel.delete_all_material_expressions.assert_called_once_with(master)
+        self.assertEqual(masks[:2], [dict(r=True, g=False, b=False, a=False),
+                                     dict(r=False, g=True, b=False, a=False)])
+        assets.set_metadata_tag.assert_called_once_with(master, water_mod.VERSION_TAG, water_mod.BANK_GRAPH_VERSION)
+        assets.reset_mock()
+        mel.get_material_error_expressions.return_value = [Mock()]
+        with self.assertRaisesRegex(RuntimeError, "Stream shader"):
+            water_mod.build_material(ue, Path("."), exterior_slug="tile")
+        assets.set_metadata_tag.assert_not_called()
+        assets.save_loaded_asset.assert_not_called()
+
     def test_stream_spawns_one_mesh_and_never_uses_the_water_plugin(self):
         spec = REFERENCE_WOODLAND_STREAM
         creek = water_mod.generate_creek_path(spec, 250.0, num_samples=15)
@@ -543,18 +571,55 @@ class ExteriorCreekExtensionTests(unittest.TestCase):
         max_abs_cm = max(max(abs(v[0]), abs(v[1])) for v in mesh["vertices"])
         self.assertGreater(max_abs_cm, 20000.0)
 
+    def test_natural_reaches_preserve_inner_water_and_vary_outer_widths(self):
+        spec = REFERENCE_WOODLAND_STREAM
+        inner = water_mod.generate_creek_path(spec, 250., num_samples=41)
+        samples = [3.-i*.025 for i in range(41)]
+        def extend(natural):
+            return water_mod.extend_creek_path(inner, spec, samples, lambda x, y: 3.,
+                                               natural_reaches=natural)
+        original = extend(False)["creek_path"]
+        result = extend(True)
+        self.assertEqual(result, extend(True))
+        path = result["creek_path"]
+        levels = result["water_z_samples_m"]
+        start, end = path["upstream_count"], -path["downstream_count"]
+        for key in ("points_m", "half_widths_m", "shoulders_m"):
+            self.assertEqual(path[key][start:end], original[key][start:end])
+        self.assertEqual(levels[start:end], [round(s, 4) for s in samples])
+        self.assertTrue(all(a >= b for a, b in zip(levels, levels[1:])))
+        self.assertNotEqual(path["points_m"][:start], original["points_m"][:start])
+        self.assertNotEqual(path["points_m"][end:], original["points_m"][end:])
+        self.assertGreater(len(set(path["half_widths_m"][:start])), 10)
+        self.assertGreater(path["half_widths_m"][-1], 3*original["half_widths_m"][-1])
+        self.assertNotIn("natural_reaches", original)
+
+    def test_exterior_checks_beyond_300m_and_under_caps(self):
+        path = dict(points_m=[(-360, 0), (0, 0), (380, 0)], normals=[(0, 1)] * 3,
+                    half_widths_m=[2]*3, shoulders_m=[4]*3, arc_lengths_m=[0, 360, 740], rounded_ends=True)
+        def evaluate(ground):
+            return water_mod.evaluate_exterior_ribbon(path, REFERENCE_WOODLAND_STREAM, [0]*3, ground, 12500)
+
+        def bed(x, y):
+            return -50 if -36000 <= x <= 38000 and abs(y) < 300 else 25
+
+        self.assertEqual(evaluate(bed), dict(checked=4, dry_bed=0, floating_edges=0, exposed_ends=0, uphill_steps=0))
+        damaged = evaluate(lambda x, y: 50 if x == 38000 else -50 if x <= -36000 else bed(x, y))
+        self.assertEqual((damaged["dry_bed"], damaged["floating_edges"], damaged["exposed_ends"]), (1, 1, 1))
+
     def test_stream_extension_gates(self):
         rep = _base_report()
         rep["scene_integrity"] = {
             "terrain_error_cm": 0.1, "cameras_below_ground": [], "surroundings": [], "water_requested": True,
             "stream": {"mesh_present": True, "checked": 100, "dry_bed": 0, "floating_edges": 0,
                        "uphill_steps": 0, "max_cut_m": 3.08, "cut_exceeded": False},
-            "stream_extension": {"checked": 50, "dry_bed": 0, "floating_edges": 0, "uphill_steps": 0},
+            "stream_extension": {"checked": 50, "dry_bed": 0, "floating_edges": 0, "uphill_steps": 0, "exposed_ends": 0},
         }
         gates = {g["metric"]: g["status"] for g in reports_mod.evaluate_gates(rep)}
         self.assertEqual(gates["stream_ext_dry_bed"], "PASS")
         self.assertEqual(gates["stream_ext_floating_edges"], "PASS")
         self.assertEqual(gates["stream_ext_uphill_steps"], "PASS")
+        self.assertEqual(gates["stream_ext_ends"], "PASS")
         rep["scene_integrity"]["stream_extension"]["dry_bed"] = 3
         rep["scene_integrity"]["stream_extension"]["floating_edges"] = 2
         gates = {g["metric"]: g["status"] for g in reports_mod.evaluate_gates(rep)}

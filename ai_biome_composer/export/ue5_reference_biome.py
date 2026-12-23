@@ -6,6 +6,7 @@ import importlib
 import math
 from pathlib import Path
 import re
+import time
 
 from . import ue5_environment as env
 from ..core.ecology_rules import REFERENCE_SURFACE
@@ -552,7 +553,28 @@ def _materials(ctx):
         backdrop = unreal.EditorAssetLibrary.load_asset(f"{hills.CONTENT_ROOT}/{slug}/MI_{slug}_Surroundings")
         if not backdrop:
             raise RuntimeError("Missing full_environment surroundings material")
+        if ctx["recipe"].get("ground_detail") == "rich":
+            # Keep the meadow surface through the corners before mixing in the hills.
+            mel.set_material_instance_vector_parameter_value(backdrop, "Lowland", unreal.LinearColor(.043, .094, .031, 1.))
+            mel.set_material_instance_vector_parameter_value(backdrop, "Midland", unreal.LinearColor(.072, .105, .043, 1.))
+            for name, value in (("TileRadius", 17500.0), ("FadeLength", 24500.0), ("FarMix", .49)):
+                mel.set_material_instance_scalar_parameter_value(backdrop, name, value)
+            if water and water.get("extended_creek_path"):
+                # Probe both terrain modes without changing the shared asset.
+                actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+                terrain = next(a for a in actors.get_all_level_actors()
+                               if a.get_actor_label() == f"AI_Biome_{slug}_Surroundings")
+                nanite = ctx["request"]["state"].get("terrain_nanite", False)
+                terrain.static_mesh_component.set_editor_property("disallow_nanite", not nanite)
+                ctx["recipe"]["terrain_nanite"] = nanite
         hills.match_ground(unreal, mat, backdrop, mi)
+        if ctx["recipe"].get("ground_detail") == "rich":
+            # Set after match_ground copies the tile values. Keep the tile MI untouched.
+            mel.set_material_instance_scalar_parameter_value(backdrop, "CoverAmount", .57)
+            mel.set_material_instance_vector_parameter_value(backdrop, "CoverColor",
+                                                             unreal.LinearColor(.039, .074, .023, 1.))
+            mel.update_material_instance(backdrop)
+            unreal.EditorAssetLibrary.save_loaded_asset(backdrop, False)
     return palette
 
 
@@ -625,7 +647,8 @@ def _scatter_scene(ctx):
         spawn_samples = water.get("extended_water_z_samples_cm") or samples
         water["spawn"] = wmod.spawn_stream(
             unreal, Path(__file__).resolve().parent, slug, WaterSpec.from_dict(water["spec"]),
-            spawn_path, spawn_samples, centre_cm=(cx, cy))
+            spawn_path, spawn_samples, centre_cm=(cx, cy),
+            exterior_optics=bool(recipe.get("ground_detail") == "rich" and water.get("extended_creek_path")))
         if water.get("cut_exceeded"):
             unreal.log_warning(f"[AI Biome] Stream excavation reaches {water['max_cut_m']} m, over the spec limit.")
     if not slots:
@@ -729,8 +752,8 @@ def _apply_cover_lods(unreal, slug, slots, visibility=None):
     overrides = (visibility or {}).get("lod_scales", {})
     wpo_cfg = (visibility or {}).get("wpo_disable_cm")
     clip_cfg = (visibility or {}).get("opacity_mask_clip", {})
-    mi_cache = {}
-    for slot, _, component in _cover_components(unreal, slug, slots):
+    mi_cache, looks = {}, {}
+    for slot, mesh, component in _cover_components(unreal, slug, slots):
         scale = overrides.get(slot, scales[slot])
         if not math.isclose(component.get_lod_distance_scale(), scale, abs_tol=1e-5):
             component.set_lod_distance_scale(scale)
@@ -749,6 +772,67 @@ def _apply_cover_lods(unreal, slug, slots, visibility=None):
                 child_mi = _ensure_cover_material_override(unreal, slug, parent_mi, clip_value, mi_cache)
                 if child_mi is not None:
                     component.set_material(idx, child_mi)
+            looks[mesh.get_path_name().split(".")[0]] = [
+                material.get_path_name() if material else None
+                for material in (component.get_material(i) for i in range(int(component.get_num_materials())))]
+    return looks
+
+
+def _transition_async(unreal, ctx, hills, pack, looks, complete, fail):
+    """Share the interior material instances. Spread planning and HISM imports over Slate ticks."""
+    recipe = ctx["recipe"]
+    rules = _load_sibling("ue5_pcg_scatter").SLOT_RULES
+    slots = {key: [p for p in recipe["assets"]["slots"].get(key, ())
+                   if key not in ("GrassMeshes", "FernMeshes") or p in looks]
+             for key in hills.TRANSITION_LIMITS}
+    slots = {k: paths for k, paths in slots.items() if paths or k in ("GrassMeshes", "FernMeshes")}
+    water = recipe.get("water")
+    blocked = _load_sibling("ue5_water").exterior_water_guard(water) if water else None
+    creek = (water or {}).get("extended_creek_path")
+    rush_path = None
+    if creek and creek.get("natural_reaches"):
+        rush_path = hills.create_rush_mesh(unreal, ctx["slug"], recipe["seed"])
+        recipe["surroundings"]["rush_mesh"] = rush_path
+        recipe["surroundings"]["rush_count"] = 0
+    batches = hills.transition_batches(pack, slots, rules, recipe["seed"], blocked, creek=creek,
+                                      levels=(water or {}).get("extended_water_z_samples_cm"), rush_path=rush_path)
+    totals = dict.fromkeys(slots, 0)
+    started = time.monotonic()
+    index = 0
+
+    def tick(_delta):
+        nonlocal index
+        try:
+            reason = ctx["_guard_error"]("pcg_scatter")
+            if not reason:
+                if time.monotonic() - started > 900:
+                    raise TimeoutError("Exterior planting timed out")
+                batch = next(batches, False)
+                if batch is None:
+                    return
+                if batch:
+                    key, places = batch
+                    totals[key[0]] += hills.plant_near(unreal, ctx["slug"], {key: places}, rules, looks,
+                                                       transition_index=index)
+                    if key[1] == rush_path:
+                        recipe["surroundings"]["rush_count"] += len(places)
+                    index += 1
+                    return
+                if not all(totals.values()):
+                    raise RuntimeError(f"Missing transition cover or material overrides: {totals}")
+                recipe["surroundings"]["transition"] = totals
+                recipe["surroundings"]["survey_bands"] = True
+        except Exception as exc:
+            unreal.unregister_slate_post_tick_callback(handle)
+            fail(f"Exterior planting failed: {exc}")
+            return
+        unreal.unregister_slate_post_tick_callback(handle)
+        if reason:
+            ctx["_cancel"]("pcg_scatter", reason)
+        else:
+            complete()
+
+    handle = unreal.register_slate_post_tick_callback(tick)
 
 
 def _scatter(ctx, done, fail):
@@ -763,27 +847,33 @@ def _scatter(ctx, done, fail):
         elif count is None:
             fail("Reference PCG scatter completion could not be confirmed.")
         else:
+            looks = {}
             if count:
                 try:
-                    _apply_cover_lods(unreal, ctx["slug"], ctx["recipe"]["assets"]["slots"],
-                                      ctx["recipe"].get("cover_visibility"))
+                    looks = _apply_cover_lods(unreal, ctx["slug"], ctx["recipe"]["assets"]["slots"],
+                                              ctx["recipe"].get("cover_visibility"))
                 except Exception as exc:
                     fail(f"Reference groundcover LOD setup failed: {exc}")
                     return
+            ctx["scatter_count"] = count
             if env.environment_mode(ctx["recipe"]) == env.FULL:
-                # Only distant trees. Studio's near scatter would add independent rocks and plants.
                 try:
                     hills = _load_sibling("ue5_surroundings")
-                    spots = hills.read_pack(ctx["session"]._hills_file(ctx["slug"]))["trees"]
+                    pack = hills.read_pack(ctx["session"]._hills_file(ctx["slug"]))
+                    spots = pack["trees"]
                     paths = ctx["recipe"]["assets"]["slots"].get("TreeMeshes", [])
-                    planted = hills.plant_trees(unreal, ctx["slug"], spots, paths)
+                    rich = ctx["recipe"].get("ground_detail") == "rich"
+                    planted = hills.plant_trees(unreal, ctx["slug"], spots, paths,
+                                                tree_limit=12000 if rich else None)
                     if not planted:
                         raise RuntimeError("No distant trees planted")
                     ctx["recipe"]["surroundings"] = {"trees": planted}
+                    if ctx["recipe"].get("ground_detail") == "rich":
+                        _transition_async(unreal, ctx, hills, pack, looks, lambda: done({"count": count}), fail)
+                        return
                 except Exception as exc:
                     fail(f"full_environment woodland failed: {exc}")
                     return
-            ctx["scatter_count"] = count
             done({"count": count})
 
     if ctx["scatter_result"] is None:
@@ -814,7 +904,7 @@ def _lighting(ctx):
 
 
 def run_reference_biome(session=None, *, on_done=None, on_stage=None, water=True,
-                        environment_mode=env.ISOLATED, ground_detail=None):
+                        environment_mode=env.ISOLATED, ground_detail=None, terrain_nanite=False):
     """Start a fresh level. Use ground_detail="reference" for a full-environment parity control."""
     mode = env.environment_mode({"environment_mode": environment_mode})
     if ground_detail is None:
@@ -834,12 +924,14 @@ def run_reference_biome(session=None, *, on_done=None, on_stage=None, water=True
         return _import_tile(ctx)
 
     pack_options = {"environment_mode": mode, "surroundings": mode == env.FULL}
+    if mode == env.FULL and ground_detail == "rich":
+        pack_options["natural_reaches"] = True
     if water_spec is not None and water_spec.is_active:
         pack_options.update(water_spec=water_spec.to_dict(),
                             avoid_points_m=[list(p) for p in reference_avoid_points()])
 
     return runner.run(
-        session, pack_options=pack_options, state={"ground_detail": ground_detail},
+        session, pack_options=pack_options, state={"ground_detail": ground_detail, "terrain_nanite": terrain_nanite},
         preset=PRESET, seed=REFERENCE_SEED, resolution=1009, world_size="Single Tile",
         season=get_builtin_preset(PRESET).season, lighting_preset=LIGHTING, new_level=True,
         stage_overrides={"import_landscape": _import_with_water, "materials_and_season": _materials,

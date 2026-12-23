@@ -52,7 +52,11 @@ class TestUnrealPlugin(unittest.TestCase):
     def test_generates_a_pack_from_the_plugin_folder(self):
         controller = _load("plugin_controller", self.python / "ai_biome_composer/export/ue5_studio_controller.py")
         exe, numpy_path = controller.editor_numpy_python()
-        self.assertTrue(exe)
+        # Match the Studio worker's fallback when the test host lacks NumPy.
+        if not exe:
+            exe = controller.find_numpy_python()
+            numpy_path = ""
+        self.assertTrue(exe, "Run with a Python interpreter that has NumPy installed")
         cmd = controller.build_native_pack_command(exe, str(self.python), str(self.tmp / "packs"), resolution=505, tier="FAST")
         env = controller.native_pack_environment(python_path=numpy_path)
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, cwd=self.tmp)

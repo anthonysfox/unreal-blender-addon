@@ -27,6 +27,7 @@ MATERIAL_NAME = "M_AIBiome_LakeWater"
 TEXTURE_NAME = "T_AIBiome_WaterWaves_N"
 TEXTURE_FILE = "water_waves_normal.png"
 GRAPH_VERSION = "6"
+BANK_GRAPH_VERSION = GRAPH_VERSION + ".bank2"
 VERSION_TAG = "AIBiomeWaterGraph"
 DEFAULT_FLOW_SPEED_CM_S = 22.0
 DEFAULT_FOAM_STRENGTH = 0.28
@@ -202,6 +203,7 @@ def extend_creek_path(
     upstream_m: float = 220.0,
     downstream_m: float = 280.0,
     step_m: float = 5.0,
+    natural_reaches: bool = False,
 ) -> dict[str, Any]:
     """Extend a downstream-ordered inner creek path smoothly into the surrounding terrain.
 
@@ -229,6 +231,9 @@ def extend_creek_path(
             s = reach_m * (k / steps)
             ramp = _smoothstep(0.0, 75.0, s)
             lat = ramp * (14.0 * math.sin(s / 55.0 + phase) + 8.0 * math.sin(s / 115.0 + phase * 1.7))
+            if natural_reaches:
+                # Broad bends leave enough turning radius for the buried ribbon edges.
+                lat += ramp * (11*math.sin(s/30 + phase*.73) + 3*math.sin(s/19 + phase))
             pts.append((round(origin[0] + tx * s + nx * lat, 4),
                         round(origin[1] + ty * s + ny * lat, 4)))
         return pts
@@ -248,12 +253,28 @@ def extend_creek_path(
             float(height_fn(p[0] - nx * reach, p[1] - ny * reach)),
         )
 
+    def widths(count, reach, base, downstream):
+        if not natural_reaches:
+            return [base] * count
+        values = []
+        for k in range(1, count+1):
+            s = reach*k/count
+            phase = ws.seed*.17 + (1.9 if downstream else 0.)
+            variation = .11 + .21*math.sin(s/17+phase) + .09*math.sin(s/8+phase)
+            # A narrow spring upstream and a gradually widening receiving pool downstream.
+            tip = _smoothstep(.86, 1., s/reach)
+            factor = 1 + _smoothstep(0., 45., s)*variation
+            values.append(round(base*(factor*(1-tip) + (3.1 if downstream else .92)*tip), 4))
+        return values
+
+    up_width = widths(len(up_raw), upstream_m, in_hws[0], False)
+    dn_width = widths(len(dn_raw), downstream_m, in_hws[-1], True)
     up_wz_rev: list[float] = []
     prev_z = in_wz[0]
     prev_p = in_pts[0]
-    for p in up_raw:
+    for p, width in zip(up_raw, up_width):
         ds = math.hypot(p[0] - prev_p[0], p[1] - prev_p[1])
-        lowest_z = _bank_lowest(p, prev_p, in_hws[0])
+        lowest_z = _bank_lowest(p, prev_p, width)
         target = lowest_z - ws.water_surface_offset_m
         # Going upstream, water height stays >= prev_z with a gentle grade cap.
         z = max(prev_z + 0.003 * ds, min(prev_z + 0.022 * ds, target))
@@ -263,9 +284,9 @@ def extend_creek_path(
     dn_wz: list[float] = []
     prev_z = in_wz[-1]
     prev_p = in_pts[-1]
-    for p in dn_raw:
+    for p, width in zip(dn_raw, dn_width):
         ds = math.hypot(p[0] - prev_p[0], p[1] - prev_p[1])
-        lowest_z = _bank_lowest(p, prev_p, in_hws[-1])
+        lowest_z = _bank_lowest(p, prev_p, width)
         target = lowest_z - ws.water_surface_offset_m
         # Going downstream, water height never rises above prev_z.
         z = min(prev_z - 0.003 * ds, max(prev_z - 0.025 * ds, target))
@@ -277,13 +298,12 @@ def extend_creek_path(
     all_pts = up_pts + [(round(p[0], 4), round(p[1], 4)) for p in in_pts] + dn_raw
     all_wz = up_wz + [round(z, 4) for z in in_wz] + dn_wz
 
-    up_hws = [in_hws[0]] * len(up_pts)
-    dn_hws = [in_hws[-1]] * len(dn_raw)
-    all_hws = up_hws + in_hws + dn_hws
+    all_hws = up_width[::-1] + in_hws + dn_width
 
-    up_sh = [round(min(14.0, max(ws.bank_shoulder_m, (float(height_fn(p[0], p[1])) - z) / ws.bank_slope)), 4)
+    # Leave enough shoulder for the coarser outer triangles to bury the ribbon.
+    up_sh = [round(min(14.0, max(4.0, ws.bank_shoulder_m, (float(height_fn(p[0], p[1])) - z) / ws.bank_slope)), 4)
              for p, z in zip(up_pts, up_wz)]
-    dn_sh = [round(min(14.0, max(ws.bank_shoulder_m, (float(height_fn(p[0], p[1])) - z) / ws.bank_slope)), 4)
+    dn_sh = [round(min(14.0, max(4.0, ws.bank_shoulder_m, (float(height_fn(p[0], p[1])) - z) / ws.bank_slope)), 4)
              for p, z in zip(dn_raw, dn_wz)]
     all_sh = up_sh + [round(v, 4) for v in in_sh] + dn_sh
 
@@ -306,6 +326,8 @@ def extend_creek_path(
     extended_path = {
         "active": True,
         "extended": True,
+        **({"natural_reaches": True} if natural_reaches else {}),
+        "rounded_ends": True,
         "kind": ws.kind,
         "points_m": all_pts,
         "tangents": tangents,
@@ -914,8 +936,16 @@ def ribbon_mesh_data(creek_path: dict[str, Any], spec: Any, water_z_cm: Sequence
     # The path runs past the tile border so the channel exits cleanly; the water stops at the border.
     limit = float(creek_path.get("tile_half_m") or math.inf) * 100.0
     clipped: set[int] = set()
-    for (px, py), (nx, ny), half, z, along in zip(pts, normals, _ribbon_half_widths(creek_path, ws),
-                                                  water_z_cm, creek_path["arc_lengths_m"]):
+    rows = list(zip(pts, normals, _ribbon_half_widths(creek_path, ws), water_z_cm, creek_path["arc_lengths_m"]))
+    if creek_path.get("rounded_ends"):
+        # Continue flat water over each rounded excavation until the transverse
+        # mesh edge is under the bank. The hydrology samples stay unchanged.
+        for index, direction in ((0, -1), (-1, 1)):
+            (px, py), (nx, ny), half, z, along = rows[index]
+            run = direction * half
+            cap = ((px + ny * run, py - nx * run), (nx, ny), half, z, along + run)
+            rows.insert(0 if direction < 0 else len(rows), cap)
+    for (px, py), (nx, ny), half, z, along in rows:
         for t in RIBBON_ACROSS:
             x, y = (px + nx * half * t) * 100.0, (py + ny * half * t) * 100.0
             if max(abs(x), abs(y)) > limit:
@@ -924,7 +954,7 @@ def ribbon_mesh_data(creek_path: dict[str, Any], spec: Any, water_z_cm: Sequence
             vertices.append((x, y, float(z)))
             uvs.append((along / 4.0, half * t / 4.0))
     width = len(RIBBON_ACROSS)
-    for row in range(len(pts) - 1):
+    for row in range(len(rows) - 1):
         for col in range(width - 1):
             a, b = row * width + col, row * width + col + 1
             c, d = a + width, b + width
@@ -943,6 +973,65 @@ def terrain_error_cm(samples_m: Sequence[Sequence[float]], height_fn: Any,
     """Worst difference between the built landscape and the pack's heightmap at ``[x_m, y_m, z_m]`` samples."""
     return max(abs(float(height_fn(centre_cm[0] + 100.0 * x, centre_cm[1] + 100.0 * y)) - 100.0 * z)
                for x, y, z in samples_m)
+
+
+def exterior_water_guard(water):
+    """Reject roots in the channel or under shallow water on a bank. Inputs in local UE cm."""
+    path = water["extended_creek_path"]
+    points, widths = path["points_m"], path["half_widths_m"]
+    levels = water["extended_water_z_samples_cm"]
+    cells = {}
+    for i, (a, b) in enumerate(zip(points, points[1:])):
+        radius = max(widths[j] + path["shoulders_m"][j] for j in (i, i+1)) + 0.5
+        for x in range(math.floor((min(a[0], b[0])-radius)/8), math.floor((max(a[0], b[0])+radius)/8)+1):
+            for y in range(math.floor((min(a[1], b[1])-radius)/8), math.floor((max(a[1], b[1])+radius)/8)+1):
+                cells.setdefault((x, y), []).append((i, a, b, radius))
+
+    def blocked(x, y, z):
+        for i, a, b, radius in cells.get((x//800, y//800), ()):
+            distance, _, t = point_to_creek_distance(x/100, y/100, (a, b))
+            if distance <= radius:
+                if distance <= max(widths[i], widths[i+1]) + 0.5:
+                    return True
+                if z < levels[i] + t * (levels[i+1]-levels[i]) + 12:
+                    return True
+        return False
+
+    return blocked
+
+
+def evaluate_exterior_ribbon(path, spec, water_z_cm, ground, half_tile_cm):
+    """Check every exterior cross-section, segment midpoint and both transverse ends."""
+    vertices = ribbon_mesh_data(path, spec, water_z_cm)["vertices"]
+    width = len(RIBBON_ACROSS)
+    rows = [vertices[i:i+width] for i in range(0, len(vertices), width)]
+    checked = dry = floating = exposed = 0
+    caps = bool(path.get("rounded_ends"))
+    channel = rows[1:-1] if caps else rows
+
+    def clearance(point):
+        x, y, z = point
+        return ground(x, y) - z
+
+    def middle(a, b):
+        return tuple((i+j)*0.5 for i, j in zip(a, b))
+
+    sections = channel + [[middle(a, b) for a, b in zip(prev, cur)]
+                          for prev, cur in zip(channel, channel[1:])]
+    for row in sections:
+        centre = row[width // 2]
+        if max(abs(centre[0]), abs(centre[1])) <= half_tile_cm:
+            continue
+        checked += 1
+        dry += clearance(centre) > -15.0
+        floating += any(clearance(p) < -15.0 for p in (row[0], row[-1]))
+    for end, neighbour in ((rows[0], rows[1]), (rows[-1], rows[-2])):
+        samples = end + [middle(a, b) for a, b in zip(end, end[1:])]
+        if caps:
+            samples.extend(middle(end[i], neighbour[i]) for i in (0, -1))
+        exposed += any(clearance(p) < 0 for p in samples)
+    return {"checked": checked, "dry_bed": dry, "floating_edges": floating, "exposed_ends": exposed,
+            "uphill_steps": sum(b > a + 0.5 for a, b in zip(water_z_cm, water_z_cm[1:]))}
 
 
 def evaluate_stream_geometry(creek_path: dict[str, Any], spec: Any, water_z_cm: Sequence[float], height_fn: Any, *,
@@ -995,21 +1084,24 @@ def _import_waves(unreal: Any, source: Path) -> Any:
     return tex
 
 
-def build_material(unreal: Any, source_dir: Path, *, force: bool = False) -> Any:
-    """Create the shared water master, or rebuild it when this file's graph changed."""
+def build_material(unreal: Any, source_dir: Path, *, force: bool = False, exterior_slug=None) -> Any:
+    """Keep the reference stream experiment separate from existing water masters."""
     eal, mel = unreal.EditorAssetLibrary, unreal.MaterialEditingLibrary
-    path = f"{CONTENT_ROOT}/{MATERIAL_NAME}"
+    folder = f"{CONTENT_ROOT}/{exterior_slug}" if exterior_slug else CONTENT_ROOT
+    name = "M_ReferenceBankWater" if exterior_slug else MATERIAL_NAME
+    version = BANK_GRAPH_VERSION if exterior_slug else GRAPH_VERSION
+    path = f"{folder}/{name}"
     waves = _import_waves(unreal, Path(source_dir) / TEXTURE_FILE)
     if eal.does_asset_exist(path):
         mat = eal.load_asset(path)
-        if not force and eal.get_metadata_tag(mat, VERSION_TAG) == GRAPH_VERSION:
+        if not force and eal.get_metadata_tag(mat, VERSION_TAG) == version:
             return mat
         mel.delete_all_material_expressions(mat)
     else:
         mat = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
-            MATERIAL_NAME, CONTENT_ROOT, unreal.Material, unreal.MaterialFactoryNew())
+            name, folder, unreal.Material, unreal.MaterialFactoryNew())
     mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_OPAQUE)
-    mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_SINGLE_LAYER_WATER)
+    # Set the shading model once its mandatory volume output is connected.
 
     def node(cls: str, x: int, y: int, **props: Any) -> Any:
         expr = mel.create_material_expression(mat, getattr(unreal, "MaterialExpression" + cls), x, y)
@@ -1053,10 +1145,29 @@ def build_material(unreal: Any, source_dir: Path, *, force: bool = False) -> Any
     # Scale both coefficients together so deeper water hides lakebed seams without
     # changing its colour balance or the user's opacity control.
     optical = node("ScalarParameter", -1200, -550, parameter_name="OpticalDensity", default_value=1.0)
+    # Only rich reference builds use this variant. Their landscape is centred
+    # on world XY zero. Leave the complete 250 m square optically unchanged.
+    if exterior_slug:
+        absolute = node("Abs", -2300, -900)
+        link(node("WorldPosition", -2500, -900), absolute, "")
+        # UE masks default to RG. Each axis must be scalar through the optical gain.
+        x = node("ComponentMask", -2100, -950, r=True, g=False, b=False, a=False)
+        y = node("ComponentMask", -2100, -800, r=False, g=True, b=False, a=False)
+        link(absolute, x, "")
+        link(absolute, y, "")
+        distance = op("Subtract", -1750, -900, op("Max", -1900, -900, x, y), const(12500, -1950, -720))
+        bank = node("Saturate", -1440, -900)
+        link(op("Divide", -1600, -900, distance, const(6000, -1750, -720)), bank, "")
+        gain = node("ScalarParameter", -1440, -780, parameter_name="BankOpticalGain", default_value=1.25)
+        strength = op("Multiply", -1280, -900, bank, gain)
+        optical = op("Multiply", -980, -900, optical, op("Add", -1120, -900, const(1, -1280, -760), strength))
     volume = node("SingleLayerWaterMaterialOutput", 0, -600)
     link(op("Multiply", -500, -700, color, op("Multiply", -720, -600, optical, const(SCATTER_PER_CM, -950, -600))), volume, "ScatteringCoefficients")
     absorption = node("VectorParameter", -900, -550, parameter_name="Absorption",
                       default_value=unreal.LinearColor(*ABSORPTION_PER_CM, 0.0))
+    if exterior_slug:
+        absorption = op("Add", -720, -1100, absorption,
+                        op("Multiply", -920, -1100, strength, const3((.0032, .0008, 0.), -1160, -1100)))
     link(op("Multiply", -500, -450, absorption, op("Multiply", -700, -380, optical, murk)), volume, "AbsorptionCoefficients")
     link(const(0.0, -300, -350), volume, "PhaseG")
 
@@ -1144,8 +1255,11 @@ def build_material(unreal: Any, source_dir: Path, *, force: bool = False) -> Any
     output(foam_mask, "MP_OPACITY")  # in this shading model: how much foam/solid sits on top
     output(const(1.33, -300, 180), "MP_REFRACTION")
 
+    mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_SINGLE_LAYER_WATER)
     mel.recompile_material(mat)
-    eal.set_metadata_tag(mat, VERSION_TAG, GRAPH_VERSION)
+    if exterior_slug and mel.get_material_error_expressions(mat):
+        raise RuntimeError(f"Stream shader failed to compile at {path}. See LogMaterial for details.")
+    eal.set_metadata_tag(mat, VERSION_TAG, version)
     eal.save_loaded_asset(mat, False)
     return mat
 
@@ -1214,9 +1328,10 @@ def ensure_stream_material_instance(
     slug: str,
     spec: WaterSpec | dict[str, Any],
     creek_path: dict[str, Any] | None = None,
+    *, exterior_optics=False,
 ) -> Any:
     """Create or update the biome's Single Layer Water MaterialInstanceConstant for a stream."""
-    master = build_material(unreal, source_dir)
+    master = build_material(unreal, source_dir, exterior_slug=slug if exterior_optics else None)
     eal, mel = unreal.EditorAssetLibrary, unreal.MaterialEditingLibrary
     folder = f"{CONTENT_ROOT}/{slug}"
     name = f"MI_{slug}_StreamWater"
@@ -1235,6 +1350,8 @@ def ensure_stream_material_instance(
         mi, "Absorption", unreal.LinearColor(*params["water_absorption"], 0.0))
     for key, val in params["water_scalars"].items():
         mel.set_material_instance_scalar_parameter_value(mi, key, float(val))
+    if exterior_optics and (creek_path or {}).get("natural_reaches"):
+        mel.set_material_instance_scalar_parameter_value(mi, "BankOpticalGain", .86)
     mel.update_material_instance(mi)
     eal.save_loaded_asset(mi, False)
     return mi
@@ -1284,13 +1401,14 @@ def spawn_stream(
     water_z_samples_cm: Sequence[float],
     *,
     centre_cm: tuple[float, float] = (0.0, 0.0),
+    exterior_optics=False,
 ) -> dict[str, Any]:
     """Place the stream as one Single Layer Water mesh. It never touches the landscape. Raises on failure."""
     ws = WaterSpec.from_dict(spec) if not isinstance(spec, WaterSpec) else spec
     if not ws.is_active:
         return {"spawned": False, "mode": "none", "actors": []}
     data = ribbon_mesh_data(creek_path, ws, water_z_samples_cm)
-    mi = ensure_stream_material_instance(unreal, source_dir, slug, ws, creek_path)
+    mi = ensure_stream_material_instance(unreal, source_dir, slug, ws, creek_path, exterior_optics=exterior_optics)
     mesh = build_stream_mesh(unreal, data, slug, mi)
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     actor = actors.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(centre_cm[0], centre_cm[1], 0.0))
