@@ -10,6 +10,7 @@ import random
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 PATH = Path(__file__).resolve().parents[1] / "ai_biome_composer" / "export" / "ue5_tree_lab.py"
@@ -26,21 +27,26 @@ PRESET = "/ProceduralVegetationEditor/SampleAssets/StarterContent/Presets/PVE_Pr
 # ---------------------------------------------------------------- fake reflected objects
 
 class FakeParams:
-    """FPVGrowerParams as Python sees it: a detached copy."""
+    """FPVGrowerParams (or a nested struct) as Python sees it: a detached copy; nested structs come back as copies."""
 
     def __init__(self, values, fail_set=False):
-        self.values, self.fail_set = dict(values), fail_set
+        self.values, self.fail_set = copy.deepcopy(dict(values)), fail_set
 
     def get_editor_property(self, name):
-        return self.values[name]
+        value = self.values[name]
+        return FakeParams(value, self.fail_set) if isinstance(value, dict) else value
 
     def set_editor_property(self, name, value):
         if self.fail_set:
             raise RuntimeError("property is read-only")
-        self.values[name] = value
+        self.values[name] = copy.deepcopy(value.values) if isinstance(value, FakeParams) else value
 
     def export_text(self):
-        return "(" + ",".join(f"{lab.STRUCT_FIELD_TEXT.get(k, k)}={v}" for k, v in sorted(self.values.items())) + ")"
+        def text(value):
+            if isinstance(value, dict):
+                return "(" + ",".join(f"{lab._pascal(k)}={text(v)}" for k, v in sorted(value.items())) + ")"
+            return str(value)
+        return text(self.values)
 
 
 class FakeSettings:
@@ -62,7 +68,11 @@ class FakeSettings:
 
 
 def grower(seed=7023, cycles=35, **inputs):
-    return {"class": lab.GROWER, "inputs": inputs, "grower": {"random_seed": seed, "growth_cycles": cycles, "preset": PRESET}}
+    return {"class": lab.GROWER, "inputs": inputs, "grower": {
+        "random_seed": seed, "growth_cycles": cycles, "preset": PRESET,
+        "trunk_growth": {"plant_target_length": 12.0, "segment_length": 0.25},
+        "phyllotaxy": {"axil_angle": 35.0, "flatten": 0.0}, "branch_phyllotaxy": {"axil_angle": 35.0},
+        "gravity_params": {"gravitational_force": 9.8, "cell_weight": 0.05}}}
 
 
 def node(cls, **inputs):
@@ -158,7 +168,10 @@ def tree_points(seed):
 class FakeOps:
     def __init__(self, tmp, **opts):
         self.tmp, self.opts = Path(tmp), opts
-        self.source = FakeGraph(SOURCE_PKG, mini_cedar())
+        nodes = mini_cedar()
+        for name, cycles in opts.get("grower_cycles", {}).items():
+            nodes[name]["grower"]["growth_cycles"] = cycles
+        self.source = FakeGraph(SOURCE_PKG, nodes)
         self.graphs, self.calls, self.results, self.ticks = {}, [], [], {}
         self.dirty = list(opts.get("dirty_before", []))
         self.handle = None
@@ -197,7 +210,7 @@ class FakeOps:
     def snapshot(self, graph):
         snap = snapshot_of(graph.nodes, graph.package)
         for name, settings in graph.settings.items():
-            snap["nodes"][name]["grower"] = dict(settings.values)
+            snap["nodes"][name]["grower"] = copy.deepcopy(settings.values)
             snap["nodes"][name]["settings_path"] = settings.path
         return snap
 
@@ -243,7 +256,8 @@ class FakeOps:
                             f"to the foliage meshes they come from: {', '.join(self.opts['parts'])}. They aren't in CreatedAssets.")
             self.dirty = sorted(set(self.dirty) | set(self.opts["parts"]))
         self.dirty = sorted(set(self.dirty) | {mesh} | set(self.opts.get("dirty_protected", [])))
-        seed = graph.settings["G_trunk"].values["random_seed"]
+        # The fake tree depends on every G_trunk value, so seeds and growth styles both change it.
+        seed = zlib.crc32(json.dumps(graph.settings["G_trunk"].values, sort_keys=True, default=str).encode())
         self.meshes = getattr(self, "meshes", {})
         self.meshes[mesh] = seed
         value = NS(succeeded=True, warnings=[], nodes=[NS(node_name=node, status="Exported", message="",
@@ -264,8 +278,11 @@ class FakeOps:
         self.calls.append(("inspect", path))
         seed = 1 if self.opts.get("seed_ignored") else self.meshes[path]
         pts = tree_points(seed)
-        return {"path": path, "class": self.opts.get("mesh_class", "StaticMesh"), "points": pts,
+        info = {"path": path, "class": self.opts.get("mesh_class", "StaticMesh"), "points": pts,
                 "vertices": len(pts), "triangles": 2 * len(pts), "materials": [], "nanite": {"enabled": True}}
+        if info["class"] == "SkeletalMesh":
+            info["wind"] = {"dynamic_wind_data": self.opts.get("wind", True)}
+        return info
 
     def dirty_packages(self):
         return list(self.dirty)
@@ -769,7 +786,7 @@ class SweepRunnerTests(unittest.TestCase):
         self.assertEqual(json.loads(saved.read_text(encoding="utf-8"))["verdict"], "PASS")
         md = saved.with_suffix(".md").read_text(encoding="utf-8")
         self.assertIn("Cedar seed sweep", md)
-        self.assertIn("| seed | 1337 | 1338 | 2049 |", md)
+        self.assertIn("| tree | S1337 | S1338 | S2049 |", md)
         self.assertNotIn("reproduction", report)
 
     def test_fast_sweep_warns_that_meshes_are_measurement_only(self):
@@ -808,6 +825,179 @@ class SweepRunnerTests(unittest.TestCase):
         exp, ops, report = self.finish([1, 2], plan_kw={"keep_work": True})
         self.assertNotIn("work_deleted", report)
         self.assertIn(f"{lab.SWEEP_ROOT}/Work/S1/PVE_CedarSweep_S1", ops.saved)
+
+
+
+class NestedWriteTests(unittest.TestCase):
+    def pair(self, mode="normal"):
+        values = {"random_seed": 7023, "growth_cycles": 35, "phyllotaxy": {"axil_angle": 35.0, "flatten": 0.0}}
+        return FakeSettings("dup", copy.deepcopy(values), mode), FakeSettings("src", copy.deepcopy(values))
+
+    def test_nested_float_write_is_assigned_back_and_proven(self):
+        work, source = self.pair()
+        rec = lab.write_grower_field(work, "phyllotaxy.axil_angle", 21.0, source_settings=source, node="G")
+        self.assertTrue(rec["ok"], rec)
+        self.assertEqual((rec["original"], rec["requested"], rec["readback"]), (35.0, 21.0, 21.0))
+        self.assertTrue(rec["source_unchanged"] and rec["other_fields_unchanged"])
+        self.assertEqual(lab.read_grower_value(work, "phyllotaxy.axil_angle"), 21.0)
+        self.assertEqual(lab.read_grower_value(source, "phyllotaxy.axil_angle"), 35.0)
+
+    def test_integer_fields_round_and_side_effects_fail(self):
+        work, source = self.pair()
+        self.assertEqual(lab.write_grower_field(work, "growth_cycles", 44.6, source_settings=source)["requested"], 45)
+        work, source = self.pair("clobber")
+        rec = lab.write_grower_field(work, "phyllotaxy.axil_angle", 21.0, source_settings=source)
+        self.assertFalse(rec["ok"])
+        self.assertFalse(rec["other_fields_unchanged"])
+
+    def test_missing_field_is_a_read_error(self):
+        work, source = self.pair()
+        rec = lab.write_grower_field(work, "phyllotaxy.no_such_field", 1.0, source_settings=source)
+        self.assertFalse(rec["ok"])
+        self.assertIn("read before write", rec["error"])
+
+    def test_style_targets_scale_clamp_and_skip_no_ops(self):
+        changed, unchanged = lab.style_targets(
+            {"growth_cycles": 0.6, "phyllotaxy.axil_angle": 1.4, "gravity_params.gravitational_force": 1.8},
+            {"growth_cycles": 75, "phyllotaxy.axil_angle": 80.0, "gravity_params.gravitational_force": 9.8})
+        self.assertEqual(changed, {"growth_cycles": 45, "phyllotaxy.axil_angle": 90.0,
+                                   "gravity_params.gravitational_force": 17.64})
+        self.assertEqual(unchanged, [])
+        changed, unchanged = lab.style_targets({"growth_cycles": 0.6}, {"growth_cycles": 1})
+        self.assertEqual((changed, unchanged), ({}, ["growth_cycles"]))
+        self.assertIsInstance(lab.style_targets({"growth_cycles": 1.25}, {"growth_cycles": 75})[0]["growth_cycles"], int)
+
+
+class StylePlanAndCliTests(unittest.TestCase):
+    def test_styles_multiply_seeds_and_label_deterministically(self):
+        plan = lab.plan_seed_sweep([2049, 3001], styles=["base", "young", "old"])
+        self.assertEqual([s["label"] for s in plan["specimens"]],
+                         ["S2049", "S2049Young", "S2049Old", "S3001", "S3001Young", "S3001Old"])
+        young = plan["specimens"][1]
+        self.assertEqual(young["style_fields"], lab.STYLES["young"])
+        self.assertTrue(lab.is_lab_path(young["mesh_path"]))
+        for bad in (["tall"], ["base", "base"]):
+            with self.assertRaises(ValueError, msg=bad):
+                lab.plan_seed_sweep([1], styles=bad)
+        with self.assertRaises(ValueError):
+            lab.plan_seed_sweep(range(1, 5), styles=["base", "young", "old", "droopy"])  # 16 trees
+
+    def test_every_style_field_has_limits(self):
+        for style, fields in lab.STYLES.items():
+            for path in fields:
+                self.assertIn(path, lab.FIELD_LIMITS, (style, path))
+
+    def test_cli_styles_skeletal_promote(self):
+        cmd = lab.parse_cli(["--sweep", "2049", "--styles", "Base, young", "--skeletal", "--fast"])
+        self.assertEqual(cmd["kwargs"]["styles"], ["base", "young"])
+        self.assertEqual(cmd["kwargs"]["mesh_type"], "SKELETAL_MESH")
+        self.assertEqual(lab.parse_cli(["--skeletal"])["kwargs"]["mesh_type"], "SKELETAL_MESH")
+        self.assertEqual(lab.parse_cli(["--promote", "S2049, S3001Young"]),
+                         {"action": "promote", "labels": ["S2049", "S3001Young"]})
+        self.assertEqual(lab.parse_cli(["--unpromote", "all"]), {"action": "unpromote", "labels": "all"})
+        self.assertEqual(lab.parse_cli(["--unpromote", "S2049"]), {"action": "unpromote", "labels": ["S2049"]})
+        for bad in (["--styles", "young"], ["--promote", "A"], ["--promote", "S1", "--sweep", "1"],
+                    ["--promote", "S1", "--cancel"], ["--sweep", "1", "--styles", "giant"]):
+            with self.assertRaises(ValueError, msg=bad):
+                lab.parse_cli(bad)
+
+
+class PromotionTests(unittest.TestCase):
+    def test_promotion_plan_is_deterministic_and_lands_in_baked_trees(self):
+        plan = lab.plan_promotion(["S2049", "S3001Young"])
+        self.assertEqual(plan[0], {"label": "S2049", "src": f"{lab.SWEEP_ROOT}/Meshes/S2049/SM_CedarSweep_S2049",
+                                   "dst": "/Game/AIBiome/BakedTrees/SM_Himalayan_Cedar_01_Lab_S2049"})
+        self.assertTrue(all(lab.is_lab_path(item["src"]) for item in plan))
+        self.assertTrue(all(lab.is_promoted_lab_asset(item["dst"]) for item in plan))
+        for bad in ([], ["A"], ["S1", "S1"], ["S1/../x"]):
+            with self.assertRaises(ValueError, msg=bad):
+                lab.plan_promotion(bad)
+
+    def test_only_tagged_baked_trees_count_as_promoted(self):
+        self.assertFalse(lab.is_promoted_lab_asset("/Game/AIBiome/BakedTrees/SM_Himalayan_Cedar_01"))
+        self.assertFalse(lab.is_promoted_lab_asset("/Game/AIBiome/BakedTrees/Sub/SM_X_Lab_S1"))
+        self.assertFalse(lab.is_promoted_lab_asset("/Game/Elsewhere/SM_X_Lab_S1"))
+
+    def test_only_voxelized_static_meshes_are_promotable(self):
+        good = {"class": "StaticMesh", "nanite": {"shape_preservation": "<NaniteShapePreservation.VOXELIZE: 2>"}}
+        self.assertEqual(lab.check_promotable(good), [])
+        fast = {"class": "StaticMesh", "nanite": {"shape_preservation": "<NaniteShapePreservation.NONE: 0>"}}
+        self.assertIn("--fast", lab.check_promotable(fast)[0])
+        skel = {"class": "SkeletalMesh", "nanite": good["nanite"]}
+        self.assertIn("--skeletal", lab.check_promotable(skel)[0])
+
+    def test_manifest_add_and_remove(self):
+        m = lab.update_manifest({}, [{"dst": "/Game/AIBiome/BakedTrees/SM_X_Lab_S2", "label": "S2"}])
+        m = lab.update_manifest(m, [{"dst": "/Game/AIBiome/BakedTrees/SM_X_Lab_S1", "label": "S1"}])
+        self.assertEqual(list(m["promoted"]), ["/Game/AIBiome/BakedTrees/SM_X_Lab_S1", "/Game/AIBiome/BakedTrees/SM_X_Lab_S2"])
+        m = lab.update_manifest(m, removed=["/Game/AIBiome/BakedTrees/SM_X_Lab_S1"])
+        self.assertEqual(m["promoted"], {"/Game/AIBiome/BakedTrees/SM_X_Lab_S2": {"label": "S2"}})
+
+    def test_promoted_names_are_scattered_as_conifer_pve_trees(self):
+        root = Path(__file__).resolve().parents[1] / "ai_biome_composer" / "export"
+        mods = {}
+        for name in ("ue5_biome_assets", "ue5_asset_catalog"):
+            spec = importlib.util.spec_from_file_location(f"tree_lab_test_{name}", root / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mods[name])
+        dst = lab.plan_promotion(["S3001Young"])[0]["dst"]
+        self.assertTrue(mods["ue5_biome_assets"].is_conifer(dst))
+        self.assertTrue(mods["ue5_biome_assets"].is_procedural_tree(dst))
+        self.assertEqual(mods["ue5_asset_catalog"].classify_asset_slot(dst, "StaticMesh"), "trees")
+
+
+class StyleAndSkeletalRunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def finish(self, seeds, plan_kw=None, **opts):
+        plan = lab.plan_seed_sweep(seeds, "Tree_A", source=SOURCE_PKG, **(plan_kw or {}))
+        exp, ops, clock, done = run(self.tmp.name, plan=plan, **opts)
+        drive(exp, ops, clock, max_ticks=3000)
+        return exp, ops, done[0]
+
+    def test_style_sweep_writes_and_proves_growth_fields(self):
+        exp, ops, report = self.finish([1, 2], plan_kw={"styles": ["base", "young"]})
+        self.assertEqual(report["verdict"], "PASS", report.get("error"))
+        young = next(r for r in report["specimens"] if r["label"] == "S1Young")
+        fields = {w["field"]: w for w in young["writes"]}
+        self.assertEqual(set(fields), {"random_seed", "growth_cycles", "trunk_growth.plant_target_length"})
+        self.assertEqual((fields["growth_cycles"]["original"], fields["growth_cycles"]["readback"]), (75, 45))
+        self.assertAlmostEqual(fields["trunk_growth.plant_target_length"]["readback"], 7.2)
+        self.assertTrue(all(w["ok"] and w["source_unchanged"] for w in young["writes"]))
+        self.assertTrue(young["verified"]["ok"])
+        effects = report["sweep"]["style_effects"]
+        self.assertEqual([e["pair"] for e in effects], [["S1", "S1Young"], ["S2", "S2Young"]])
+        self.assertEqual(ops.source.settings["G_trunk"].values["growth_cycles"], 75)
+        md = Path(self.tmp.name, "AIBiome", "TreeLab", "cedar_sweep_test.md").read_text(encoding="utf-8")
+        self.assertIn("Style change S1 -> S1Young", md)
+        self.assertIn("style young", md)
+
+    def test_style_on_one_cycle_growers_is_recorded_as_unchanged(self):
+        """Like the cedar's Grower_52/_56: 1 cycle x 0.6 still rounds to 1, so it is skipped, not 'unproven'."""
+        exp, ops, report = self.finish([5], plan_kw={"styles": ["young"], "targets": "upstream"},
+                                       grower_cycles={"G_side": 1})
+        self.assertEqual(report["verdict"], "PASS", report.get("error"))
+        row = report["specimens"][0]
+        self.assertEqual(row["style_unchanged"], {"G_trunk": [], "G_crown": [], "G_side": ["growth_cycles"]})
+        side = {w["field"] for w in row["writes"] if w["node"] == "G_side"}
+        self.assertEqual(side, {"random_seed", "trunk_growth.plant_target_length"})
+
+    def test_skeletal_sweep_reads_back_and_checks_wind(self):
+        exp, ops, report = self.finish([1, 2], plan_kw={"mesh_type": "SKELETAL_MESH"}, mesh_class="SkeletalMesh")
+        self.assertEqual(report["verdict"], "PASS", report.get("error"))
+        self.assertTrue(all(c[3]["mesh_type"] == "SKELETAL_MESH" for c in ops.calls if c[0] == "export"))
+        self.assertEqual([r["label"] for r in report["specimens"]], ["S1Skel", "S2Skel"])
+        self.assertFalse([w for w in report["warnings"] if "Dynamic Wind" in w])
+        md = Path(self.tmp.name, "AIBiome", "TreeLab", "cedar_sweep_test.md").read_text(encoding="utf-8")
+        self.assertIn("wind yes", md)
+
+    def test_skeletal_without_wind_is_flagged(self):
+        exp, ops, report = self.finish([1], plan_kw={"mesh_type": "SKELETAL_MESH"}, mesh_class="SkeletalMesh", wind=False)
+        self.assertTrue(any(lab.WIND_MISSING in w for w in report["warnings"]))
 
 
 if __name__ == "__main__":

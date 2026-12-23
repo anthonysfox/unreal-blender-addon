@@ -19,6 +19,13 @@ Phase 4H.1c adds seed sweeps: one tree per seed, every pair compared. From the O
     py "<repo>/ai_biome_composer/export/ue5_tree_lab.py" --cancel
     py "<repo>/ai_biome_composer/export/ue5_tree_lab.py"                        (the A/B/A run)
 
+Phase 4H.2 adds growth styles, skeletal exports and promotion into scattering:
+
+    py "<repo>/.../ue5_tree_lab.py" --sweep 2049,3001 --styles base,young,old,columnar --fast
+    py "<repo>/.../ue5_tree_lab.py" --sweep 2049 --skeletal          (Skeletal Mesh with Dynamic Wind)
+    py "<repo>/.../ue5_tree_lab.py" --promote S2049,S3001Young        (VOXELIZE static picks -> BakedTrees)
+    py "<repo>/.../ue5_tree_lab.py" --unpromote all
+
 Safety rules enforced here, not left to the caller:
 - The source graph, its presets and the supplied A-H meshes are only read. Every write goes to a
   working copy made with ProceduralVegetationEditorSubsystem.CreateGraph, and the copy's
@@ -49,6 +56,30 @@ MESH_FOLDER = f"{LAB_ROOT}/Meshes"
 SWEEP_ROOT = f"{LAB_ROOT}/Sweep"
 SWEEP_MAX_SEEDS = 12
 SPECIMEN_BUDGET_S = 400.0  # run timeout grows by this per specimen beyond the A/B/A's three
+
+# Growth styles (4H.2): each scales Grower fields relative to the source graph's own values, so a style means the same
+# thing for any species. Field names are FPVGrowerParams' Python names (PVGrowerParams.h). "base" changes nothing.
+STYLES: dict[str, dict[str, float]] = {
+    "base": {},
+    "young": {"growth_cycles": 0.6, "trunk_growth.plant_target_length": 0.6},
+    "old": {"growth_cycles": 1.25, "trunk_growth.plant_target_length": 1.25},
+    "columnar": {"phyllotaxy.axil_angle": 0.6, "branch_phyllotaxy.axil_angle": 0.6},
+    "spreading": {"phyllotaxy.axil_angle": 1.4, "branch_phyllotaxy.axil_angle": 1.4},
+    "droopy": {"gravity_params.gravitational_force": 1.8},
+    "stiff": {"gravity_params.gravitational_force": 0.5},
+}
+FIELD_LIMITS: dict[str, tuple[float, float]] = {
+    "growth_cycles": (1, 400), "trunk_growth.plant_target_length": (0.1, 200.0),
+    "phyllotaxy.axil_angle": (-90.0, 90.0), "branch_phyllotaxy.axil_angle": (-90.0, 90.0),
+    "gravity_params.gravitational_force": (0.0, 30.0),
+}
+
+# Promotion (4H.2): chosen VOXELIZE static variants are copied where the project scan already looks for baked PVE
+# trees, so conifer biomes scatter them. Only assets this tool created (the _Lab_ tag plus the manifest) are replaced
+# or removed there.
+PROMOTE_FOLDER = "/Game/AIBiome/BakedTrees"
+PROMOTED_TAG = "_Lab_"
+PROMOTED_MANIFEST = "promoted_trees.json"
 REPORT_SUBDIR = ("AIBiome", "TreeLab")
 
 SOURCE_ASSET = "/Game/Megaplant_Library/Tree_Himalayan_Cedar/Tree_Himalayan_Cedar_01/PVE_Himalayan_Cedar_01"
@@ -74,7 +105,7 @@ LAB_SHAPE_PRESERVATION = "VOXELIZE"
 # or GrowthCycles (PVGrowerSettings.cpp, FPVGrowerElement::ExecuteInternal).
 GROWER_PARAM_INPUTS = frozenset(("Phyllotaxy", "Phototropism", "Bifurcation", "AgeSenescence", "LightSenescence",
                                  "Guide", "Gravity", "Foliage", "Growth", "Auxin", "Directional"))
-STRUCT_FIELD_TEXT = {"random_seed": "RandomSeed", "growth_cycles": "GrowthCycles"}
+STRUCT_FIELD_TEXT = {"random_seed": "RandomSeed", "growth_cycles": "GrowthCycles"}  # Python name -> export_text name
 UINT32_MAX = 2 ** 32 - 1
 
 EXECUTION_TIMEOUT_S = 900.0
@@ -167,26 +198,36 @@ def _check_options(targets: str | Iterable[str], mesh_type: str, shape_preservat
 def plan_seed_sweep(seeds: Iterable[int], mesh_name: str = DEFAULT_MESH, *, targets: str | Iterable[str] = "primary",
                     mesh_type: str = "STATIC_MESH", nanite_foliage: bool | None = None,
                     shape_preservation: str | None = LAB_SHAPE_PRESERVATION, keep_work: bool = False,
-                    save: bool = True, source: str = SOURCE_ASSET) -> dict[str, Any]:
-    """One specimen per seed, each in its own Sweep/Work/S<seed> and Sweep/Meshes/S<seed> folders.
+                    save: bool = True, source: str = SOURCE_ASSET, styles: Iterable[str] | None = None) -> dict[str, Any]:
+    """One specimen per seed and style, each in its own Sweep/Work/<label> and Sweep/Meshes/<label> folders.
 
-    Only the named seeds' folders are cleared, so earlier sweeps' other seeds stay. A single seed is allowed:
-    that is how a pick from a fast sweep is re-exported with VOXELIZE."""
+    Labels are S<seed> for the base style and S<seed><Style> otherwise (S2049Young), plus Skel for Skeletal
+    exports (S2049Skel). Only the named specimens'
+    folders are cleared, so earlier sweeps' others stay. A single specimen is allowed: that is how a pick from a
+    fast sweep is re-exported with VOXELIZE."""
     seeds = [int(seed) for seed in seeds]
-    if not 1 <= len(seeds) <= SWEEP_MAX_SEEDS:
-        raise ValueError(f"A sweep takes 1 to {SWEEP_MAX_SEEDS} seeds.")
-    if len(set(seeds)) != len(seeds):
-        raise ValueError("Sweep seeds must be unique.")
+    styles = list(styles or ["base"])
+    if not seeds or len(seeds) * len(styles) > SWEEP_MAX_SEEDS:
+        raise ValueError(f"A sweep takes 1 to {SWEEP_MAX_SEEDS} trees (seeds x styles).")
+    if len(set(seeds)) != len(seeds) or len(set(styles)) != len(styles):
+        raise ValueError("Sweep seeds and styles must be unique.")
+    unknown = [st for st in styles if st not in STYLES]
+    if unknown:
+        raise ValueError(f"Unknown styles {unknown}; choose from {sorted(STYLES)}.")
     if not all(0 <= seed <= UINT32_MAX for seed in seeds):
         raise ValueError("Seeds must fit RandomSeed (uint32).")
     targets = _check_options(targets, mesh_type, shape_preservation)
     out = []
     for seed in seeds:
-        label = f"S{seed}"
-        work, folder, name = f"{SWEEP_ROOT}/Work/{label}", f"{SWEEP_ROOT}/Meshes/{label}", f"SM_CedarSweep_{label}"
-        out.append({"label": label, "seed": seed, "work_folder": work, "work_name": f"PVE_CedarSweep_{label}",
-                    "work_path": f"{work}/PVE_CedarSweep_{label}", "mesh_folder": folder, "mesh_name": name,
-                    "mesh_path": f"{folder}/{name}"})
+        for style in styles:
+            # Skeletal specimens get their own label, so they never replace a static pick waiting for promotion.
+            label = (f"S{seed}" + ("" if style == "base" else style.capitalize())
+                     + ("Skel" if mesh_type == "SKELETAL_MESH" else ""))
+            work, folder, name = f"{SWEEP_ROOT}/Work/{label}", f"{SWEEP_ROOT}/Meshes/{label}", f"SM_CedarSweep_{label}"
+            out.append({"label": label, "seed": seed, "style": style, "style_fields": dict(STYLES[style]),
+                        "work_folder": work, "work_name": f"PVE_CedarSweep_{label}",
+                        "work_path": f"{work}/PVE_CedarSweep_{label}", "mesh_folder": folder, "mesh_name": name,
+                        "mesh_path": f"{folder}/{name}"})
     return {"mode": "sweep", "source": package_of(source), "mesh_name": str(mesh_name), "targets": targets,
             "mesh_type": mesh_type, "nanite_foliage": nanite_foliage, "shape_preservation": shape_preservation,
             "keep_work": bool(keep_work), "save": bool(save), "specimens": out,
@@ -233,29 +274,114 @@ class _CliParser:
         p.add_argument("--mesh", default=DEFAULT_MESH, help="supplied mesh whose Export node is used")
         p.add_argument("--targets", help="upstream, main, primary or Grower names separated by commas "
                                          "(default: primary for sweeps, upstream for A/B/A)")
+        p.add_argument("--styles", help=f"growth styles for a sweep, e.g. base,young,old (from {', '.join(STYLES)})")
+        p.add_argument("--skeletal", action="store_true", help="export Skeletal Meshes with the source's Dynamic Wind")
         p.add_argument("--keep-work", action="store_true", help="keep sweep working graphs")
         p.add_argument("--cancel", action="store_true", help="cancel the running experiment")
+        p.add_argument("--promote", help="sweep labels to copy into BakedTrees for scattering, e.g. S2049,S3001Young")
+        p.add_argument("--unpromote", help="promoted labels to remove from BakedTrees, or 'all'")
         return p
 
 
 def parse_cli(argv: list[str]) -> dict[str, Any]:
     """Console arguments -> {"action": "cancel" | "sweep" | "aba", ...}. Raises ValueError on bad input."""
     args = _CliParser.build().parse_args(list(argv))
+    standalone = [flag for flag, on in (("--cancel", args.cancel), ("--promote", args.promote is not None),
+                                        ("--unpromote", args.unpromote is not None)) if on]
+    if len(standalone) > 1 or (standalone and (args.sweep is not None or args.styles or args.fast or args.skeletal)):
+        raise ValueError(f"{standalone[0]} runs on its own.")
     if args.cancel:
         return {"action": "cancel"}
+    if args.promote is not None:
+        labels = _labels(args.promote)
+        plan_promotion(labels)
+        return {"action": "promote", "labels": labels}
+    if args.unpromote is not None:
+        return {"action": "unpromote", "labels": "all" if args.unpromote.strip().lower() == "all" else _labels(args.unpromote)}
     kwargs: dict[str, Any] = {"mesh_name": args.mesh, "shape_preservation": "NONE" if args.fast else LAB_SHAPE_PRESERVATION}
+    if args.skeletal:
+        kwargs["mesh_type"] = "SKELETAL_MESH"
     if args.targets:
         names = [t.strip() for t in args.targets.split(",") if t.strip()]
         kwargs["targets"] = names[0] if len(names) == 1 and names[0] in TARGET_MODES else names
     if args.sweep is None:
-        if args.keep_work:
-            raise ValueError("--keep-work applies to sweeps; the A/B/A run always keeps its working graphs.")
+        if args.keep_work or args.styles:
+            raise ValueError("--keep-work and --styles apply to sweeps (--sweep).")
         plan_cedar_experiment(**kwargs)  # validate now, before touching Unreal
         return {"action": "aba", "kwargs": kwargs}
     seeds = parse_seeds(args.sweep)
     kwargs["keep_work"] = args.keep_work
+    if args.styles:
+        kwargs["styles"] = [st.strip().lower() for st in args.styles.split(",") if st.strip()]
     plan_seed_sweep(seeds, **kwargs)
     return {"action": "sweep", "seeds": seeds, "kwargs": kwargs}
+
+
+def _labels(text: str) -> list[str]:
+    labels = [t.strip() for t in str(text).split(",") if t.strip()]
+    if not labels:
+        raise ValueError("No labels given.")
+    return labels
+
+
+# ---------------------------------------------------------------- growth styles and promotion (pure)
+
+def style_targets(fields: dict[str, float], originals: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Absolute values for a style from the copy's current values: (changed {path: value}, unchanged paths).
+
+    Integers round and floats stay floats; both clamp to FIELD_LIMITS. A field whose value would not change (a
+    1-cycle Grower scaled by 0.6 still has 1 cycle) is listed as unchanged instead of being written."""
+    changed, unchanged = {}, []
+    for path, factor in fields.items():
+        original = originals[path]
+        lo, hi = FIELD_LIMITS.get(path, (float("-inf"), float("inf")))
+        value = min(max(float(original) * float(factor), lo), hi)
+        value = int(round(value)) if isinstance(original, int) and not isinstance(original, bool) else round(value, 4)
+        if _num_equal(original, value):
+            unchanged.append(path)
+        else:
+            changed[path] = value
+    return changed, unchanged
+
+
+def species_stem(source: str = SOURCE_ASSET) -> str:
+    return re.sub(r"^PVE_", "", package_of(source).rsplit("/", 1)[-1]) or "Tree"
+
+
+def plan_promotion(labels: Iterable[str], source: str = SOURCE_ASSET) -> list[dict[str, str]]:
+    """Sweep label -> {label, src (lab mesh), dst (BakedTrees mesh)}. Deterministic names, so a rerun replaces."""
+    labels = [str(label) for label in labels]
+    if not labels or len(set(labels)) != len(labels) or not all(re.fullmatch(r"S\d+[A-Za-z]*", label) for label in labels):
+        raise ValueError("Promote sweep labels such as S2049 or S3001Young, each once.")
+    stem = species_stem(source)
+    return [{"label": label, "src": f"{SWEEP_ROOT}/Meshes/{label}/SM_CedarSweep_{label}",
+             "dst": f"{PROMOTE_FOLDER}/SM_{stem}{PROMOTED_TAG}{label}"} for label in labels]
+
+
+def is_promoted_lab_asset(path: str) -> bool:
+    pkg = package_of(path)
+    folder, _, name = pkg.rpartition("/")
+    return folder == PROMOTE_FOLDER and name.startswith("SM_") and PROMOTED_TAG in name and ".." not in pkg
+
+
+def check_promotable(info: dict[str, Any]) -> list[str]:
+    """Why a lab mesh can't be scattered yet: it must be a VOXELIZE Static Mesh (the scatter scan reads Static Meshes)."""
+    problems = []
+    if info.get("class") != "StaticMesh":
+        problems.append(f"is {info.get('class')!r}; scattering uses Static Meshes (re-export without --skeletal)")
+    shape = str((info.get("nanite") or {}).get("shape_preservation", ""))
+    if "VOXELIZE" not in shape.upper():
+        problems.append(f"has Nanite shape preservation {_short_enum(shape) or 'unknown'}; re-export it without --fast")
+    return problems
+
+
+def update_manifest(manifest: dict[str, Any], promoted: Iterable[dict[str, Any]] = (), removed: Iterable[str] = ()) -> dict[str, Any]:
+    entries = dict(manifest.get("promoted") or {})
+    for item in promoted:
+        entries[item["dst"]] = {k: v for k, v in item.items() if k != "dst"}
+    for dst in removed:
+        entries.pop(dst, None)
+    return {"schema": 1, "promoted": dict(sorted(entries.items()))}
 
 
 # ---------------------------------------------------------------- graph topology (read-only)
@@ -432,8 +558,15 @@ def _call(value: Any) -> Any:
     return value() if callable(value) else value
 
 
+def _pascal(name: str) -> str:
+    return STRUCT_FIELD_TEXT.get(name) or "".join(part[:1].upper() + part[1:] for part in name.split("_"))
+
+
 def _struct_text(struct: Any, field: str) -> str | None:
-    """export_text() with the written field masked, to prove nothing else in the struct changed."""
+    """export_text() with the written field masked, to prove nothing else in the struct changed.
+
+    For a nested path only the last name is masked, so same-named fields elsewhere (BranchPhyllotaxy's AxilAngle
+    when writing Phyllotaxy's) are masked too: the check is slightly weaker there, never stricter."""
     export = getattr(struct, "export_text", None)
     if export is None:
         return None
@@ -441,44 +574,85 @@ def _struct_text(struct: Any, field: str) -> str | None:
         text = str(export())
     except Exception:
         return None
-    return re.sub(rf"\b{STRUCT_FIELD_TEXT.get(field, field)}=[^,)]*", "", text)
+    return re.sub(rf"\bb?{_pascal(field.rsplit('.', 1)[-1])}=[^,)]*", "", text)
 
 
-def write_grower_field(settings: Any, field: str, value: int, *, source_settings: Any = None, node: str = "") -> dict[str, Any]:
-    """Copy FPVGrowerParams, change one field, assign it back, then prove it with readbacks."""
-    record: dict[str, Any] = {"node": node, "field": field, "requested": int(value), "original": None, "readback": None,
+def _num_equal(a: Any, b: Any) -> bool:
+    if a is None or b is None:
+        return a is b
+    if isinstance(a, float) or isinstance(b, float):
+        return abs(float(a) - float(b)) <= 1e-4 * max(1.0, abs(float(b)))
+    return a == b
+
+
+def _coerce(original: Any, value: Any) -> Any:
+    if isinstance(original, bool):
+        return bool(value)
+    if isinstance(original, int):
+        return int(round(value))
+    if isinstance(original, float):
+        return float(value)
+    raise TypeError(f"only numeric Grower fields can be written, not {type(original).__name__}")
+
+
+def _get_path(struct: Any, parts: list[str]) -> Any:
+    for part in parts:
+        struct = struct.get_editor_property(part)
+    return struct
+
+
+def read_grower_value(settings: Any, field: str) -> Any:
+    """FPVGrowerParams value at a dotted Python path such as 'phyllotaxy.axil_angle'."""
+    return _get_path(settings.get_editor_property("grower_params"), field.split("."))
+
+
+def _set_path(params: Any, parts: list[str], value: Any) -> None:
+    """Nested structs come back from get_editor_property as copies, so each level is assigned back in turn."""
+    chain = [params]
+    for part in parts[:-1]:
+        chain.append(chain[-1].get_editor_property(part))
+    chain[-1].set_editor_property(parts[-1], value)
+    for i in range(len(parts) - 1, 0, -1):
+        chain[i - 1].set_editor_property(parts[i - 1], chain[i])
+
+
+def write_grower_field(settings: Any, field: str, value: Any, *, source_settings: Any = None, node: str = "") -> dict[str, Any]:
+    """Copy FPVGrowerParams, change one (possibly nested) field, assign it back, then prove it with readbacks."""
+    parts = field.split(".")
+    record: dict[str, Any] = {"node": node, "field": field, "requested": value, "original": None, "readback": None,
                               "ok": False, "error": "", "source_before": None, "source_after": None,
                               "source_unchanged": None, "other_fields_unchanged": None}
     try:
         before = settings.get_editor_property("grower_params")
-        record["original"] = int(before.get_editor_property(field))
+        record["original"] = _get_path(before, parts)
+        record["requested"] = _coerce(record["original"], value)
         before_text = _struct_text(before, field)
         if source_settings is not None:
-            record["source_before"] = int(source_settings.get_editor_property("grower_params").get_editor_property(field))
+            record["source_before"] = read_grower_value(source_settings, field)
     except Exception as exc:
         record["error"] = f"read before write: {type(exc).__name__}: {exc}"
         return record
     try:
         params = settings.get_editor_property("grower_params")
-        params.set_editor_property(field, int(value))
+        _set_path(params, parts, record["requested"])
         settings.set_editor_property("grower_params", params)
     except Exception as exc:
         record["error"] = f"write: {type(exc).__name__}: {exc}"
     try:
         after = settings.get_editor_property("grower_params")
-        record["readback"] = int(after.get_editor_property(field))
+        record["readback"] = _get_path(after, parts)
         after_text = _struct_text(after, field)
         if before_text is not None and after_text is not None:
             record["other_fields_unchanged"] = before_text == after_text
         if source_settings is not None:
-            record["source_after"] = int(source_settings.get_editor_property("grower_params").get_editor_property(field))
-            record["source_unchanged"] = record["source_after"] == record["source_before"]
+            record["source_after"] = read_grower_value(source_settings, field)
+            record["source_unchanged"] = _num_equal(record["source_after"], record["source_before"])
     except Exception as exc:
         record["error"] = (record["error"] + "; " if record["error"] else "") + f"readback: {type(exc).__name__}: {exc}"
     problems = []
-    if record["original"] == record["requested"]:
+    if _num_equal(record["original"], record["requested"]):
         problems.append("requested value equals the original, so the write is unproven")
-    if record["readback"] != record["requested"]:
+    if not _num_equal(record["readback"], record["requested"]):
         problems.append(f"readback {record['readback']} != requested {record['requested']}")
     if record["source_unchanged"] is False:
         problems.append("the source graph changed")
@@ -728,14 +902,17 @@ def sweep_pairs(labels: list[str]) -> list[tuple[str, str]]:
 def summarize_sweep(pairs: list[dict[str, Any]]) -> dict[str, Any]:
     """Counts, the closest pair, near-identical pairs and how adjacent seeds (n, n+1) compare."""
     closest = max(pairs, key=lambda r: r["metrics"]["coverage"], default=None)
+    same_style = [r for r in pairs if len(set(r.get("styles") or ["base"])) == 1]
     return {
         "distinct": sum(r["result"] == "PASS" for r in pairs),
         "in_between": sum(r["result"] == "INCONCLUSIVE" for r in pairs),
-        "near_identical": [r["seeds"] for r in pairs if r["result"] == "FAIL"],
+        "near_identical": [r.get("pair", r["seeds"]) for r in pairs if r["result"] == "FAIL"],
         "adjacent": [{"seeds": r["seeds"], "result": r["result"], "coverage": r["metrics"]["coverage"]}
-                     for r in pairs if abs(r["seeds"][0] - r["seeds"][1]) == 1],
-        "closest": None if closest is None else {"seeds": closest["seeds"], "coverage": closest["metrics"]["coverage"],
-                                                 "result": closest["result"]},
+                     for r in same_style if abs(r["seeds"][0] - r["seeds"][1]) == 1],
+        "style_effects": [{"pair": r["pair"], "result": r["result"], "coverage": r["metrics"]["coverage"]}
+                          for r in pairs if r.get("styles") and r["seeds"][0] == r["seeds"][1]],
+        "closest": None if closest is None else {"pair": closest.get("pair"), "seeds": closest["seeds"],
+                                                 "coverage": closest["metrics"]["coverage"], "result": closest["result"]},
     }
 
 
@@ -771,9 +948,12 @@ UNSUPPORTED = [
 FAST_WARNING = ("Exported with Nanite shape preservation NONE: fine for measurement, but the crowns thin out at a "
                 "distance. Re-export picks without --fast (VOXELIZE) before judging them by eye.")
 CPP_GAP = ("If nested writes fail: add one UFUNCTION to the opt-in AIBiomeComposerBridge, e.g. "
-           "SetGrowerRandomSeed(UPCGNode* Node, int64 Seed), that finds FProperty 'GrowerParams' on the node's "
-           "settings by name (UPVGrowerSettings is in a Private header), sets its inner 'RandomSeed' with "
-           "Modify()/PostEditChangeProperty, and returns the read-back value. Not enabled here.")
+           "SetGrowerParam(UPCGNode* Node, FString Path, double Value), that finds FProperty 'GrowerParams' on the "
+           "node's settings by name (UPVGrowerSettings is in a Private header), walks the dotted path (RandomSeed, "
+           "Phyllotaxy.AxilAngle, ...), sets it with Modify()/PostEditChangeProperty, and returns the read-back "
+           "value. Not enabled here.")
+WIND_MISSING = ("Skeletal export without Dynamic Wind data (no DynamicWindSkeletalData asset user data was found); "
+                "check the source Export node's Wind Settings.")
 
 
 # ---------------------------------------------------------------- experiment runner (pure state machine)
@@ -887,7 +1067,8 @@ class CedarExperiment:
         self._goto("apply")
 
     def _apply(self) -> None:
-        seed, writes = self._spec()["seed"], []
+        spec = self._spec()
+        seed, writes, self.applied = spec["seed"], [], {}
         for name in self.targets:
             original = ((self.source_snap["nodes"][name].get("grower")) or {}).get("random_seed")
             if self.sweep and original == seed:
@@ -900,6 +1081,19 @@ class CedarExperiment:
                 continue
             writes.append(write_grower_field(self.ops.grower_settings(self.graph, name), "random_seed", seed,
                                              source_settings=self.ops.grower_settings(self.source, name), node=name))
+        for name in self.targets if spec.get("style_fields") else ():
+            work, source = self.ops.grower_settings(self.graph, name), self.ops.grower_settings(self.source, name)
+            try:
+                originals = {path: read_grower_value(work, path) for path in spec["style_fields"]}
+            except Exception as exc:
+                raise self._error("write", f"{name}: style {spec['style']} fields are not readable: {type(exc).__name__}: {exc}")
+            changed, unchanged = style_targets(spec["style_fields"], originals)
+            self._row().setdefault("style_unchanged", {})[name] = unchanged
+            for path, value in changed.items():
+                record = write_grower_field(work, path, value, source_settings=source, node=name)
+                writes.append(record)
+                if record["ok"]:
+                    self.applied.setdefault(name, {})[path] = record["requested"]
         self._row()["writes"] = writes
         bad = [w for w in writes if not w["ok"]]
         if bad and all(w["original"] == w["requested"] and w["readback"] == w["requested"] for w in bad):
@@ -916,14 +1110,25 @@ class CedarExperiment:
         for name, node in copy_snap["nodes"].items():
             src = self.source_snap["nodes"].get(name, {})
             if name in self.targets:
+                applied = getattr(self, "applied", {}).get(name, {})
                 if node["grower"]["random_seed"] != seed:
                     problems.append(f"{name} RandomSeed reads {node['grower']['random_seed']}, not {seed}")
-                if node["grower"]["growth_cycles"] != src["grower"]["growth_cycles"]:
-                    problems.append(f"{name} GrowthCycles changed")
+                if node["grower"]["growth_cycles"] != applied.get("growth_cycles", src["grower"]["growth_cycles"]):
+                    problems.append(f"{name} GrowthCycles reads {node['grower']['growth_cycles']}")
+                for path, value in applied.items():
+                    now = read_grower_value(self.ops.grower_settings(self.graph, name), path)
+                    if not _num_equal(now, value):
+                        problems.append(f"{name} {path} reads {now}, not {value}")
             elif node.get("grower") != src.get("grower") or node.get("random_seed") != src.get("random_seed"):
                 problems.append(f"{name} changed although it was not a target")
         if seed_table(source_snap) != self.before["seeds"]:
             problems.append("source graph seeds changed")
+        for record in self._row().get("writes", []):
+            if record.get("baseline") or record["field"] == "random_seed":
+                continue
+            now = read_grower_value(self.ops.grower_settings(self.source, record["node"]), record["field"])
+            if not _num_equal(now, record["source_before"]):
+                problems.append(f"source {record['node']} {record['field']} changed to {now}")
         self._row()["verified"] = {"ok": not problems, "problems": problems}
         if problems:
             raise self._error("verify", "; ".join(problems))
@@ -989,6 +1194,8 @@ class CedarExperiment:
             raise self._error("mesh_type", f"{spec['mesh_path']} is {mesh.get('class')!r}, expected {expected}; no fallback is used.")
         if points is None:
             raise self._error("readback", f"vertex readback unavailable for {spec['mesh_path']}: {mesh.get('readback_error')}")
+        if expected == "SkeletalMesh" and (mesh.get("wind") or {}).get("dynamic_wind_data") is False:
+            self.report["warnings"].append(f"{spec['label']}: {WIND_MISSING}")
         structure = describe_structure(points)
         self.structures[spec["label"]] = structure
         self._row()["structure"] = {k: v for k, v in structure.items() if k != "voxels"}
@@ -1020,12 +1227,13 @@ class CedarExperiment:
         if done < len(todo):
             a, b = todo[done]
             seeds = {spec["label"]: spec["seed"] for spec in self.plan["specimens"]}
+            styles = {spec["label"]: spec.get("style", "base") for spec in self.plan["specimens"]}
             cmp = compare_structures(self.structures[a], self.structures[b])
             result, why = classify_variation(cmp)
             keep = ("coverage", "jaccard", "nearest_mean_cm", "nearest_p95_cm", "bounds_delta_cm",
                     "crown_profile_delta_max", "same_signature")
-            sweep["pairs"].append({"pair": [a, b], "seeds": [seeds[a], seeds[b]], "result": result, "reason": why,
-                                   "metrics": {k: cmp[k] for k in keep}})
+            sweep["pairs"].append({"pair": [a, b], "seeds": [seeds[a], seeds[b]], "styles": [styles[a], styles[b]],
+                                   "result": result, "reason": why, "metrics": {k: cmp[k] for k in keep}})
             if done + 1 < len(todo):
                 return
         sweep.update(summarize_sweep(sweep["pairs"]))
@@ -1139,30 +1347,35 @@ def summarize(report: dict[str, Any]) -> str:
     for row in report.get("specimens", []):
         mesh = row.get("mesh") if isinstance(row.get("mesh"), dict) else {"path": row.get("mesh")}
         shape = _short_enum((mesh.get("nanite") or {}).get("shape_preservation", "—"))
-        lines.append(f"- {row['label']} seed {row['seed']}: {mesh.get('class', '—')} {mesh.get('vertices', '—')} verts "
-                     f"{mesh.get('triangles', '—')} tris · Nanite {shape} · {mesh.get('path')}")
+        style = next((s.get("style") for s in report.get("plan", {}).get("specimens", []) if s["label"] == row["label"]), None)
+        wind = (mesh.get("wind") or {}).get("dynamic_wind_data")
+        lines.append(f"- {row['label']} seed {row['seed']}{'' if style in (None, 'base') else ' style ' + style}: "
+                     f"{mesh.get('class', '—')} {mesh.get('vertices', '—')} verts {mesh.get('triangles', '—')} tris · "
+                     f"Nanite {shape}{'' if wind is None else ' · wind ' + ('yes' if wind else 'NO')} · {mesh.get('path')}")
     if report.get("capability_gap"):
         lines += ["", report["capability_gap"]]
     return "\n".join(lines) + "\n"
 
 
 def _sweep_lines(report: dict[str, Any]) -> list[str]:
-    sweep, seeds = report["sweep"], [spec["seed"] for spec in report["plan"]["specimens"]]
-    cells = {tuple(r["seeds"]): r for r in sweep["pairs"]}
+    sweep, labels = report["sweep"], [spec["label"] for spec in report["plan"]["specimens"]]
+    cells = {tuple(r["pair"]): r for r in sweep["pairs"]}
     lines = ["", f"Pairs: {sweep.get('distinct', 0)} distinct, {sweep.get('in_between', 0)} in between, "
                  f"{len(sweep.get('near_identical', []))} near-identical {sweep.get('near_identical', [])}"]
     if sweep.get("closest"):
         c = sweep["closest"]
-        lines.append(f"Closest pair: {c['seeds'][0]} / {c['seeds'][1]} (coverage {c['coverage']}, {c['result']})")
+        lines.append(f"Closest pair: {' / '.join(c.get('pair') or map(str, c['seeds']))} (coverage {c['coverage']}, {c['result']})")
     for adj in sweep.get("adjacent", []):
         lines.append(f"Adjacent seeds {adj['seeds'][0]} / {adj['seeds'][1]}: {adj['result']}, coverage {adj['coverage']}")
-    if len(seeds) > 1:
+    for eff in sweep.get("style_effects", []):
+        lines.append(f"Style change {eff['pair'][0]} -> {eff['pair'][1]}: {eff['result']}, coverage {eff['coverage']}")
+    if len(labels) > 1:
         lines += ["", "Coverage (share of one tree's wood within 10 cm of the other's; lower is more different, "
                       f"PASS at {TOLERANCES['variation']['coverage_max']} or less):", "",
-                  "| seed | " + " | ".join(str(s) for s in seeds) + " |", "|---" * (len(seeds) + 1) + "|"]
-        for a in seeds:
+                  "| tree | " + " | ".join(labels) + " |", "|---" * (len(labels) + 1) + "|"]
+        for a in labels:
             row = []
-            for b in seeds:
+            for b in labels:
                 r = cells.get((a, b)) or cells.get((b, a))
                 row.append("—" if r is None else f"{r['metrics']['coverage']}{'' if r['result'] == 'PASS' else ' ' + r['result'][0]}")
             lines.append(f"| {a} | " + " | ".join(row) + " |")
@@ -1307,14 +1520,22 @@ class UnrealOps:
         ue = self.ue
         mesh = self.eal.load_asset(path)
         out: dict[str, Any] = {"path": path, "class": mesh.get_class().get_name() if mesh is not None else None}
-        if not isinstance(mesh, ue.StaticMesh):
+        skeletal = isinstance(mesh, ue.SkeletalMesh)
+        if not (isinstance(mesh, ue.StaticMesh) or skeletal):
             return out
-        box = mesh.get_bounding_box()
-        out["bounds"] = [[box.min.x, box.min.y, box.min.z], [box.max.x, box.max.y, box.max.z]]
+        if skeletal:
+            b = mesh.get_bounds()
+            o, e = b.origin, b.box_extent
+            out["bounds"] = [[o.x - e.x, o.y - e.y, o.z - e.z], [o.x + e.x, o.y + e.y, o.z + e.z]]
+        else:
+            box = mesh.get_bounding_box()
+            out["bounds"] = [[box.min.x, box.min.y, box.min.z], [box.max.x, box.max.y, box.max.z]]
         out["materials"] = [{"slot": str(m.get_editor_property("material_slot_name")),
                              "material": m.get_editor_property("material_interface").get_path_name()
                              if m.get_editor_property("material_interface") else None}
-                            for m in list(mesh.get_editor_property("static_materials") or ())]
+                            for m in list(mesh.get_editor_property("materials" if skeletal else "static_materials") or ())]
+        if skeletal:
+            out["wind"] = self._wind_evidence(mesh)
         try:
             nanite = mesh.get_editor_property("nanite_settings")
             out["nanite"] = {"enabled": bool(nanite.get_editor_property("enabled")),
@@ -1326,8 +1547,9 @@ class UnrealOps:
             dynamic = ue.DynamicMesh()
             lod = ue.GeometryScriptMeshReadLOD()
             lod.set_editor_property("lod_type", ue.GeometryScriptLODType.MAX_AVAILABLE)
-            ue.GeometryScript_AssetUtils.copy_mesh_from_static_mesh_v2(
-                mesh, dynamic, ue.GeometryScriptCopyMeshFromAssetOptions(), lod)
+            copy = (ue.GeometryScript_AssetUtils.copy_mesh_from_skeletal_mesh if skeletal
+                    else ue.GeometryScript_AssetUtils.copy_mesh_from_static_mesh_v2)
+            copy(mesh, dynamic, ue.GeometryScriptCopyMeshFromAssetOptions(), lod)
             query, lists = ue.GeometryScript_MeshQueries, ue.GeometryScript_List
             points = lists.convert_vector_list_to_array(query.get_all_vertex_positions(dynamic, False)[1])
             tris = lists.convert_triangle_list_to_array(query.get_all_triangle_indices(dynamic, False)[1])
@@ -1337,6 +1559,16 @@ class UnrealOps:
         except Exception as exc:
             out["readback_error"] = f"{type(exc).__name__}: {exc}"
         return out
+
+    @staticmethod
+    def _wind_evidence(mesh: Any) -> dict[str, Any]:
+        """Dynamic Wind lives in DynamicWindSkeletalData asset user data (PVExportHelper.cpp). None = not readable."""
+        try:
+            data = [d for d in list(mesh.get_editor_property("asset_user_data") or ()) if d is not None]
+        except Exception as exc:
+            return {"dynamic_wind_data": None, "error": f"{type(exc).__name__}: {exc}"}
+        names = [d.get_class().get_name() for d in data]
+        return {"dynamic_wind_data": any("DynamicWind" in n for n in names), "asset_user_data": names}
 
     def dirty_packages(self) -> list[str] | None:
         try:
@@ -1373,11 +1605,94 @@ def _start(plan: dict[str, Any], on_done: Callable[[dict[str, Any]], None] | Non
 
 def run_seed_sweep(seeds: Iterable[int], mesh_name: str = DEFAULT_MESH, *, targets: str | list[str] = "primary",
                    shape_preservation: str | None = LAB_SHAPE_PRESERVATION, keep_work: bool = False, save: bool = True,
+                   styles: Iterable[str] | None = None, mesh_type: str = "STATIC_MESH",
                    on_done: Callable[[dict[str, Any]], None] | None = None) -> CedarExperiment:
-    """Export one tree per seed and compare every pair. Pass shape_preservation="NONE" for a fast,
+    """Export one tree per seed (and style) and compare every pair. Pass shape_preservation="NONE" for a fast,
     measurement-only sweep, then rerun the picks with the default VOXELIZE."""
     return _start(plan_seed_sweep(seeds, mesh_name, targets=targets, shape_preservation=shape_preservation,
-                                  keep_work=keep_work, save=save), on_done)
+                                  keep_work=keep_work, save=save, styles=styles, mesh_type=mesh_type), on_done)
+
+
+def _manifest_path(unreal: Any) -> Path:
+    return UnrealOps(unreal).saved_dir().joinpath(*REPORT_SUBDIR, PROMOTED_MANIFEST)
+
+
+def _read_manifest(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"schema": 1, "promoted": {}}
+
+
+def promote_variants(labels: Iterable[str]) -> list[dict[str, Any]]:
+    """Copy chosen VOXELIZE sweep meshes into BakedTrees so the next scatter build uses them.
+
+    Refuses fast or skeletal meshes, and replaces an existing BakedTrees asset only if this tool promoted it."""
+    import unreal
+
+    eal, ops = unreal.EditorAssetLibrary, UnrealOps(unreal)
+    path = _manifest_path(unreal)
+    manifest = _read_manifest(path)
+    results, promoted = [], []
+    for item in plan_promotion(labels):
+        src, dst = require_lab_path(item["src"]), item["dst"]
+        row = {**item, "ok": False}
+        results.append(row)
+        if not eal.does_asset_exist(src):
+            row["error"] = "no such sweep mesh; run the sweep for this label first"
+            continue
+        info = ops.inspect_mesh(src)
+        info.pop("points", None)
+        problems = check_promotable(info)
+        if problems:
+            row["error"] = "; ".join(problems)
+            continue
+        if eal.does_asset_exist(dst):
+            if not (is_promoted_lab_asset(dst) and dst in manifest.get("promoted", {})):
+                row["error"] = f"{dst} exists and was not promoted by the tree lab; left untouched"
+                continue
+            if not eal.delete_asset(dst):
+                row["error"] = f"could not replace {dst}; close it and any level using it, then retry"
+                continue
+        if eal.duplicate_asset(src, dst) is None or not eal.save_asset(dst, False):
+            row["error"] = f"copy to {dst} failed"
+            continue
+        row["ok"] = True
+        promoted.append({"dst": dst, "label": item["label"], "src": src, "vertices": info.get("vertices"),
+                         "promoted_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(update_manifest(manifest, promoted), indent=2), encoding="utf-8")
+    for row in results:
+        unreal.log(f"Tree lab promote {row['label']}: " + (f"-> {row['dst']}" if row["ok"] else f"skipped: {row['error']}"))
+    return results
+
+
+def unpromote_variants(labels: Iterable[str] | str = "all") -> list[dict[str, Any]]:
+    """Remove promoted variants from BakedTrees. Only assets listed in the manifest with the _Lab_ tag are touched."""
+    import unreal
+
+    eal = unreal.EditorAssetLibrary
+    path = _manifest_path(unreal)
+    manifest = _read_manifest(path)
+    entries = manifest.get("promoted", {})
+    wanted = set(entries) if labels == "all" else {item["dst"] for item in plan_promotion(labels)}
+    results, removed = [], []
+    for dst in sorted(wanted):
+        row = {"dst": dst, "ok": False}
+        results.append(row)
+        if dst not in entries or not is_promoted_lab_asset(dst):
+            row["error"] = "not promoted by the tree lab"
+            continue
+        if eal.does_asset_exist(dst) and not eal.delete_asset(dst):
+            row["error"] = "delete failed; close it and any level using it, then retry"
+            continue
+        row["ok"] = True
+        removed.append(dst)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(update_manifest(manifest, removed=removed), indent=2), encoding="utf-8")
+    for row in results:
+        unreal.log(f"Tree lab unpromote {row['dst']}: " + ("removed" if row["ok"] else row["error"]))
+    return results
 
 
 def run_cedar_experiment(mesh_name: str = DEFAULT_MESH, *, targets: str | list[str] = "upstream",
@@ -1415,6 +1730,10 @@ def _main(argv: list[str]) -> None:
         return
     if cmd["action"] == "cancel":
         unreal.log(f"Cedar lab cancel requested: {cancel_cedar_experiment()}")
+    elif cmd["action"] == "promote":
+        promote_variants(cmd["labels"])
+    elif cmd["action"] == "unpromote":
+        unpromote_variants(cmd["labels"])
     elif cmd["action"] == "sweep":
         run_seed_sweep(cmd["seeds"], **cmd["kwargs"])
     else:
