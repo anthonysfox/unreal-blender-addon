@@ -23,7 +23,7 @@ For the current UE 5.9 reference and verification workflow see [HANDOFF.md](HAND
 
 ## 2. Opt-In / Manual Windows UE 5.9 Setup (Not Enabled by Default)
 
-1. **C++ `AIBiomeComposerBridge` Module:** Source files exist under `unreal/AIBiomeComposer/Source/AIBiomeComposerBridge/`, but `"Modules"` is intentionally omitted from `AIBiomeComposer.uplugin` so Python-only installs do not block editor launch. To enable direct `FInstancedPropertyBag` writes for PVE graphs, add the `"Modules"` entry documented in `docs/PLAN.md` / `docs/HANDOFF.md` and compile in Visual Studio on Windows.
+1. **C++ `AIBiomeComposerBridge` Module:** Source files exist under `unreal/AIBiomeComposer/Source/AIBiomeComposerBridge/`, but `"Modules"` is intentionally omitted from `AIBiomeComposer.uplugin` so Python-only installs do not block editor launch. To enable direct `FInstancedPropertyBag` writes for PVE graphs, add the `"Modules"` entry documented in `docs/WORKFLOWS.md` and compile in Visual Studio on Windows.
 2. **PVE Master Template Graphs:** `ue5_pve_trees.py` expects authored master graphs (`PVG_Conifer_Master`, `PVG_Broadleaf_Master`, `PVG_Shrub_Master`) under `/Game/AIBiomeComposer/PVE/Masters/` (or project PVE sample assets) with matching exposed `user_parameters`. Without them, PVE baking gracefully skips and falls back to project/Fab Static Meshes.
 3. **Ultra Dynamic Sky (UDS):** Optional Fab asset; `ue5_sky.py` detects whether UDS is installed (`is_installed()`) before driving sky/weather properties.
 4. **Vision Critique (`ue5_critique.py`) & AI Prompts (`core/ai_client.py`):** Require `VERCEL_AI_GATEWAY_API_KEY` (or `AI_GATEWAY_API_KEY`) in the environment. Offline presets work with zero API key.

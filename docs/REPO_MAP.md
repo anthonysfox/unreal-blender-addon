@@ -1,6 +1,6 @@
 # Repository Map — AI Biome Composer
 
-Source-verified map of the repository (excluding `.git/`, `__pycache__/`, `dist/`, `Claude outputs/`, and binary assets).
+Source-verified map of the repository (excluding `.git/`, `__pycache__/`, `dist/`, and binary assets).
 
 ---
 
@@ -30,7 +30,7 @@ Source-verified map of the repository (excluding `.git/`, `__pycache__/`, `dist/
 ├── tests/                             # Pure-Python unittest suite
 └── docs/                              # Architecture, workflows, plans, research specs
     ├── ARCHITECTURE.md, REPO_MAP.md, TOOL_REFERENCE.md, PROJECT_STATUS.md, WORKFLOWS.md
-    ├── PLAN.md, HANDOFF.md
+    ├── HANDOFF.md
     └── research/                      # Verified API dumps & ecological/cinematography specs
 ```
 
